@@ -1,0 +1,5 @@
+"""会話でユーザーが送る添付の上限。返信やアイテム用の画像には適用しない。"""
+
+MAX_USER_ATTACHMENTS = 10
+MAX_USER_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_TURN_ATTACHMENT_BYTES = 50 * 1024 * 1024

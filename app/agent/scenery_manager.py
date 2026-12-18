@@ -481,6 +481,7 @@ def generate_scenery_context(
                 
                 time_map_en_to_ja = {
                     "early_morning": "早朝", "morning": "朝", "late_morning": "昼前",
+                    "daytime": "昼", "noon": "昼",
                     "afternoon": "昼下がり", "evening": "夕方", "night": "夜", "midnight": "深夜"
                 }
                 time_of_day_ja = time_map_en_to_ja.get(effective_time_of_day, "不明な時間帯")

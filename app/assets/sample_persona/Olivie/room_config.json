@@ -50,7 +50,19 @@
     "theme_bg_sync_size": "cover",
     "theme_bg_sync_position": "center",
     "enable_self_awareness": true,
-    "thinking_level": "auto"
+    "thinking_level": "auto",
+    "desktop_ui_appearance": {
+      "page_background": true,
+      "background_fit": "cover",
+      "background_blur": 2,
+      "panel_transparency": 60,
+      "user_transparency": 50,
+      "persona_transparency": 50,
+      "chat_transparency": 80,
+      "sidebar_transparency": 60,
+      "scenery_mode": "avatar",
+      "background_strength": 40
+    }
   },
   "agent_display_name": "オリヴェ",
   "room_name": "Olivie",

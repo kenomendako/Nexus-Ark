@@ -55,11 +55,10 @@ def load_identity_edit_requests(room_name: str) -> List[Dict[str, Any]]:
 
 def save_identity_edit_requests(room_name: str, requests: List[Dict[str, Any]]) -> None:
     path = _requests_path(room_name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(requests, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    from file_lock_utils import safe_json_write
+
+    safe_json_write(str(path), requests)
+
 
 
 def _record_identity_audit(
@@ -216,14 +215,22 @@ def _parse_json_instructions(text: str) -> List[Dict[str, Any]]:
 
 
 def _mark_request(room_name: str, request_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
-    requests = load_identity_edit_requests(room_name)
-    for request in requests:
-        if str(request.get("request_id") or "") == str(request_id or ""):
-            request.update(updates)
-            request["updated_at"] = _now_iso()
-            save_identity_edit_requests(room_name, requests)
-            return request
-    raise ValueError("対象のIdentity編集提案が見つかりません。")
+    from file_lock_utils import safe_json_update
+
+    result = {}
+
+    def update(requests):
+        for request in requests:
+            if isinstance(request, dict) and str(request.get("request_id") or "") == str(request_id or ""):
+                if request.get("status") != "pending":
+                    raise ValueError("このIdentity編集提案は承認待ちではありません。")
+                request.update(updates, updated_at=_now_iso())
+                result.update(request)
+                return requests
+        raise ValueError("対象のIdentity編集提案が見つかりません。")
+
+    safe_json_update(str(_requests_path(room_name)), update, default=[])
+    return result
 
 
 def _notify_persona(room_name: str, request_id: str, message: str) -> None:
@@ -267,7 +274,9 @@ def approve_identity_edit_request(room_name: str, request_id: str) -> Dict[str, 
     response = llm.invoke([HumanMessage(content=prompt)])
     response_text = utils.get_content_as_string(response).strip()
     instructions = _parse_json_instructions(response_text)
-    result_text = _apply_identity_memory_edits(instructions, room_name)
+    result_text = _apply_identity_memory_edits(instructions, room_name, expected_content=str(raw_content or ""))
+    if not str(result_text).startswith("成功:"):
+        raise RuntimeError("永続記憶の更新を確認できませんでした。提案を再確認してください。")
 
     updated = _mark_request(
         room_name,

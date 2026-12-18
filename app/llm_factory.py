@@ -7,6 +7,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI, HarmBlockThreshold, H
 from langchain_openai import ChatOpenAI
 # from langchain_anthropic import ChatAnthropic # 遅延読み込みに変更
 import config_manager
+import chat_latency
 import utils
 import gemini_api # 既存のGemini設定ロジックを再利用するため
 
@@ -283,6 +284,8 @@ class LLMFactory:
         gemini_cached_content: str | None = None,
         response_model: bool = False,
         gemini_connection_config: dict[str, Any] | None = None,
+        gemini_request_timeout: int | None = None,
+        pin_gemini_key: bool = False,
     ):
         """
         現在の設定(active_provider)に基づいて、適切なLangChain ChatModelインスタンスを生成して返す。
@@ -293,6 +296,7 @@ class LLMFactory:
             top_p: Top-P
             max_retries: リトライ回数（Agent側で制御するため基本0）
             api_key: Geminiを使用する場合のAPIキー
+            pin_gemini_key: Developer APIの呼び出し元がキーを管理し、自動補完・差し替えを禁止する。
             generation_config: その他の生成設定（安全性設定など）
             force_google: Trueの場合、active_providerに関係なくGemini Nativeを使用。
                           内部処理（検索クエリ生成、情景描写等）はGemini固定のため。
@@ -471,6 +475,8 @@ class LLMFactory:
 
         # ルーム名を渡してルーム個別のプロバイダ設定を優先する
         active_provider = config_manager.get_active_provider(room_name)
+        if pin_gemini_key and (active_provider != "google" or not api_key):
+            raise ValueError("Selected Gemini Developer API key unavailable")
         
         # 【マルチモデル対応】内部処理用モデルは強制的にGemini APIを使用
         # ユーザー設定のプロバイダ（OpenAI等）に関係なく、Gemini固定が必要な処理用
@@ -497,7 +503,9 @@ class LLMFactory:
             is_vertex = _is_vertex_connection(gemini_connection)
             
             # [2026-02-21 FIX] 既にAPIキーが渡されていても、枯渇している場合は自動補完（ローテーション）に委ねる
-            if api_key and not is_vertex:
+            if pin_gemini_key and is_vertex:
+                raise ValueError("Cannot use a pinned Developer API key with Vertex")
+            if api_key and not is_vertex and not pin_gemini_key:
                 key_name_temp = config_manager.get_key_name_by_value(api_key)
                 if key_name_temp and config_manager.is_key_exhausted(key_name_temp, model_name=internal_model_name):
                     print(f"--- [LLM Factory] Provided API key '{key_name_temp}' is exhausted for '{internal_model_name}'. Falling back to rotation. ---")
@@ -510,7 +518,7 @@ class LLMFactory:
                 key_name = config_manager.get_active_gemini_api_key_name(room_name, model_name=internal_model_name)
                 if key_name:
                     key_name_for_log = key_name
-            elif not is_vertex:
+            elif not is_vertex and not pin_gemini_key:
                 # 既にAPIキーが渡されている場合、値から逆引きして名前を特定
                 key_name_for_log = config_manager.get_key_name_by_value(api_key)
 
@@ -522,7 +530,9 @@ class LLMFactory:
             
             print(f"--- [LLM Factory] Initializing Gemini Model ---")
             print(f"  - Model: {internal_model_name}")
-            if not is_vertex:
+            if pin_gemini_key:
+                print("  - Connection: Gemini Developer (pinned)")
+            elif not is_vertex:
                 print(f"  - API Key: {key_name_for_log} ({masked_key})")
             else:
                 print("  - Connection: Vertex (credentials remain in connection boundary)")
@@ -555,6 +565,8 @@ class LLMFactory:
             }
             if gemini_connection is not None:
                 configured_kwargs["connection"] = gemini_connection
+            if gemini_request_timeout is not None:
+                configured_kwargs["request_timeout"] = gemini_request_timeout
             return gemini_api.get_configured_llm(**configured_kwargs)
 
         # --- Local GGUF (llama-cpp-python) ---
@@ -586,14 +598,21 @@ class LLMFactory:
 
         # --- OpenAI Compatible (OpenRouter, Groq, Ollama, etc.) ---
         elif active_provider == "openai":
-            # ルーム個別のOpenAI設定を優先
-            # generation_configにopenai_settingsが含まれていればそれを使用
-            openai_setting = None  # デフォルトで初期化（後段での参照エラーを防止）
-            room_openai_settings = None
-            if generation_config and isinstance(generation_config, dict):
-                room_openai_settings = generation_config.get("openai_settings")
-            
-            if room_openai_settings and room_openai_settings.get("base_url"):
+            # 直接URL・名前参照を優先し、モデルだけが渡された場合はルームの接続を補う。
+            config = generation_config if isinstance(generation_config, dict) else {}
+            room_openai_settings = config.get("openai_settings") or {}
+            if not str(room_openai_settings.get("base_url") or "").strip():
+                reference = config_manager.room_openai_profile_name(room_openai_settings)
+                if not reference and config.get("openai_profile"):
+                    room_openai_settings = {**room_openai_settings, "profile": config["openai_profile"]}
+                elif not reference and room_name:
+                    saved = config_manager.get_effective_settings(room_name).get("openai_settings") or {}
+                    room_openai_settings = saved
+                room_openai_settings = config_manager.resolve_room_openai_profile(
+                    room_openai_settings, config_manager.get_openai_settings_list()
+                )
+
+            if str(room_openai_settings.get("base_url") or "").strip():
                 # ルーム個別設定を使用
                 base_url = room_openai_settings.get("base_url")
                 openai_api_key = room_openai_settings.get("api_key", "dummy")
@@ -1030,6 +1049,7 @@ class LLMFactory:
                 # 戻り値として (response, used_api_key) を返す
                 mark_lite_external_request_started(lite_scope)
                 try:
+                    chat_latency.note_model(llm)
                     response = llm.invoke(prompt)
                 finally:
                     mark_lite_external_request_finished(lite_scope)

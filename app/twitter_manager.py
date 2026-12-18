@@ -3,14 +3,17 @@ import json
 import os
 import logging
 import datetime
+from functools import wraps
 import re
 import unicodedata
 import shutil
+import threading
 from collections import deque
 from typing import List, Dict, Any, Optional
 
 import config_manager
 import constants
+from file_lock_utils import _atomic_json_write
 from twitter_browser import run_login_ui, run_post_tweet, run_check_session
 from twitter_api import TwitterAPI
 
@@ -22,9 +25,16 @@ PENDING_TWEETS_FILE = os.path.join(TWITTER_DATA_DIR, "pending_tweets.json")
 TWEET_HISTORY_FILE = os.path.join(TWITTER_DATA_DIR, "tweet_history.json")
 COOKIES_FILE = os.path.join(TWITTER_DATA_DIR, "cookies.json")
 
-# 初期化
-if not os.path.exists(TWITTER_DATA_DIR):
-    os.makedirs(TWITTER_DATA_DIR, exist_ok=True)
+drafts_lock = threading.RLock()
+
+
+def _serialize_drafts(method):
+    @wraps(method)
+    def locked(*args, **kwargs):
+        with drafts_lock:
+            return method(*args, **kwargs)
+    return locked
+
 
 class TwitterManager:
     """
@@ -59,6 +69,7 @@ class TwitterManager:
             logger.error(f"Failed to load Twitter data from {file_path}: {e}")
         return default
 
+    @_serialize_drafts
     def reload(self):
         """JSONファイルから最新のデータを再読み込みする"""
         self.pending_tweets = self._load_json(PENDING_TWEETS_FILE, [])
@@ -67,11 +78,11 @@ class TwitterManager:
 
     def _save_json(self, file_path: str, data: Any):
         try:
-            os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _atomic_json_write(file_path, data)
+            return True
         except Exception as e:
             logger.error(f"Failed to save Twitter data to {file_path}: {e}")
+            return False
 
     def _get_room_data_dir(self, room_name: Optional[str]) -> str:
         safe_room = str(room_name or "global").replace("/", "_").replace("\\", "_")
@@ -180,6 +191,7 @@ class TwitterManager:
             "twitter_length": tw_length
         }
 
+    @_serialize_drafts
     def add_draft(self, content: str, room_name: str, author_type: str = "persona", reply_to_url: Optional[str] = None, reply_to_id: Optional[str] = None, media_paths: Optional[List[str]] = None) -> str:
         """
         承認待ちキューに下書きを追加する。
@@ -205,17 +217,35 @@ class TwitterManager:
             "media_paths": media_paths or []
         }
         
-        self.pending_tweets.append(draft_entry)
-        self._save_json(PENDING_TWEETS_FILE, self.pending_tweets)
+        pending = [*self.pending_tweets, draft_entry]
+        self._replace_pending(pending)
         return draft_id
 
+    def _replace_pending(self, pending):
+        if not self._save_json(PENDING_TWEETS_FILE, pending):
+            raise OSError("Twitter下書きを保存できませんでした。")
+        self.pending_tweets = pending
+
+    @_serialize_drafts
+    def update_pending_draft(self, room_name: str, draft_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+        for index, draft in enumerate(self.pending_tweets):
+            if draft.get("id") == draft_id and draft.get("room_name") == room_name:
+                edited = {**draft, **updates}
+                pending = self.pending_tweets.copy()
+                pending[index] = edited
+                self._replace_pending(pending)
+                return edited
+        raise ValueError("Twitter下書きが見つかりません。")
+
+    @_serialize_drafts
     def approve_tweet(self, draft_id: str, edited_content: Optional[str] = None, edited_reply_url: Optional[str] = None, edited_media_paths: Optional[List[str]] = None) -> bool:
         """
         下書きを承認する。
         """
         for i, draft in enumerate(self.pending_tweets):
             if draft["id"] == draft_id:
-                target = self.pending_tweets.pop(i)
+                pending = self.pending_tweets.copy()
+                target = dict(pending.pop(i))
                 target["status"] = "approved"
                 if edited_content:
                     target["final_content"] = edited_content
@@ -237,19 +267,28 @@ class TwitterManager:
                 # (target には既に reply_to_url 等が含まれている可能性がある)
                 
                 # 履歴に追加 (まだ投稿はされていない)
-                self.tweet_history.append(target)
-                self._save_json(PENDING_TWEETS_FILE, self.pending_tweets)
-                self._save_json(TWEET_HISTORY_FILE, self.tweet_history)
-                return True
+                return self._replace_pending_and_history(pending, [*self.tweet_history, target])
         return False
 
+    def _replace_pending_and_history(self, pending, history):
+        previous_history = self.tweet_history
+        if not self._save_json(TWEET_HISTORY_FILE, history):
+            return False
+        if not self._save_json(PENDING_TWEETS_FILE, pending):
+            self._save_json(TWEET_HISTORY_FILE, previous_history)
+            return False
+        self.pending_tweets = pending
+        self.tweet_history = history
+        return True
+
+    @_serialize_drafts
     def reject_tweet(self, draft_id: str):
         """
         下書きを却下する。
         """
-        self.pending_tweets = [d for d in self.pending_tweets if d["id"] != draft_id]
-        self._save_json(PENDING_TWEETS_FILE, self.pending_tweets)
+        self._replace_pending([draft for draft in self.pending_tweets if draft["id"] != draft_id])
 
+    @_serialize_drafts
     def mark_as_posted(self, draft_id: str, post_url: str = ""):
         """
         投稿完了としてマークする。
@@ -262,6 +301,7 @@ class TwitterManager:
                 break
         self._save_json(TWEET_HISTORY_FILE, self.tweet_history)
 
+    @_serialize_drafts
     def mark_as_failed(self, draft_id: str, error_msg: str):
         """
         投稿失敗としてマークする。
@@ -274,22 +314,27 @@ class TwitterManager:
                 break
         self._save_json(TWEET_HISTORY_FILE, self.tweet_history)
 
+    @_serialize_drafts
     def delete_history_item(self, draft_id: str):
         """
         投稿履歴から項目を削除する。
         """
-        self.tweet_history = [d for d in self.tweet_history if d["id"] != draft_id]
-        self._save_json(TWEET_HISTORY_FILE, self.tweet_history)
+        history = [draft for draft in self.tweet_history if draft["id"] != draft_id]
+        if not self._save_json(TWEET_HISTORY_FILE, history):
+            raise OSError("Twitter投稿履歴を保存できませんでした。")
+        self.tweet_history = history
 
+    @_serialize_drafts
     def move_back_to_drafts(self, history_id: str) -> bool:
         """
         投稿履歴（失敗・投稿済み）から下書きキューに差し戻す。
         内容を引き継ぎ、ステータスを 'pending' にリセットする。
         """
         target = None
-        for i, tweet in enumerate(self.tweet_history):
+        history = self.tweet_history.copy()
+        for i, tweet in enumerate(history):
             if tweet["id"] == history_id:
-                target = self.tweet_history.pop(i)
+                target = history.pop(i)
                 break
         
         if not target:
@@ -316,9 +361,8 @@ class TwitterManager:
             "media_paths": target.get("media_paths", [])
         }
         
-        self.pending_tweets.append(draft_entry)
-        self._save_json(PENDING_TWEETS_FILE, self.pending_tweets)
-        self._save_json(TWEET_HISTORY_FILE, self.tweet_history)
+        if not self._replace_pending_and_history([*self.pending_tweets, draft_entry], history):
+            return False
         logger.info(f"履歴 {history_id} を下書き {new_id} に差し戻しました。")
         return True
 
@@ -330,25 +374,31 @@ class TwitterManager:
 
     # --- 通知リレー (Pending Feed) ---
 
-    def set_pending_feed(self, feed_type: str, items: List[Dict]):
+    @_serialize_drafts
+    def set_pending_feed(self, feed_type: str, items: List[Dict], room_name: str = None):
         """UI経由で取得したフィード（メンション・通知）をペルソナ通知用に蓄積する"""
         for item in items:
             entry = {
                 "feed_type": feed_type,
+                "room_name": room_name,
                 "author": item.get("author", "Unknown"),
                 "text": item.get("text", ""),
                 "url": item.get("url", ""),
                 "id": item.get("id", "")
             }
             # 重複チェック（同じURLが既にバッファにあればスキップ）
-            if not any(e["url"] == entry["url"] and entry["url"] for e in self._pending_feed):
+            if not any(
+                e.get("room_name") == room_name and e["url"] == entry["url"] and entry["url"]
+                for e in self._pending_feed
+            ):
                 self._pending_feed.append(entry)
         logger.info(f"通知リレー: {feed_type} から {len(items)} 件を蓄積 (合計 {len(self._pending_feed)} 件)")
 
+    @_serialize_drafts
     def consume_pending_feed(self, room_name: str = None) -> List[Dict]:
         """蓄積されたフィードを取得し、バッファをクリアする"""
-        items = self._pending_feed[:]
-        self._pending_feed.clear()
+        items = [item for item in self._pending_feed if item.get("room_name") in (None, room_name)]
+        self._pending_feed = [item for item in self._pending_feed if item.get("room_name") not in (None, room_name)]
         
         if items and room_name:
             items = self.resolve_thread_context(items, room_name)
@@ -461,7 +511,7 @@ class TwitterManager:
 
     # --- Phase 3: タイムライン取得統合 ---
 
-    def fetch_timeline(self, room_name: str, count: int = 10) -> List[Dict[str, Any]]:
+    def fetch_timeline(self, room_name: str, count: int = 10, *, cache: bool = True) -> List[Dict[str, Any]]:
         """現在の設定に基づいてタイムラインを取得する"""
         use_api, api_config = self._get_twitter_config(room_name)
         
@@ -477,10 +527,11 @@ class TwitterManager:
             from twitter_browser import run_get_timeline
             res = run_get_timeline(self._get_cookies_path(room_name), count)
             
-        self.last_fetched_tweets = res
+        if cache:
+            self.last_fetched_tweets = res
         return res
 
-    def fetch_mentions(self, room_name: str, count: int = 10) -> List[Dict[str, Any]]:
+    def fetch_mentions(self, room_name: str, count: int = 10, *, cache: bool = True) -> List[Dict[str, Any]]:
         """現在の設定に基づいてメンションを取得する"""
         use_api, api_config = self._get_twitter_config(room_name)
         
@@ -496,10 +547,11 @@ class TwitterManager:
             from twitter_browser import run_get_mentions
             res = run_get_mentions(self._get_cookies_path(room_name), count)
         
-        self.last_fetched_tweets = res
+        if cache:
+            self.last_fetched_tweets = res
         return res
 
-    def fetch_notifications(self, room_name: str, count: int = 10) -> List[Dict[str, Any]]:
+    def fetch_notifications(self, room_name: str, count: int = 10, *, cache: bool = True) -> List[Dict[str, Any]]:
         """現在の設定に基づいて全通知（引用RT等含む）を取得する"""
         use_api, api_config = self._get_twitter_config(room_name)
         
@@ -509,9 +561,10 @@ class TwitterManager:
             res = run_get_notifications(self._get_cookies_path(room_name), count)
         else:
             # APIモード時はメンション取得で代用
-            res = self.fetch_mentions(room_name, count)
+            res = self.fetch_mentions(room_name, count, cache=cache)
             
-        self.last_fetched_tweets = res
+        if cache:
+            self.last_fetched_tweets = res
         return res
 
     def filter_new_tweets(self, room_name: str, feed_type: str, tweets: List[Dict]) -> List[Dict]:
@@ -591,13 +644,15 @@ class TwitterManager:
                 return False
             
             # 保存
-            self._save_json(self._get_cookies_path(room_name), cookies)
+            if not self._save_json(self._get_cookies_path(room_name), cookies):
+                return False
             logger.info("Successfully imported cookies manually.")
             return True
         except Exception as e:
             logger.error(f"Failed to import cookies: {e}")
             return False
 
+    @_serialize_drafts
     def execute_post(self, draft_id: str, room_name: Optional[str] = None) -> Dict[str, Any]:
         """
         承認済み下書きを実際にTwitterに投稿する。
@@ -639,10 +694,12 @@ class TwitterManager:
             media_ids = []
             if media_paths:
                 for path in media_paths:
-                    if os.path.exists(path):
-                        m_id = api.upload_media(path)
-                        if m_id:
-                            media_ids.append(m_id)
+                    m_id = api.upload_media(path) if os.path.isfile(path) else None
+                    if not m_id:
+                        error_msg = "添付画像のアップロードに失敗したため、投稿を中止しました。"
+                        self.mark_as_failed(draft_id, error_msg)
+                        return {"success": False, "error": error_msg}
+                    media_ids.append(m_id)
             
             tweet_id = api.post_tweet(content, in_reply_to_tweet_id=reply_to_id, media_ids=media_ids if media_ids else None)
             if tweet_id:

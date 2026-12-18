@@ -2,6 +2,7 @@ import gradio as gr
 from typing import Dict, Any
 import room_manager
 import utils
+from file_lock_utils import safe_text_write
 
 def get_world_data(room_name: str) -> Dict[str, Any]:
     """
@@ -41,8 +42,7 @@ def save_world_data(room_name: str, world_data: Dict[str, Any]):
     final_content = "\n".join(content_parts)
 
     try:
-        with open(world_settings_path, "w", encoding="utf-8") as f:
-            f.write(final_content)
+        safe_text_write(world_settings_path, final_content)
         # 通知は呼び出し元の UI ハンドラ側で一元管理するため、ここでは発行しない
     except Exception as e:
         gr.Error(f"世界設定の保存中にエラーが発生しました: {e}")

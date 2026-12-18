@@ -38,14 +38,42 @@ def get_file_lock(file_path: str, timeout: float = DEFAULT_LOCK_TIMEOUT) -> File
         return lock
 
 
-def _atomic_json_write(file_path: str, data: Any, indent: int = 2) -> None:
+def _fsync_parent_directory(path_obj: Path) -> None:
+    """POSIXで置換後の親ディレクトリを同期する。
+
+    Windowsではディレクトリのfsyncが一般的に利用できないため、呼び出し側は
+    ファイル本体のfsyncだけを保証する。耐久性を明示的に要求した呼び出しで
+    POSIXの同期に失敗した場合は、保証を偽らず例外を伝播する。
+    """
+    if os.name == "nt":
+        return
+    flags = getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(str(path_obj.parent), os.O_RDONLY | flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_json_write(
+    file_path: str,
+    data: Any,
+    indent: int = 2,
+    *,
+    durable: bool = False,
+) -> None:
     path_obj = Path(file_path)
     path_obj.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(dir=str(path_obj.parent), prefix=f"{path_obj.name}.tmp", text=True)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=indent, ensure_ascii=False)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(temp_path, file_path)
+        if durable:
+            _fsync_parent_directory(path_obj)
     except Exception:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -71,14 +99,26 @@ def safe_append_text(file_path: str, text: str, encoding: str = "utf-8", timeout
         raise
 
 
-def _atomic_text_write(file_path: str, text: str, encoding: str = "utf-8") -> None:
+def _atomic_text_write(
+    file_path: str,
+    text: str,
+    encoding: str = "utf-8",
+    *,
+    durable: bool = False,
+    newline: str | None = None,
+) -> None:
     path_obj = Path(file_path)
     path_obj.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(dir=str(path_obj.parent), prefix=f"{path_obj.name}.tmp", text=True)
     try:
-        with os.fdopen(fd, "w", encoding=encoding) as f:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as f:
             f.write(text)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(temp_path, file_path)
+        if durable:
+            _fsync_parent_directory(path_obj)
     except Exception:
         if os.path.exists(temp_path):
             os.remove(temp_path)

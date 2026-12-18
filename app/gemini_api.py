@@ -1,5 +1,6 @@
 # gemini_api.py (Dual-State Architecture Implementation)
 
+import chat_latency
 import tiktoken
 import traceback
 from typing import Any, List, Union, Optional, Dict, Iterator
@@ -12,6 +13,7 @@ import base64
 import io
 import filetype
 import httpx
+import hashlib
 from PIL import Image
 
 import google.genai as genai
@@ -23,6 +25,8 @@ from langchain_google_genai import HarmCategory, HarmBlockThreshold, ChatGoogleG
 from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 
 import config_manager
+import gemini_retry_policy
+from gemini_retry_policy import classify_quota_limit as _classify_gemini_429_limit
 import constants
 import room_manager
 import utils
@@ -35,6 +39,123 @@ from gemini_model_features import (
 )
 import closet_manager
 from episodic_memory_manager import EpisodicMemoryManager, is_daily_episodic_memory
+
+
+# 厳密receiptの添付は本文へVIEW_IMAGE markerを戻さず、モデル履歴へ渡すための
+# 内部属性だけに保持する。履歴表示や編集tokenへ漏らさない境界を明示する。
+_RECEIPT_ATTACHMENTS_KEY = "__nexus_receipt_attachments__"
+
+
+def _verified_receipt_attachment_path(room_id: str, attachment: Any) -> Optional[str]:
+    """receiptのroom相対画像をbytes digestまで照合して絶対pathへ戻す。
+
+    receiptは永続ログの一部なので、pathだけを信用してモデルへ渡さない。
+    ルーム境界、サイズ、SHA-256、検証済みMIMEをすべて一致させ、失敗時は
+    履歴画像として採用しない（送信を再実行することもない）。
+    """
+
+    if not isinstance(attachment, dict):
+        return None
+    path_value = attachment.get("path")
+    digest = attachment.get("digest")
+    media_type = attachment.get("media_type")
+    size = attachment.get("size")
+    if (
+        not isinstance(path_value, str)
+        or not isinstance(digest, str)
+        or not isinstance(media_type, str)
+        or isinstance(size, bool)
+        or not isinstance(size, int)
+        or not 1 <= size <= 8 * 1024 * 1024
+    ):
+        return None
+    try:
+        # 遅延importでservice↔gemini_apiの初期化循環を避ける。
+        from api import service
+
+        path = service.resolve_room_asset_path(room_id, path_value)
+        if path.stat().st_size != size:
+            return None
+        with path.open("rb") as handle:
+            data = handle.read(size + 1)
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            return None
+        kind = filetype.guess(data)
+        if kind is None or kind.mime != media_type or not kind.mime.startswith("image/"):
+            return None
+        return str(path)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def _collect_history_image_paths(
+    messages: list,
+    room_id: str,
+    *,
+    max_images: int = 3,
+    active_attachment_paths: Optional[list[str]] = None,
+) -> list[tuple[str, str, int]]:
+    """直近履歴から画像pathを抽出し、厳密receiptはbytes照合して採用する。"""
+
+    if max_images < 1:
+        return []
+    view_image_pattern = re.compile(r"\[VIEW_IMAGE:\s*(.*?)\]")
+    collected: list[tuple[str, str, int]] = []
+    active_realpaths = {
+        os.path.realpath(path)
+        for path in (active_attachment_paths or [])
+        if isinstance(path, str) and path
+    }
+
+    def add_path(path: Optional[str], role: str, distance: int) -> None:
+        if not path or len(collected) >= max_images:
+            return
+        if os.path.realpath(path) in active_realpaths:
+            return
+        if any(item[0] == path for item in collected):
+            return
+        if os.path.exists(path):
+            collected.append((path, role, distance))
+
+    for index, msg in enumerate(reversed(messages[-15:])):
+        role = "unknown"
+        if isinstance(msg, HumanMessage):
+            role = "human"
+        elif isinstance(msg, AIMessage):
+            role = "ai"
+        elif isinstance(msg, ToolMessage):
+            role = "tool"
+
+        receipt_attachments = getattr(msg, "additional_kwargs", {}).get(_RECEIPT_ATTACHMENTS_KEY, [])
+        if isinstance(receipt_attachments, list):
+            for attachment in reversed(receipt_attachments):
+                add_path(_verified_receipt_attachment_path(room_id, attachment), role, index)
+                if len(collected) >= max_images:
+                    break
+        if len(collected) >= max_images:
+            break
+
+        if isinstance(msg.content, str):
+            found_images = view_image_pattern.findall(msg.content)
+            for image_path in reversed(found_images):
+                add_path(image_path, role, index)
+                if len(collected) >= max_images:
+                    break
+        elif isinstance(msg.content, list):
+            for part in reversed(msg.content):
+                if isinstance(part, dict) and part.get("type") == "text":
+                    found_images = view_image_pattern.findall(part.get("text", ""))
+                    for image_path in reversed(found_images):
+                        add_path(image_path, role, index)
+                        if len(collected) >= max_images:
+                            break
+                if len(collected) >= max_images:
+                    break
+        if len(collected) >= max_images:
+            break
+
+    collected.reverse()
+    return collected
 
 
 def _get_gemini_connection_module():
@@ -103,33 +224,6 @@ def _cap_sequence_for_all_history(items: list) -> list:
     return items
 
 
-def _classify_gemini_429_limit(err_str: str) -> str:
-    """Gemini 429の制限種別を、可能な範囲でRPD/RPM/TPMへ分類する。"""
-    text = (err_str or "").upper()
-    if (
-        "PERDAY" in text
-        or "DAILY" in text
-        or "GENERATEREQUESTSPERDAY" in text
-        or "REQUESTS_PER_DAY" in text
-    ):
-        return "RPD"
-    if (
-        "TOKEN" in text
-        or "INPUT_TOKEN_COUNT" in text
-        or "TOKENS_PER" in text
-        or "GENERATECONTENTINPUTTOKENS" in text
-    ):
-        return "TPM"
-    if (
-        "PERMINUTE" in text
-        or "PER_MINUTE" in text
-        or "REQUESTSPERMINUTE" in text
-        or "GENERATEREQUESTSPERMINUTE" in text
-    ):
-        return "RPM"
-    return "RPM"
-
-
 def _is_gemini_503_error(err_str: str, *, is_429: bool = False) -> bool:
     """429として確定したエラーを503再試行ルートへ誤分類しないための判定。"""
     if is_429:
@@ -147,7 +241,7 @@ def _gemini_503_outer_retry_policy(*, autonomous_action_mode: bool) -> tuple[int
     """
     if autonomous_action_mode:
         return 1, False
-    return 3, True
+    return gemini_retry_policy.UNAVAILABLE_RETRIES, True
 
 
 VOICE_SENSITIVE_CAPABILITY_CATEGORIES = {
@@ -547,6 +641,7 @@ def _filter_raw_history_from_today(raw_history: list, today_str: str) -> list:
 
     return raw_history[today_start_index:]
 
+@chat_latency.timed("history_summary")
 def _apply_auto_summary(
     messages: list,
     room_name: str,
@@ -682,11 +777,6 @@ def _apply_auto_summary(
 
     # 要約が存在すれば最初に入れる
     if new_summary:
-        if allow_generation:
-            # 要約の内容をコンソールに表示して、視認性を高める
-            summary_preview = new_summary[:60].replace('\n', ' ') + "..." if len(new_summary) > 60 else new_summary
-            print(f"  - [Auto Summary] 要約をメッセージの冒頭に挿入しました: \"{summary_preview}\"")
-
         summary_message = HumanMessage(
             content=f"【本日のこれまでの会話の要約】\n{new_summary}\n\n---\n（以下は、要約以降および直近の会話です）"
         )
@@ -776,24 +866,33 @@ def convert_raw_log_to_lc_messages(
         flatten_historical_tools = "gemini-3" in responding_character_id or "thinking" in responding_character_id.lower() or True
 
 
+    from api.chat_execution_log import parse_content as parse_chat_receipt
+
     for idx, h_item in enumerate(raw_history):
-        content = h_item.get('content', '').strip()
+        raw_content = h_item.get('_receipt_content', h_item.get('content', ''))
+        receipt = parse_chat_receipt(raw_content)
+        content = (receipt["body"] + ("\n\n" + receipt["metadata"] if add_timestamp else "")) if receipt else raw_content.strip()
         responder_id = h_item.get('responder', '')
         role = h_item.get('role', '')
         if not responder_id or not role: continue
 
         # タイムスタンプの抽出（メタデータ保持用）
-        ts_match = timestamp_pattern.search(content)
+        ts_match = timestamp_pattern.search("\n\n" + receipt["metadata"] if receipt else content)
         extracted_ts = ts_match.group(0).strip() if ts_match else None
 
         # タイムスタンプ除去
-        if not add_timestamp:
+        if not add_timestamp and not receipt:
             content = utils.remove_ai_timestamp(content)
 
         is_user = (role == 'USER')
         is_self = (responder_id == responding_character_id)
 
         common_kwargs = {"timestamp": extracted_ts} if extracted_ts else {}
+        # receiptの添付は本文へmarkerを混ぜず、モデル履歴専用の内部属性へ
+        #保持する。表示・編集側はこの関数を経由しないため、UIへ漏れない。
+        receipt_attachments = receipt.get("attachments", []) if receipt else []
+        if is_user and receipt_attachments:
+            common_kwargs[_RECEIPT_ATTACHMENTS_KEY] = receipt_attachments
 
         if is_user:
             text_only_content = re.sub(r"\[ファイル添付:.*?\]", "", content, flags=re.DOTALL).strip()
@@ -998,6 +1097,15 @@ def merge_consecutive_messages(lc_messages: list, add_timestamp: bool = False) -
 
             # 属性（tool_calls, signatures 等）のマージ
             m_kwargs = {**curr_msg.additional_kwargs, **next_msg.additional_kwargs}
+            # 連続USERを統合する場合も、各receiptの添付証拠を失わない。
+            current_receipt_attachments = curr_msg.additional_kwargs.get(_RECEIPT_ATTACHMENTS_KEY, [])
+            next_receipt_attachments = next_msg.additional_kwargs.get(_RECEIPT_ATTACHMENTS_KEY, [])
+            if current_receipt_attachments or next_receipt_attachments:
+                merged_receipt_attachments = []
+                for attachment in [*current_receipt_attachments, *next_receipt_attachments]:
+                    if attachment not in merged_receipt_attachments:
+                        merged_receipt_attachments.append(attachment)
+                m_kwargs[_RECEIPT_ATTACHMENTS_KEY] = merged_receipt_attachments
             m_tool_calls = []
             if hasattr(curr_msg, "tool_calls") and curr_msg.tool_calls:
                 m_tool_calls.extend(curr_msg.tool_calls)
@@ -1019,6 +1127,10 @@ def merge_consecutive_messages(lc_messages: list, add_timestamp: bool = False) -
     return merged_messages
 
 def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
+    yield from chat_latency.trace_agent(_invoke_nexus_agent_stream(agent_args))
+
+
+def _invoke_nexus_agent_stream(agent_args):
     from agent.graph import app
     from api.lite_runtime_controls import (
         LiteRequestStopped,
@@ -1082,6 +1194,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
         # ルーム設定を読み直して別 backend へ切り替えない。
         gemini_connection = _get_connection(room_name=room_to_respond, force_global=False)
     is_vertex_connection = _is_vertex_connection(gemini_connection)
+    uses_developer_key = current_provider in {"google", "Google (Gemini)", "Google (Gemini Native)"} and not is_vertex_connection
     if is_vertex_connection:
         # Vertex は Developer API キー台帳と独立するため、キー名も空にする。
         current_retry_api_key_name = None
@@ -1111,10 +1224,12 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                  # log.txt が直下にある旧構成などの場合
                  room_dir_path = log_dir_path
 
-            own_history_raw, _ = utils.load_chat_log_lazy(room_dir_path, limit=2000, min_turns=50)
+            with chat_latency.span("history"):
+                own_history_raw, _ = utils.load_chat_log_lazy(room_dir_path, limit=2000, min_turns=50)
         except Exception as e:
             print(f"  [Warning] Lazy load failed, falling back to full load: {e}")
-            own_history_raw = utils.load_chat_log(responding_ai_log_f)
+            with chat_latency.span("history"):
+                own_history_raw = utils.load_chat_log(responding_ai_log_f)
 
         messages = convert_raw_log_to_lc_messages(
             own_history_raw,
@@ -1131,7 +1246,12 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
 
     # スナップショット
     # スナップショット (history_log_path が responding_ai_log_f と異なる場合のみ)
-    if history_log_path and os.path.exists(history_log_path) and history_log_path != responding_ai_log_f:
+    # 厳密保存APIは絶対パス、ルーム管理は相対パスを返す場合がある。
+    same_history = (
+        history_log_path and responding_ai_log_f
+        and os.path.realpath(history_log_path) == os.path.realpath(responding_ai_log_f)
+    )
+    if history_log_path and os.path.exists(history_log_path) and not same_history:
         # [2026-02-14 FIX] フリーズ回避のため Lazy Loading
         try:
             h_dir = os.path.dirname(history_log_path)
@@ -1139,9 +1259,11 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                  h_room_dir = os.path.dirname(h_dir)
             else:
                  h_room_dir = h_dir
-            snapshot_history_raw, _ = utils.load_chat_log_lazy(h_room_dir, limit=2000, min_turns=50)
+            with chat_latency.span("history"):
+                snapshot_history_raw, _ = utils.load_chat_log_lazy(h_room_dir, limit=2000, min_turns=50)
         except Exception:
-            snapshot_history_raw = utils.load_chat_log(history_log_path)
+            with chat_latency.span("history"):
+                snapshot_history_raw = utils.load_chat_log(history_log_path)
 
         snapshot_messages = convert_raw_log_to_lc_messages(
             snapshot_history_raw,
@@ -1158,7 +1280,8 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
     # Discordグループ会話など、個別ログとは別管理の共有会話ログ。
     # 応答者本人の記憶・履歴に、グループ開始後の共有発言だけを合成する。
     if shared_history_log_path and os.path.exists(shared_history_log_path) and shared_history_log_path != responding_ai_log_f:
-        shared_history_raw = utils.load_chat_log(shared_history_log_path, single_file_only=True)
+        with chat_latency.span("history"):
+            shared_history_raw = utils.load_chat_log(shared_history_log_path, single_file_only=True)
         shared_messages = convert_raw_log_to_lc_messages(
             shared_history_raw,
             room_to_respond,
@@ -1179,42 +1302,16 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
     # プロンプトパーツの結合（添付ファイル等）
     final_prompt_parts = []
 
-    # --- [v32 画像メモリシステム] 過去の履歴から VIEW_IMAGE タグを抽出 ---
-    import re
-    view_image_pattern = re.compile(r'\[VIEW_IMAGE:\s*(.*?)\]')
-    history_loaded_images = []  # List of tuples: (img_path, source_role)
-
-    if not suppress_history_image_memory:
-        for i, msg in enumerate(reversed(messages[-15:])): # 最新15メッセージを後ろからスキャン
-            role = "unknown"
-            if isinstance(msg, HumanMessage):
-                role = "human"
-            elif isinstance(msg, AIMessage):
-                role = "ai"
-            elif isinstance(msg, ToolMessage):
-                role = "tool"
-
-            if isinstance(msg.content, str):
-                found_images = view_image_pattern.findall(msg.content)
-                for img_path in reversed(found_images): # 見つかった順（＝新しい順）に処理
-                    if not any(img[0] == img_path for img in history_loaded_images) and os.path.exists(img_path):
-                        history_loaded_images.append((img_path, role, i))
-                        if len(history_loaded_images) >= 3: # 最大3枚に制限
-                            break
-            elif isinstance(msg.content, list):
-                for part in reversed(msg.content):
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        found = view_image_pattern.findall(part.get("text", ""))
-                        for img_path in reversed(found):
-                            if not any(img[0] == img_path for img in history_loaded_images) and os.path.exists(img_path):
-                                history_loaded_images.append((img_path, role, i))
-                                if len(history_loaded_images) >= 3:
-                                    break
-                    if len(history_loaded_images) >= 3: break
-            if len(history_loaded_images) >= 3: break
-
-    # 古い順に戻す（モデルへの提示順序を自然にするため）
-    history_loaded_images.reverse()
+    # --- [v32 画像メモリシステム] 過去の履歴画像を抽出 ---
+    history_loaded_images = (
+        []
+        if suppress_history_image_memory
+        else _collect_history_image_paths(
+            messages,
+            room_to_respond,
+            active_attachment_paths=active_attachments,
+        )
+    )
 
     if history_loaded_images:
         for img_path, role, dist in history_loaded_images:
@@ -1250,28 +1347,27 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
             except Exception as e:
                 print(f"Past image memory load error: {e}")
     # -------------------------------------------------------------------------
+    history_attachment_paths = {os.path.realpath(img[0]) for img in history_loaded_images}
     if active_attachments:
         from pathlib import Path
+        from chat_attachment_parts import build_attachment_part, legacy_attachment_type
+
         for file_path_str in active_attachments:
             try:
+                # 同じ実体が履歴画像に入っている場合は二重にモデルへ渡さない。
+                if os.path.realpath(file_path_str) in history_attachment_paths:
+                    continue
                 path_obj = Path(file_path_str)
-                display_name = '_'.join(path_obj.name.split('_')[1:]) or path_obj.name
-                kind = filetype.guess(file_path_str)
-                if kind and kind.mime.startswith('image/'):
-                    with open(file_path_str, "rb") as f:
-                        encoded_string = base64.b64encode(f.read()).decode("utf-8")
-                    final_prompt_parts.append({"type": "text", "text": f"- [{display_name}]"})
-                    final_prompt_parts.append({"type": "image_url", "image_url": {"url": f"data:{kind.mime};base64,{encoded_string}"}})
-                elif kind and (kind.mime.startswith('audio/') or kind.mime.startswith('video/')):
-                    with open(file_path_str, "rb") as f:
-                        encoded_string = base64.b64encode(f.read()).decode("utf-8")
-                    final_prompt_parts.append({"type": "text", "text": f"- [{display_name}]"})
-                    final_prompt_parts.append({"type": "file", "source_type": "base64", "mime_type": kind.mime, "data": encoded_string})
-                else:
-                    content = path_obj.read_text(encoding='utf-8', errors='ignore')
-                    final_prompt_parts.append({"type": "text", "text": f"- [{display_name}]:\n{content}"})
-            except Exception as e:
-                print(f"添付ファイル処理エラー: {e}")
+                part = build_attachment_part(
+                    path_obj.read_bytes(), path_obj.name, legacy_attachment_type(path_obj),
+                    native_pdf=current_provider == "google",
+                )
+                if part["type"] != "text":
+                    final_prompt_parts.append({"type": "text", "text": f"- [{path_obj.name}]"})
+                final_prompt_parts.append(part)
+            except Exception as exc:
+                print(f"添付ファイル処理エラー: {type(exc).__name__}")
+                final_prompt_parts.append({"type": "text", "text": f"（添付ファイル「{Path(file_path_str).name}」を読み取れませんでした）"})
 
     if (is_first_responder or force_user_prompt_parts) and user_prompt_parts:
         final_prompt_parts.extend(user_prompt_parts)
@@ -1373,16 +1469,6 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
         print("\n  [Debug] --- 送信メッセージ構成確認 ---")
         for i, m in enumerate(messages):
             role = "USER" if isinstance(m, HumanMessage) else "AGENT"
-            m_content = getattr(m, 'content', '')
-            if isinstance(m_content, list):
-                text_part = ""
-                for p in m_content:
-                    if isinstance(p, dict) and p.get('type') == 'text':
-                        text_part += p.get('text', '')
-                preview = text_part[:60].replace('\n', ' ') + "..."
-            else:
-                preview = str(m_content)[:60].replace('\n', ' ') + "..."
-
             # セクション境界の表示
             if summary_idx is not None:
                 if i == 0 and summary_idx > 0:
@@ -1394,7 +1480,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
 
             is_summary = (i == summary_idx)
             label = " [SUMMARY]" if is_summary else ""
-            print(f"    {i:02d}: {role}{label} | {preview}")
+            print(f"    {i:02d}: {role}{label}")
         print("  [Debug] ------------------------------\n")
 
     # 現在のチャット欄にあるメッセージ数（新規追加分を除く）をUIに伝える
@@ -1405,9 +1491,9 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
     # [2026-02-15 FIX] Clean key name before checking exhaustion
     clean_current_retry_api_key_name = (
         config_manager._clean_api_key_name(current_retry_api_key_name)
-        if not is_vertex_connection else None
+        if uses_developer_key else None
     )
-    if not is_vertex_connection and config_manager.is_key_exhausted(
+    if uses_developer_key and config_manager.is_key_exhausted(
         clean_current_retry_api_key_name,
         model_name=model_name,
     ):
@@ -1448,11 +1534,21 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
         clean_key_name = config_manager._clean_api_key_name(current_retry_api_key_name)
         api_key = config_manager.GEMINI_API_KEYS.get(clean_key_name)
 
-    if not is_vertex_connection and (not api_key or api_key.startswith("YOUR_API_KEY")):
+    if uses_developer_key and (not api_key or api_key.startswith("YOUR_API_KEY")):
         error_msg = AIMessage(content=f"[エラー: APIキー '{current_retry_api_key_name}' が無効です。]")
         yield ("initial_count", len(messages))
         yield ("values", {"messages": messages + [error_msg]})
         return
+
+
+
+    # 単独ユーザーの未加工テキストに限定し、接続情報や本文は追加保存しない。
+    from agent.decision_runtime import plain_submission
+    decision_eligible = bool(
+        uses_developer_key and is_first_responder and not autonomous_action_mode
+        and not force_user_prompt_parts and not active_participants and not active_attachments
+        and plain_submission(user_prompt_parts, messages)
+    )
 
     # Agent State 初期化 (messages は確定済み、初期カウント yield 済み)
     initial_state = {
@@ -1462,7 +1558,9 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
         # グラフ内の全ノードで同一接続を使う。Vertex 接続辞書自体は
         # 外部ログへ出さず、状態引き渡し専用とする。
         "_gemini_connection": gemini_connection,
+        "_decision_eligible": decision_eligible,
         "generation_config": effective_settings,
+        "custom_system_prompt": agent_args.get("custom_system_prompt"),
         "send_core_memory": effective_settings.get("send_core_memory", True),
         "send_scenery": effective_settings.get("send_scenery", True),
         "send_notepad": effective_settings.get("send_notepad", True),
@@ -1478,6 +1576,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
         "skip_tool_execution": skip_tool_execution_flag,
         "tool_use_enabled": config_manager.is_tool_use_enabled(room_to_respond),
         "autonomous_action": autonomous_action_mode,
+        "project_read_owner_conversation": agent_args.get("project_read_owner_conversation") is True,
         "autonomous_trigger_source": str(agent_args.get("autonomous_trigger_source") or "autonomous"),
         "autonomous_timeline_id": str(agent_args.get("autonomous_timeline_id") or ""),
         "autonomy_finalization_pending": False,
@@ -1494,7 +1593,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
     tool_use_enabled = initial_state.get("tool_use_enabled", True)
 
     # --- [Phase 1.5] API Key Rotation Loop ---
-    max_retries = 10
+    max_retries = gemini_retry_policy.MAX_RETRIES
     retry_count = 0
     local_503_retry_count = 0 # 503エラー専用の再試行カウンタ
     max_local_503_retries, rotate_after_503_exhausted = _gemini_503_outer_retry_policy(
@@ -1511,12 +1610,13 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
             checkpoint_lite_request(lite_scope)
             # 情景描写が未取得の場合は、現在のAPIキーで取得を試みる（ローテーション対象にするため）
             if not latest_state_values.get("scenery_text") or not latest_state_values.get("location_name"):
-                print(f"  - [Invoke] 情景描写を遅延生成中... (Key: {current_retry_api_key_name})")
+                print("  - [Invoke] 情景描写を遅延生成中...")
                 from agent.scenery_manager import generate_scenery_context
-                loc_name, _, scen_text = generate_scenery_context(
-                    latest_state_values.get("room_name", room_to_respond), api_key,
-                    season_en=season_en, time_of_day_en=time_of_day_en,
-                )
+                with chat_latency.span("scenery", model="summarization"):
+                    loc_name, _, scen_text = generate_scenery_context(
+                        latest_state_values.get("room_name", room_to_respond), api_key,
+                        season_en=season_en, time_of_day_en=time_of_day_en,
+                    )
                 latest_state_values["location_name"] = loc_name
                 latest_state_values["scenery_text"] = scen_text
 
@@ -1556,7 +1656,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                     thread_error.append(stream_e)
                     q.put(("ERROR", None))
 
-            t = threading.Thread(target=run_stream, daemon=True)
+            t = threading.Thread(target=chat_latency.bind_worker(run_stream), daemon=True)
             t.start()
 
             while True:
@@ -1624,6 +1724,11 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                         if isinstance(public_payload.get("generation_config"), dict):
                             public_payload["generation_config"] = dict(public_payload["generation_config"])
                             public_payload["generation_config"].pop("gemini_connection", None)
+                            openai = public_payload["generation_config"].get("openai_settings")
+                            if isinstance(openai, dict):
+                                public_payload["generation_config"]["openai_settings"] = {
+                                    key: value for key, value in openai.items() if key != "api_key"
+                                }
                         yield (mode, public_payload)
                     else:
                         yield (mode, payload)
@@ -1695,7 +1800,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                 yield ("initial_count", len(latest_state_values.get("messages", [])))
                 yield (
                     "values",
-                    {"messages": latest_state_values.get("messages", []) + [AIMessage(content=msg_text)]},
+                    {"_agent_response_failure": True, "messages": latest_state_values.get("messages", []) + [AIMessage(content=msg_text)]},
                 )
                 return
 
@@ -1704,12 +1809,12 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                 err_content = f"[エラー: AIモデル実行中にエラーが発生しました: {e}]"
                 full_messages = latest_state_values.get("messages", []) + [AIMessage(content=err_content)]
                 yield ("initial_count", len(latest_state_values.get("messages", []))) # Ensure initial_count is yielded
-                yield ("values", {"messages": full_messages})
+                yield ("values", {"_agent_response_failure": True, "messages": full_messages})
                 return
 
-            if is_503 and local_503_retry_count < max_local_503_retries:
+            wait_time = gemini_retry_policy.unavailable_delay(local_503_retry_count, max_local_503_retries)
+            if is_503 and wait_time is not None:
                 local_503_retry_count += 1
-                wait_time = local_503_retry_count * 2 # 2, 4, 6秒と待機を増やす
                 print(f"  [Warning] 503 UNAVAILABLE (Overloaded) detected. Retrying on SAME key '{current_retry_api_key_name}' (attempt {local_503_retry_count}/{max_local_503_retries}) after {wait_time}s...")
                 wait_lite_retry(wait_time, lite_scope)
                 continue # 同一キーで再試行
@@ -1725,7 +1830,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                     "キー切替へ進まず今回の処理を中断します。"
                 )
                 yield ("initial_count", len(latest_state_values.get("messages", [])))
-                yield ("values", {"messages": latest_state_values.get("messages", []) + [AIMessage(content=msg_text)]})
+                yield ("values", {"_agent_response_failure": True, "messages": latest_state_values.get("messages", []) + [AIMessage(content=msg_text)]})
                 return
 
             # --- [2026-02-18 NEW] 有料キーの最終防波堤ロジック ---
@@ -1734,9 +1839,9 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
             is_paid_key = clean_current_key in paid_key_names
 
             # 429エラーかつ有料キーの場合、即座にローテーションせず少し粘る
-            if is_429 and is_paid_key and retry_count < 3:
+            wait_time = gemini_retry_policy.paid_quota_delay(retry_count)
+            if is_429 and is_paid_key and wait_time is not None:
                 retry_count += 1
-                wait_time = 5 * retry_count
                 print(f"  [Paid Key Backoff] 有料キー '{current_retry_api_key_name}' で 429 エラー。{wait_time}秒待機して再試行します... ({retry_count}/3)")
                 wait_lite_retry(wait_time, lite_scope)
                 continue
@@ -1750,18 +1855,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
             # ローテーションへ進む前にカウンタをリセット
             local_503_retry_count = 0
 
-            # Rotation有効確認 (グローバル設定をベースにし、個別設定が明示的にある場合のみ上書き)
-            enable_rotation = config_manager.CONFIG_GLOBAL.get("enable_api_key_rotation", True)
-            room_rotation_override = effective_settings.get("enable_api_key_rotation")
-
-            # [2026-02-19 FIX] ルームのプロバイダ設定が「共通設定(None)」の場合は、
-            # 個別ローテーション設定(False等)が残っていてもグローバルに従う
-            room_provider = effective_settings.get("provider") # これは get_effective_settings で解決済み
-            # 実際には get_effective_settings 側でルーム設定に provider がない場合はグローバルが返るが、
-            # room_config.json の生の override_settings を確認する必要があるかもしれない。
-            # しかし、より安全なのは global を優先し、明らかに個別設定が生きている時だけ override すること。
-            if room_rotation_override is not None:
-                enable_rotation = room_rotation_override
+            enable_rotation = gemini_retry_policy.rotation_enabled(effective_settings, config_manager.CONFIG_GLOBAL)
 
             if not enable_rotation:
                 # ローテーションOFF時に沈黙しないよう、エラーを通知
@@ -1770,7 +1864,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                     error_msg = f"[エラー: API割り当て制限(429)を超過しました。モデル: {failed_model} / キー: {current_retry_api_key_name}]"
                 else:
                     error_msg = f"[エラー: サーバーが一時的に利用不可(503)です。モデル: {failed_model} / キー: {current_retry_api_key_name}]"
-                yield ("values", {"messages": latest_state_values.get("messages", []) + [AIMessage(content=error_msg)]})
+                yield ("values", {"_agent_response_failure": True, "messages": latest_state_values.get("messages", []) + [AIMessage(content=error_msg)]})
                 return
 
             # 429 の場合のみキーを枯渇済みとしてマーク
@@ -1834,7 +1928,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                      msg_text = f"[エラー: サーバーが一時的に利用不可(503)です。利用可能なすべてのAPIキーを試しましたが、成功しませんでした。 (モデル: {failed_model})]"
                  error_msg = AIMessage(content=msg_text)
                  yield ("initial_count", len(latest_state_values.get("messages", [])))
-                 yield ("values", {"messages": latest_state_values.get("messages", []) + [error_msg]})
+                 yield ("values", {"_agent_response_failure": True, "messages": latest_state_values.get("messages", []) + [error_msg]})
                  return
 
             tried_keys.add(next_key_name)
@@ -1842,7 +1936,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
             checkpoint_lite_request(lite_scope)
 
             # [2026-02-15 FIX] バックオフ待機を入れて安定化させる
-            wait_time = 1.0 + (retry_count * 0.5)
+            wait_time = gemini_retry_policy.rotation_delay(retry_count)
             print(f"  [Rotation] Switching key: '{current_retry_api_key_name}' -> '{next_key_name}' (Wait {wait_time}s...)")
             wait_lite_retry(wait_time, lite_scope)
 
@@ -1863,7 +1957,7 @@ def invoke_nexus_agent_stream(agent_args: dict) -> Iterator[Dict[str, Any]]:
                 raise
             traceback.print_exc()
             yield ("initial_count", len(latest_state_values.get("messages", [])))
-            yield ("values", {"messages": [AIMessage(content=f"[エラー: 予期せぬ例外が発生しました: {e}]")]})
+            yield ("values", {"_agent_response_failure": True, "messages": [AIMessage(content=f"[エラー: 予期せぬ例外が発生しました: {e}]")]})
             return
 
 
@@ -1899,7 +1993,7 @@ def count_input_tokens(**kwargs):
 
         # UIからの引数で設定を上書き
         if lookback_days_arg is not None:
-            effective_settings["episodic_memory_lookback_days"] = lookback_days_arg
+            effective_settings["episode_memory_lookback_days"] = lookback_days_arg
         if enable_self_awareness_arg is not None:
             effective_settings["enable_self_awareness"] = enable_self_awareness_arg
 
@@ -1957,7 +2051,7 @@ def count_input_tokens(**kwargs):
 
         # --- [Step 2: エピソード記憶の取得] ---
         # エピソード記憶（中期記憶）の推定文字数
-        lookback_days_str = effective_settings.get("episodic_memory_lookback_days", "なし（無効）")
+        lookback_days_str = effective_settings.get("episode_memory_lookback_days", "なし（無効）")
 
         # EPISODIC_MEMORY_OPTIONS の値形式（「なし（無効）」「過去 1日」「過去 2週間」等）に対応
         episodic_memory_section = ""
@@ -2692,6 +2786,7 @@ def get_configured_llm(
     generation_config: dict = None,
     cached_content: str | None = None,
     connection: dict | None = None,
+    request_timeout: int = 600,
 ):
     """
     LangChain/LangGraph用の、設定済みChatGoogleGenerativeAIインスタンスを生成する。
@@ -2834,7 +2929,7 @@ def get_configured_llm(
         top_p=config.get("top_p", 0.95),
         max_output_tokens=flash_loop_guard_max_tokens,
         safety_settings=safety_settings,
-        timeout=600,
+        timeout=request_timeout,
         thinking_level=param_thinking_level,
         include_thoughts=param_include_thoughts,
     )

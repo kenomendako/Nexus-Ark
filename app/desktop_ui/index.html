@@ -1,0 +1,1218 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <title>Nexus Ark — 独自UI</title>
+  <meta name="theme-color" content="#fff0d5">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="icon" type="image/png" sizes="48x48" href="/desktop/favicon.png">
+  <link rel="apple-touch-icon" href="/desktop/apple-touch-icon.png">
+  <link rel="manifest" href="/desktop/manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="features.css">
+  <link rel="stylesheet" href="desktop.css">
+  <link rel="stylesheet" href="world_builder.css">
+  <link rel="stylesheet" href="room_management.css">
+  <link rel="stylesheet" href="user_guide.css">
+  <link rel="stylesheet" href="design_system.css">
+  <link rel="stylesheet" href="external_sns.css">
+  <link rel="stylesheet" href="desktop_chess.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body class="visual-hidden" data-theme="light" data-view="conversation">
+  <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M20 4C11 2 4 6 5 13c.5 4 5 6 9 3 4-3 4-8 6-12ZM4 21l9-11M8 16l-1-5m4 2 5-1"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 1-8 8H5l-3 3V11a9 9 0 0 1 18 0Z"/><path d="M7 9h8M7 13h5"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 5C8 2 3 4 3 4v15s5-2 9 1c4-3 9-1 9-1V4s-5-2-9 1Zm0 0v15"/></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><path d="M10 3h4l.6 2.3 1.7 1 2.3-.7 2 3.4-1.7 1.7v2l1.7 1.7-2 3.4-2.3-.7-1.7 1-.6 2.3h-4l-.6-2.3-1.7-1-2.3.7-2-3.4 1.7-1.7v-2L3.4 9l2-3.4 2.3.7 1.7-1z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6M10 15v6"/></symbol>
+      <symbol id="i-management" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="14" rx="2"/><path d="M9 7V4h6v3M4 14h16m-10 0v2h4v-2"/></symbol>
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 4v16m-7-7 7 7 7-7"/></symbol>
+      <symbol id="i-group" viewBox="0 0 24 24"><circle cx="9" cy="7" r="3.5"/><path d="M2 21v-2a7 7 0 0 1 14 0v2M16 4a3.5 3.5 0 0 1 0 7m2 2a6 6 0 0 1 4 6v2"/></symbol>
+      <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+      <symbol id="i-hand" viewBox="0 0 24 24"><path d="M7 12V7a1.5 1.5 0 0 1 3 0v4-7a1.5 1.5 0 0 1 3 0v7-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v8c0 4-3 6-6 6-2 0-4-1-6-3l-4-5a1.5 1.5 0 0 1 2-2l2 2"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></symbol>
+    </defs>
+  </svg>
+
+  <img id="page-scenery" class="page-scenery" alt="" aria-hidden="true" hidden>
+  <div class="app-frame">
+    <nav class="navigation" aria-label="メインメニュー">
+      <button type="button" class="nav-item active" data-page="conversation" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg>会話</button>
+      <button type="button" class="nav-item" data-page="records"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>記録</button>
+      <button type="button" class="nav-item" data-page="management"><svg class="icon" aria-hidden="true"><use href="#i-management"/></svg>管理</button>
+      <button type="button" class="nav-item" data-page="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>設定</button>
+    </nav>
+    <button class="drawer-scrim" id="drawer-scrim" aria-label="メニューを閉じる" tabindex="-1" hidden></button>
+    <aside class="sidebar room-drawer" id="sidebar" aria-label="メニュー" hidden>
+      <div class="drawer-heading"><h2>メニュー</h2><button type="button" id="close-room-drawer" class="icon-button" aria-label="メニューを閉じる"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <h3>ルーム</h3>
+      <div class="room-picker"><label class="sr-only" for="room-select">ルームを選ぶ</label><select id="room-select"></select><small id="room-count"></small><button type="button" class="text-button room-management-link" id="room-management-open" disabled>ルームを作成・管理</button></div>
+      <div class="room-shortcuts">
+        <div class="room-location">
+          <span>現在地</span>
+          <button id="location-name" type="button" class="text-button" aria-controls="location-panel" aria-label="現在地から場所を移動" disabled>未接続</button>
+          <button type="button" id="mobile-location-image-button" aria-label="現在地画像を拡大" hidden><img id="mobile-location-image" alt="現在地画像"></button>
+        </div>
+        <button id="response-model-button" type="button" class="text-button" aria-haspopup="dialog" disabled>応答モデル</button>
+        <span id="room-effective-model" hidden></span>
+        <button id="theme-button" type="button" class="icon-button theme-button" aria-label="ダーク表示にする"><svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg></button>
+      </div>
+      <h3 id="together-heading">一緒に過ごす（暮らし）</h3>
+      <div class="drawer-together" role="group" aria-labelledby="together-heading">
+        <button id="composer-open-closet" type="button">クローゼット<small>着替える</small></button>
+        <button id="composer-open-chess" type="button">チェス<small>ペルソナと対戦する</small></button>
+        <button id="open-autonomy-memo" type="button" aria-haspopup="dialog">書き置き<small aria-hidden="true">伝言を残す</small></button>
+        <button id="composer-open-atelier" type="button">アトリエ<small>作品を見る</small></button>
+        <button id="composer-open-letters" type="button">手紙箱<span id="letters-unread" hidden></span><small>手紙を読む</small></button>
+        <button id="drawer-open-items" type="button">アイテム管理<small>所持品・作成</small></button>
+        <button id="drawer-open-world" type="button">ワールド・ビルダー<small>世界・場所を作る</small></button>
+      </div>
+      <h3>会話の補助</h3>
+      <div class="drawer-actions">
+        <button id="open-chat-search" type="button" disabled>🔍 会話履歴を検索</button>
+        <button type="button" id="drawer-group-chat-open" aria-haspopup="dialog" hidden>グループ会話</button>
+      </div>
+    </aside>
+
+    <main id="main-content" class="main-content">
+      <header class="main-header">
+        <div class="page-heading">
+          <button type="button" id="menu-button" class="icon-button room-trigger" aria-label="メニュー（ルーム・暮らし）" title="メニュー（ルーム・暮らし）" aria-expanded="false" aria-controls="sidebar"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg><span id="menu-unread" class="unread-dot" hidden></span><span id="conversation-name">ルーム</span></button>
+          <h1 id="page-title" class="sr-only">会話</h1>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="guide-open" class="icon-button" aria-label="使い方ガイド" title="使い方ガイド" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg></button>
+          <button type="button" id="chat-search-toggle" class="icon-button desktop-only-header-btn" aria-label="会話履歴を検索" title="会話履歴を検索" aria-expanded="false" aria-controls="chat-search-bar"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></button>
+          <button type="button" id="heartbeat-open" class="text-button" hidden>鼓動ゲーム</button>
+          <button type="button" id="group-chat-open" class="icon-button" aria-label="グループ会話" title="グループ会話" aria-haspopup="dialog" hidden><svg class="icon" aria-hidden="true"><use href="#i-group"/></svg></button>
+          <button type="button" id="avatar-toggle" class="icon-button" aria-label="アバターと現在地の補助欄" title="アバターと現在地の補助欄" aria-expanded="false" aria-controls="visual-panel"><svg class="icon" aria-hidden="true"><use href="#i-person"/></svg></button>
+        </div>
+      </header>
+
+      <section id="conversation-view" class="workspace" aria-label="会話画面">
+        <div class="conversation-panel">
+          <section id="onboarding-banner" aria-labelledby="onboarding-title">
+            <div>
+              <h2 id="onboarding-title">Nexus Ark へようこそ</h2>
+              <ol>
+                <li>Gemini APIキーを登録する</li>
+                <li>そのまま話しかけて会話を始める</li>
+              </ol>
+            </div>
+            <div class="onboarding-actions">
+              <button id="gemini-key-first-setup" type="button" class="primary-button" hidden>Gemini APIキーを登録</button>
+              <button id="onboarding-guide" type="button" class="text-button" aria-haspopup="dialog">使い方ガイドを開く</button>
+            </div>
+          </section>
+          <div id="conversation-mode-status" class="conversation-mode-status" hidden><span id="group-mode-status"></span><button type="button" id="group-chat-end" class="text-button" hidden>終了して一対一に戻る</button><span id="group-chat-status" role="status"></span><button id="unmask-chat" class="text-button" hidden>会話のマスクを解除</button></div>
+          <section id="chat-search-bar" class="chat-search-bar" aria-label="会話履歴の検索" hidden>
+            <form id="chat-search-form" class="chat-search-form">
+              <label class="sr-only" for="chat-search-input">会話履歴を検索</label>
+              <input id="chat-search-input" type="search" maxlength="200" placeholder="過去の会話からキーワード検索…">
+              <button id="chat-search-submit" type="submit" class="primary-button">検索</button>
+              <button id="chat-search-close" type="button" class="text-button">閉じる</button>
+            </form>
+            <p id="chat-search-status" role="status"></p>
+            <ul id="chat-search-results" class="chat-search-results" hidden></ul>
+          </section>
+          <section id="heartbeat-chat" aria-label="鼓動ゲーム" hidden></section>
+          <div id="chat-viewport">
+            <div id="chat-drop-hint" hidden>ここにファイルをドロップして添付</div>
+            <button id="show-chat-history" type="button" class="secondary-button" hidden>会話履歴を表示する</button>
+            <div id="messages" class="messages" tabindex="0" aria-label="会話履歴"></div>
+          </div>
+          <div class="composer-area">
+            <button id="jump-latest" type="button" aria-label="最新の発言へ" title="最新の発言へ" hidden><svg class="icon" aria-hidden="true"><use href="#i-arrow-down"/></svg></button>
+            <div id="playback-controls" class="playback-controls" hidden><span id="playback-status" role="status">確認音を再生中</span><button id="stop-preview-audio" type="button" class="secondary-button">■ 停止</button></div>
+            <div id="voice-recording-bar" class="voice-recording-bar" hidden><span id="voice-recording-status" role="status"></span><button id="voice-recording-stop" type="button" class="primary-button">録音終了して文字起こし</button><button id="voice-recording-cancel" type="button" class="text-button">キャンセル</button></div>
+            <input id="chat-image-file" type="file" multiple accept="image/*,audio/*,video/*,text/*,.pdf,.md,.py,.json,.html,.css,.js" hidden>
+            <input id="voice-audio-file" type="file" accept="audio/*,.wav,.mp3,.m4a,.mp4,.webm,.ogg" hidden>
+            <div id="chat-image-controls" hidden>
+              <span id="chat-image-status" role="status"></span>
+              <div id="chat-image-preview" class="message-attachments" hidden></div>
+            </div>
+            <form id="composer" class="composer">
+              <div id="composer-tools" class="composer-tools">
+                <button id="composer-tools-toggle" type="button" aria-label="入力欄の操作" title="添付・画像生成・音声入力・会話ツール" aria-expanded="false" aria-controls="composer-tool-list" disabled><span aria-hidden="true">＋</span></button>
+                <div id="composer-tool-list" class="composer-tool-list" hidden>
+                  <div class="composer-tool-group" aria-hidden="true">送る・添付</div>
+                  <button id="choose-chat-image" type="button" disabled>ファイルを添付<small>画像・音声・動画・文書 · 最大10件、各20 MiB・合計50 MiB以下</small></button>
+                  <button id="open-past-attachments" type="button" disabled>📎 過去の添付を再利用<small>以前の添付や生成画像を次の送信へ</small></button>
+                  <button id="open-user-image-gen" type="button" disabled>🎨 画像を生成<small>文脈プロンプト・参照画像から作成して添付</small></button>
+                  <button id="voice-record-button" type="button" disabled>🎙️ 音声で入力（録音）<small>マイクで話して文字起こし</small></button>
+                  <button id="voice-file-button" type="button" disabled>🎧 音声ファイルから文字起こし<small>WAV / MP3 / M4A / WebM / OGG · 20 MiB以下</small></button>
+                  <div class="composer-tool-group" aria-hidden="true">会話ツール</div>
+                  <button id="conversation-tools-button" type="button" aria-haspopup="dialog" disabled>アイテム<small aria-hidden="true">贈る・使う</small></button>
+                  <button id="hide-chat-history" type="button">会話を隠す<small>履歴を一時的に隠します。入力欄は表示されます</small></button>
+                  <div class="composer-mask-row" role="group" aria-label="文字列マスク">
+                    <button id="toggle-chat-mask" type="button" role="switch" aria-checked="false">
+                      <span>文字列マスク<small id="composer-mask-summary"></small></span>
+                      <span class="mask-switch" aria-hidden="true"></span>
+                    </button>
+                    <button id="open-chat-mask-settings" type="button" aria-label="文字列マスクのルールを編集">
+                      <svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg>マスク設定
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <label class="sr-only" for="message-input">メッセージ</label>
+              <textarea id="message-input" aria-describedby="send-hint" rows="2" maxlength="12000" enterkeyhint="enter" placeholder="話しかける…"></textarea>
+              <span id="send-hint" class="sr-only">Enterで改行 · Shift＋Enterで送信</span>
+              <button id="update-history" type="button" class="icon-button refresh-icon" title="履歴を更新" aria-label="履歴を更新" disabled>↻</button>
+              <button id="send-button" disabled type="submit" class="send-button" aria-label="メッセージを送信"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg><span class="stop-icon" aria-hidden="true">■</span></button>
+            </form>
+            <div id="chat-token-usage" class="chat-token-usage" aria-live="polite" hidden></div>
+            <span id="pending-label" aria-live="polite"></span>
+          </div>
+        </div>
+
+        <div id="avatar-pane-divider" class="avatar-pane-divider" role="separator" tabindex="0"
+             aria-label="アバター欄の広さ" aria-controls="visual-panel" aria-orientation="vertical" hidden></div>
+        <aside class="visual-panel" id="visual-panel" aria-label="アバターと現在地" tabindex="0" hidden>
+          <div class="visual-panel-bar">
+          <div class="visual-panel-tabs" role="tablist" aria-label="補助欄の切り替え">
+            <button type="button" role="tab" id="visual-tab-avatar" aria-selected="true" aria-controls="avatar-panel">アバター</button>
+            <button type="button" role="tab" id="visual-tab-location" aria-selected="false" aria-controls="location-panel" tabindex="-1">現在地</button>
+          </div>
+          <div class="avatar-scene-heading" id="visual-avatar-tools">
+            <h2 id="avatar-name">ルーム</h2>
+            <label class="sr-only" for="avatar-touch-contact">触れ方</label>
+            <select id="avatar-touch-contact" title="触れ方"><option value="fingertip">指先</option><option value="lips">唇</option><option value="palm">手のひら</option></select>
+            <button type="button" id="avatar-hand-offer" title="手を差し出す" aria-label="手を差し出す" class="text-button" disabled hidden>手を差し出す</button>
+            <button type="button" id="avatar-touch-scroll" class="text-button" aria-controls="avatar-touch-settings">設定へ ↓</button>
+            <button type="button" id="avatar-touch-close" class="secondary-button" aria-label="タッチ設定を閉じる" aria-controls="avatar-touch-settings" hidden>閉じる</button>
+            <div class="avatar-actions" id="avatar-actions">
+              <button type="button" id="avatar-action-toggle" class="icon-button" aria-expanded="false" aria-controls="avatar-action-list" aria-label="アバターの設定" title="アバターの設定"><svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg></button>
+              <div id="avatar-action-list" class="avatar-action-list" hidden>
+                <button type="button" id="avatar-expression-open">アバター・表情管理</button>
+                <button type="button" id="avatar-touch-settings-open" aria-expanded="false" aria-controls="avatar-touch-settings" disabled>タッチ機能設定</button>
+              </div>
+            </div>
+          </div>
+          <button type="button" class="text-button" id="visual-location-tools" hidden>ワールド・ビルダー</button>
+          </div>
+        <section class="avatar-panel" id="avatar-panel" role="tabpanel" aria-labelledby="visual-tab-avatar">
+          <div class="avatar-scene">
+            <img id="avatar-scenery" class="avatar-scenery" alt="" hidden>
+            <div class="scene-window" aria-hidden="true"></div>
+
+            <span id="avatar-heartbeat-state" role="status" hidden></span>
+            <div id="avatar-art" class="avatar-art" hidden>
+              <button type="button" id="avatar-art-touch" aria-label="イラストに触れる" disabled>
+                <span class="avatar-figure">
+                  <img id="avatar-card" class="avatar-card" alt="アバター画像" draggable="false" hidden>
+                  <video id="avatar-video-card" class="avatar-card" aria-label="アバター動画" muted loop playsinline hidden></video>
+                  <span id="avatar-region-cheek" class="avatar-touch-region" aria-hidden="true" hidden><span>頬</span></span>
+                  <span id="avatar-region-hand" class="avatar-touch-region" aria-hidden="true" hidden><span>手</span></span>
+                  <span id="avatar-custom-regions" aria-hidden="true"></span>
+                  <span id="avatar-touch-glow" aria-hidden="true" hidden></span>
+                  <span id="avatar-hand-offer-glow" aria-hidden="true" hidden></span>
+                  <span id="avatar-heartbeat-pulse" aria-hidden="true"></span>
+                  <span id="avatar-touch-preview" aria-hidden="true" hidden></span>
+                </span>
+              </button>
+            </div>
+            <div id="avatar-notices">
+              <small id="avatar-touch-status" role="status"></small>
+              <small id="avatar-hand-offer-status" role="status"></small>
+            </div>
+          </div>
+          <div class="avatar-interaction">
+            <div id="avatar-touch-sharing" hidden>
+              <p id="avatar-touch-sharing-status" role="status"></p>
+              <div class="avatar-touch-options">
+                <button type="button" id="avatar-touch-use-shared" class="secondary-button" hidden>共有済みの設定を使う</button>
+                <button type="button" id="avatar-touch-share-local" class="secondary-button" hidden>この端末の設定を共有</button>
+                <button type="button" id="avatar-touch-reload" class="text-button" hidden>共有設定を読み直す</button>
+              </div>
+            </div>
+            <section id="avatar-touch-settings" aria-label="タッチ機能設定" hidden>
+              <h3>アバターの触れる範囲</h3>
+              <div class="avatar-touch-options" id="avatar-touch-source" hidden>
+                <label for="avatar-touch-slot">画像・表情</label>
+                <select id="avatar-touch-slot" style="max-width:100%"></select>
+              </div>
+              <p id="avatar-touch-inherited" hidden>待機画像の設定を使っています。保存すると、この画像だけの設定になります。</p>
+              <p>範囲をドラッグして移動し、縁のつまみで大きさを変えられます。</p>
+              <div class="avatar-touch-options">
+                <label for="avatar-touch-part">登録済み部位</label>
+                <select id="avatar-touch-part"><option value="cheek">頬</option><option value="hand">手</option></select>
+                <button type="button" id="avatar-region-new" aria-expanded="false" aria-controls="avatar-region-new-row" class="text-button">＋ 新規追加</button>
+              </div>
+              <form class="avatar-touch-options" id="avatar-region-new-row" hidden>
+                <label for="avatar-region-new-name">新しい部位の名前</label>
+                <input type="text" id="avatar-region-new-name" maxlength="24" autocomplete="off" placeholder="例：右手">
+                <button type="submit" id="avatar-region-add" class="secondary-button" disabled>この部位を追加</button>
+              </form>
+              <p>左右はアバター本人から見た向きです。</p>
+              <div class="avatar-touch-options" id="avatar-region-name-row">
+                <label for="avatar-region-name">部位名</label>
+                <input type="text" id="avatar-region-name" maxlength="24" autocomplete="off">
+                <button type="button" id="avatar-region-remove" class="text-button">この範囲を削除</button>
+              </div>
+              <div class="avatar-touch-options">
+                <label><input type="checkbox" id="avatar-touch-enable">範囲を使う</label>
+                <label for="avatar-region-reaction">専用反応</label>
+                <select id="avatar-region-reaction"><option value="none">なし</option><option value="hand">握り返し</option><option value="cheek">頬撫で</option><option value="heartbeat">鼓動</option></select>
+              </div>
+              <fieldset id="avatar-heartbeat-controls">
+                <legend>鼓動の調整（このブラウザ）</legend>
+                <label><input type="checkbox" id="avatar-heartbeat-sound" checked>鼓動の心音</label>
+                <div class="heartbeat-levels">
+                  <label for="avatar-heartbeat-volume">心音の音量</label>
+                  <input type="range" id="avatar-heartbeat-volume" min="0" max="100" value="45">
+                  <output for="avatar-heartbeat-volume">45%</output>
+                  <label for="avatar-heartbeat-vibration">振動の強さ</label>
+                  <input type="range" id="avatar-heartbeat-vibration" min="0" max="100" value="50">
+                  <output for="avatar-heartbeat-vibration">50%</output>
+                </div>
+                <div class="avatar-touch-options">
+                  <label for="avatar-heartbeat-tone">心音の音質</label>
+                  <select id="avatar-heartbeat-tone">
+                    <option value="natural">低く自然な心音</option>
+                    <option value="clear">聞き取りやすい心音</option>
+                  </select>
+                </div>
+                <small>振動は長さで調整します。最初は端末の音量を下げてください。</small>
+                <div class="avatar-touch-options">
+                  <button type="button" id="avatar-heartbeat-test">♥ 鼓動を試す</button>
+                  <span id="avatar-heartbeat-result" role="status"></span>
+                </div>
+              </fieldset>
+              <details id="avatar-touch-numeric">
+                <summary>タッチ範囲を数値で調整</summary>
+                <div class="avatar-touch-sliders">
+                  <label for="avatar-touch-x">左右</label><input type="range" id="avatar-touch-x" min="0" max="100">
+                  <label for="avatar-touch-y">上下</label><input type="range" id="avatar-touch-y" min="0" max="100">
+                  <label for="avatar-touch-width">幅</label><input type="range" id="avatar-touch-width" min="4" max="100">
+                  <label for="avatar-touch-height">高さ</label><input type="range" id="avatar-touch-height" min="4" max="100">
+                </div>
+              </details>
+              <details id="avatar-contact-options">
+                <summary>触れるときに使う部位</summary>
+                <p>このルームの端末で共有します。追加・変更・削除は「部位一覧を保存」で反映されます。部位は最低1件残してください。</p>
+                <p id="avatar-contact-validation" role="status"></p>
+                <div id="avatar-contact-list"></div>
+                <div class="avatar-touch-options">
+                  <button type="button" id="avatar-contact-add" class="text-button">＋ 使う部位を追加</button>
+                  <button type="button" id="avatar-contact-undo" class="text-button" hidden>削除を取り消す</button>
+                  <button type="button" id="avatar-contact-refresh" class="text-button">一覧を読み直す</button>
+                  <button type="button" id="avatar-contact-save" class="secondary-button">部位一覧を保存</button>
+                </div>
+                <p id="avatar-contact-status" role="status"></p>
+              </details>
+              <div class="avatar-touch-options">
+                <label for="avatar-two-finger-contact">2本指タップ</label>
+                <select id="avatar-two-finger-contact"><option value="">割り当てなし</option><option value="fingertip">指先</option><option value="lips">唇</option><option value="palm">手のひら</option></select>
+              </div>
+              <details id="avatar-wording-settings">
+                <summary>会話に伝える表現</summary>
+                <div class="avatar-touch-options">
+                  <label for="avatar-wording-scope">表現の編集先</label>
+                  <select id="avatar-wording-scope"><option value="all">共通の表現</option></select>
+                  <label for="avatar-wording-contact">プレビューで使う部位</label>
+                  <select id="avatar-wording-contact"></select>
+                </div>
+                <p>空欄の動作は共通か既定の表現を使います。「引き継ぐ」を選ぶと、助詞も同じ順で適用されます。</p>
+                <div id="avatar-wording-fields" class="avatar-wording-fields"></div>
+              </details>
+              <div id="avatar-touch-conflict" hidden>
+                <p role="status">別の画面でタッチ設定が更新されました。この端末の調整を残しています。</p>
+                <div class="avatar-touch-options">
+                  <button type="button" id="avatar-touch-use-latest" class="secondary-button">共有済みの設定を使う</button>
+                  <button type="button" id="avatar-touch-save-local" class="secondary-button">この端末の調整を保存</button>
+                </div>
+              </div>
+              <div class="avatar-touch-options">
+                <button type="button" id="avatar-touch-reset" class="text-button">この画像のタッチ範囲をリセット</button>
+                <button type="button" id="avatar-touch-undo-reset" class="text-button" hidden>リセットを取り消す</button>
+              </div>
+              <footer class="avatar-touch-options avatar-touch-footer">
+                <span id="avatar-touch-save-status" role="status"></span>
+                <button type="button" id="avatar-touch-cancel" class="text-button">閉じる</button>
+                <button type="button" id="avatar-touch-save" class="secondary-button">タッチ設定を保存</button>
+              </footer>
+            </section>
+          </div>
+        </section>
+        <section id="location-panel" class="location-panel" role="tabpanel" aria-labelledby="visual-tab-location" hidden>
+          <figure class="location-preview" id="location-preview"><button id="location-image-button" aria-label="現在地画像を拡大"><img id="location-image" alt="現在地画像"></button><figcaption><span id="location-caption">現在地：未接続</span></figcaption></figure>
+          <p id="location-effective"></p>
+          <div class="room-control-field">
+            <label for="location-choice">移動先</label>
+            <select id="location-choice" disabled></select>
+          </div>
+          <p id="location-status" role="status"></p>
+          <div class="room-control-actions">
+            <button type="button" id="location-refresh" class="text-button">再取得</button>
+            <button type="button" id="location-save" class="primary-button" disabled>移動する</button>
+          </div>
+          <details id="current-scenery">
+            <summary>情景描写</summary>
+            <p id="current-scenery-status" role="status"></p>
+            <p id="current-scenery-text"></p>
+            <div class="room-control-actions">
+              <button id="current-scenery-regenerate" type="button" class="soft-button">情景テキストを再生成</button>
+            </div>
+            <img id="current-scenery-image" class="scenery-image-preview" alt="適用中の情景画像" hidden>
+            <p id="scenery-image-status" role="status"></p>
+            <details id="scenery-time-controls">
+              <summary>季節・時間帯の指定</summary>
+              <p id="scenery-time-status" role="status"></p>
+              <fieldset id="scenery-time-fields" class="room-write-fields" disabled>
+                <label>時間モード
+                  <select id="scenery-time-mode">
+                    <option value="realtime">現実の時間に連動</option>
+                    <option value="fixed">季節・時間帯を固定</option>
+                  </select>
+                </label>
+                <div id="scenery-time-fixed-row" class="room-write-fields" hidden>
+                  <label>季節 <select id="scenery-time-season"></select></label>
+                  <label>時間帯 <select id="scenery-time-period"></select></label>
+                </div>
+                <div class="room-control-actions">
+                  <button id="scenery-time-save" type="button" class="primary-button">時間設定を保存</button>
+                </div>
+              </fieldset>
+            </details>
+            <details id="scenery-image-controls">
+              <summary>仮想現在地の画像設定</summary>
+              <p id="scenery-image-target"></p>
+              <fieldset id="scenery-image-fields" class="room-write-fields" disabled>
+                <label>画風 <select id="scenery-image-style"></select></label>
+                <div class="room-control-actions">
+                  <button id="scenery-image-generate" type="button" class="primary-button">情景画像を生成・更新</button>
+                  <button id="scenery-image-prompt" type="button" class="secondary-button">プロンプトを出力</button>
+                </div>
+                <div id="scenery-prompt-result" hidden>
+                  <label>情景画像プロンプト <textarea id="scenery-prompt-text" rows="5" readonly></textarea></label>
+                  <button id="scenery-prompt-copy" class="text-button" type="button">コピー</button>
+                </div>
+              </fieldset>
+              <details>
+                <summary>カスタム情景画像の登録</summary>
+                <fieldset id="scenery-image-custom-fields" class="room-write-fields" disabled>
+                  <label>登録先 <select id="scenery-image-location"></select></label>
+                  <label>季節 <select id="scenery-image-season"></select></label>
+                  <label>時間帯 <select id="scenery-image-time"></select></label>
+                  <label>画像 <input id="scenery-image-file" type="file" accept="image/png,image/jpeg,image/webp"></label>
+                  <img id="scenery-image-custom-preview" class="scenery-image-preview" alt="登録前の画像" hidden>
+                  <button id="scenery-image-register" type="button" class="primary-button" disabled>この画像を情景として登録</button>
+                </fieldset>
+              </details>
+              <p id="scenery-image-action-status" role="status"></p>
+            </details>
+          </details>
+          <details id="temporary-location-controls">
+            <summary>一時的な現在地</summary>
+            <p id="temporary-location-status" role="status"></p>
+            <fieldset id="temporary-location-fields" class="room-write-fields" disabled>
+              <label>場所の名前（任意） <input id="temporary-location-name" maxlength="120"></label>
+              <label>現在地の写真 <input id="temporary-location-photo" type="file" accept="image/png,image/jpeg,image/webp"></label>
+              <img id="temporary-location-preview" alt="現在地の写真のプレビュー" hidden>
+              <div class="room-control-actions">
+                <button id="temporary-location-photo-cancel" type="button" class="text-button" hidden>写真の選択を取り消す</button>
+                <button id="temporary-location-generate" type="button" class="soft-button" disabled>AIで情景描写を生成</button>
+              </div>
+              <label>情景 <textarea id="temporary-location-scenery" rows="5" maxlength="4000"></textarea></label>
+            </fieldset>
+            <div class="room-control-actions">
+              <button id="temporary-location-refresh" type="button" class="secondary-button">最新の状態を取得</button>
+              <button id="temporary-location-disable" type="button" class="danger-button" disabled>一時的な現在地を解除</button>
+              <button id="temporary-location-apply" type="button" class="primary-button" disabled>情景を適用</button>
+            </div>
+            <div id="temporary-location-saved-panel" class="temporary-location-saved-panel">
+              <button id="temporary-location-saved-toggle" type="button" class="text-button" aria-expanded="false" aria-controls="temporary-location-saved-body">保存済みの一時現在地 ▸</button>
+              <div id="temporary-location-saved-body" hidden>
+                <p id="temporary-location-saved-status" role="status"></p>
+                <fieldset id="temporary-location-saved-fields" class="room-write-fields">
+                  <label>保存済みの場所 <select id="temporary-location-saved-select"></select></label>
+                  <div class="room-control-actions">
+                    <button id="temporary-location-saved-load" type="button" class="secondary-button" disabled>入力欄へ読み込む</button>
+                    <button id="temporary-location-saved-delete" type="button" class="danger-button" disabled>削除</button>
+                  </div>
+                  <div class="room-control-actions">
+                    <button id="temporary-location-saved-save" type="button" class="soft-button" disabled>現在の入力を名前付き保存</button>
+                  </div>
+                </fieldset>
+              </div>
+            </div>
+          </details>
+        </section>
+        </aside>
+      </section>
+
+      <section id="records-view" class="records-view" aria-label="記録画面" hidden>
+        <nav id="records-nav" class="records-nav" aria-label="記録の分類"></nav>
+        <div class="records-main">
+          <div class="records-toolbar">
+            <div class="record-controls">
+              <label class="sr-only" for="record-kind-select">記録の種類</label><select id="record-kind-select"><option value="">記録を選ぶ</option><optgroup label="日記・ノート"><option value="diary">日記</option><option value="dream">夢日記</option><option value="notepad">共有メモ帳</option><option value="creative">創作</option><option value="research">研究</option><option value="research-threads">研究スレッド</option></optgroup><optgroup label="記憶・活動"><option value="identity">永続記憶・Purpose Profile</option><option value="entities">エンティティ記憶</option><option value="monthly-log">月次RAWログ</option><option value="memory-search">記憶検索</option><option value="memory-maintenance">記憶メンテナンス</option><option value="episodic">エピソード記憶</option><option value="goals">目標</option><option value="questions">問い</option><option value="actions">アクションメモリー</option><option value="working">ワーキングメモリ</option><option value="emotions">持続感情</option></optgroup><optgroup label="手紙・草稿"><option value="letters">手紙箱</option><option value="drafts">Twitter草稿</option></optgroup></select>
+              <div id="record-navigation" class="segmented" role="group" aria-label="表示範囲" hidden>
+                <button type="button" data-record-mode="latest">最新1件</button>
+                <button type="button" data-record-mode="headings">見出し</button>
+                <button type="button" data-record-mode="full">全文</button>
+              </div>
+              <button id="record-search-toggle" type="button" class="icon-button" aria-label="本文を絞り込む" aria-controls="record-search-field" aria-expanded="false" title="本文を絞り込む" hidden><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></button>
+              <button id="reload-record" type="button" class="icon-button refresh-icon" aria-label="表示中の範囲を再取得" title="表示中の範囲を再取得" hidden>↻</button>
+            </div>
+            <label id="record-search-field" class="search-box" hidden><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="record-search" type="search" placeholder="本文を絞り込む" aria-label="本文を絞り込む"></label>
+            <label id="record-heading-field" hidden><span class="sr-only">見出しを選ぶ</span><select id="record-heading"></select></label>
+          </div>
+          <div class="records-body"><article id="record-detail" class="record-detail" tabindex="0" aria-label="選んだ記録"></article></div>
+        </div>
+      </section>
+      <section id="settings-view" class="settings-view" aria-label="設定画面" hidden></section>
+      <section id="management-view" class="management-view" aria-label="管理画面" hidden></section>
+      <section id="item-management-view" class="settings-shell item-management" hidden>
+        <nav class="settings-categories" aria-label="アイテム・クローゼット">
+          <button type="button" data-item-page="inventory">所持品</button>
+          <button type="button" data-item-page="create">アイテム作成</button>
+          <button type="button" data-item-page="closet">クローゼット</button>
+          <button type="button" id="item-management-back">管理に戻る</button>
+        </nav>
+        <div class="settings-detail">
+          <button type="button" id="item-management-categories" class="text-button">項目一覧へ</button>
+          <h2>アイテム・クローゼット</h2>
+          <p id="item-management-room"></p>
+          <section id="item-inventory-panel">
+            <label>持ち主 <select id="item-inventory-owner"><option value="user">自分</option><option value="persona">ペルソナ</option></select></label>
+            <p id="item-inventory-status" role="status"></p>
+            <div id="item-inventory-list"></div>
+          </section>
+          <section id="item-create-panel">
+            <h3>アイテム作成</h3>
+            <button id="item-create-new" type="button" class="text-button">新しいアイテムを作る</button>
+            <form id="item-create-form">
+              <fieldset id="item-create-fields" class="room-write-fields" disabled>
+                <label>種類 <select id="item-create-kind"><option value="standard">通常</option><option value="food">飲食物</option></select></label>
+                <label>名前 <input id="item-create-name" maxlength="120" required></label>
+                <label>分類 <input id="item-create-category" maxlength="80" required></label>
+                <label>作成する数量 <input id="item-create-amount" type="number" min="1" max="99" value="1" required></label>
+                <label>説明（任意） <textarea id="item-create-description" rows="3" maxlength="4000"></textarea></label>
+                <label>アイテムの写真 <input id="item-create-photo" type="file" accept="image/png,image/jpeg,image/webp"></label>
+                <details id="item-create-taste-row" hidden>
+                  <summary>味覚データ</summary>
+                  <div class="item-taste-fields">
+                    <label>甘味 <input id="item-create-sweetness" data-item-taste="sweetness" type="number" step="any"></label>
+                    <label>塩味 <input id="item-create-saltiness" data-item-taste="saltiness" type="number" step="any"></label>
+                    <label>酸味 <input id="item-create-sourness" data-item-taste="sourness" type="number" step="any"></label>
+                    <label>苦味 <input id="item-create-bitterness" data-item-taste="bitterness" type="number" step="any"></label>
+                    <label>旨味 <input id="item-create-umami" data-item-taste="umami" type="number" step="any"></label>
+                  </div>
+                </details>
+              </fieldset>
+              <button id="item-create-profile" type="button" class="soft-button">AIで内容を生成</button>
+              <fieldset class="room-write-fields">
+                <legend>画像を生成</legend>
+                <label>参考画像（任意） <input id="item-create-reference" type="file" accept="image/png,image/jpeg,image/webp"></label>
+                <button id="item-create-image" type="button" class="soft-button">画像を生成</button>
+              </fieldset>
+              <div id="item-create-preview" class="item-generation-preview" hidden></div>
+              <p id="item-create-status" role="status"></p>
+              <div class="room-control-actions"><button id="item-create-submit" type="submit" class="primary-button" disabled>所持品に作成</button></div>
+            </form>
+          </section>
+          <div id="item-closet-host">
+            <section id="closet-view" aria-labelledby="closet-title">
+              <h3 id="closet-title">クローゼット</h3>
+              <div class="room-control-actions" role="group" aria-label="クローゼットの持ち主">
+                <button type="button" data-closet-target="user" class="secondary-button">ユーザー</button>
+                <button type="button" data-closet-target="persona" class="secondary-button">ペルソナ</button>
+              </div>
+              <label>ユーザーの装いの適用元
+                <select data-closet-scope hidden><option value="common">共通既定</option><option value="room">このルーム</option></select>
+              </label>
+              <p data-closet-status role="status"></p>
+              <details>
+                <summary>姿見</summary>
+                <img data-closet-mirror alt="保存済みの現在の姿" hidden>
+                <p data-closet-mirror-empty></p>
+                <button type="button" data-closet-operation="mirror" class="soft-button">姿見を生成・再生成</button>
+              </details>
+              <label class="settings-field">装いメモ <textarea data-closet-note rows="3" maxlength="4000"></textarea></label>
+              <details>
+                <summary>外見の参照画像</summary>
+                <div data-closet-references></div>
+                <label>参照画像 <input type="file" data-closet-reference accept="image/png,image/jpeg,image/webp"></label>
+                <button type="button" data-closet-operation="reference_add" class="secondary-button">参照画像を追加</button>
+              </details>
+              <details>
+                <summary>服を登録</summary>
+                <label>名前 <input data-closet-name maxlength="120"></label>
+                <label>部位 <select data-closet-part><option>トップス</option><option>ボトムス</option><option>ワンピース</option><option>アウター</option><option>靴</option><option>アクセサリー</option><option>髪型</option><option>その他</option></select></label>
+                <label>説明 <textarea data-closet-description maxlength="4000"></textarea></label>
+                <label>写真（任意） <input type="file" data-closet-photo accept="image/png,image/jpeg,image/webp"></label>
+                <button type="button" data-closet-operation="add" class="primary-button">服を登録</button>
+              </details>
+              <h3>登録済みの服・アクセサリー</h3>
+              <div data-closet-items></div>
+              <div class="room-control-actions">
+                <button type="button" data-closet-refresh class="secondary-button">最新の装いを取得</button>
+                <button type="button" data-closet-save class="primary-button" disabled>装いを保存</button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+      <section id="world-builder-view" aria-label="ワールド・ビルダー" hidden></section>
+      <section id="room-management-view" aria-labelledby="room-management-title" hidden>
+        <div class="room-management-shell">
+          <header class="room-management-heading">
+            <button type="button" class="text-button" id="room-management-back">会話へ戻る</button>
+            <h2 id="room-management-title" tabindex="-1">ルームを作成・管理</h2>
+          </header>
+          <nav class="room-management-tabs" aria-label="ルーム管理の操作">
+            <button type="button" id="room-management-tab-create" aria-controls="room-create-form" aria-current="page">作成</button>
+            <button type="button" id="room-management-tab-manage" aria-controls="room-manage-form">管理</button>
+            <button type="button" id="room-management-tab-persona" aria-controls="room-persona-panel">ペルソナ設定</button>
+            <button type="button" id="room-management-tab-import" aria-controls="room-import-form">インポート</button>
+          </nav>
+          <form id="room-create-form" class="room-management-form" autocomplete="off">
+            <fieldset id="room-create-fields" class="room-management-fields">
+              <label class="room-management-wide">ルーム名
+                <input id="room-create-name" name="room_name" required maxlength="80">
+              </label>
+              <label>あなたの表示名
+                <input id="room-create-user" name="user_display_name" maxlength="80" placeholder="ユーザー">
+              </label>
+              <label>ペルソナの表示名
+                <input id="room-create-agent" name="agent_display_name" maxlength="80" placeholder="ルーム名">
+              </label>
+              <label class="room-management-wide">説明
+                <textarea id="room-create-description" name="description" rows="2" maxlength="4000"></textarea>
+              </label>
+              <label class="room-management-wide">初期システムプロンプト
+                <textarea id="room-create-prompt" name="system_prompt" rows="6" maxlength="100000" placeholder="ペルソナの役割や口調など"></textarea>
+              </label>
+              <div class="room-management-actions room-management-wide">
+                <button type="submit" id="room-create-submit">作成して会話を開く</button>
+              </div>
+            </fieldset>
+          </form>
+          <form id="room-manage-form" class="room-management-form" autocomplete="off" hidden>
+            <label>管理するルーム
+              <select id="room-manage-select"></select>
+            </label>
+            <fieldset id="room-manage-fields" class="room-management-fields" disabled>
+              <label class="room-management-wide">ルーム名
+                <input id="room-manage-name" name="room_name" required maxlength="80">
+              </label>
+              <label>あなたの表示名
+                <input id="room-manage-user" name="user_display_name" maxlength="80" placeholder="ユーザー">
+              </label>
+              <label>ペルソナの表示名
+                <input id="room-manage-agent" name="agent_display_name" maxlength="80" placeholder="ルーム名">
+              </label>
+              <label class="room-management-wide">説明
+                <textarea id="room-manage-description" name="description" rows="3" maxlength="4000"></textarea>
+              </label>
+              <div class="room-management-actions room-management-wide">
+                <button type="submit" id="room-manage-submit">変更を保存</button>
+              </div>
+            </fieldset>
+            <button type="button" class="text-button" id="room-manage-reload">保存済みの設定を読み直す</button>
+          </form>
+          <details id="room-manage-danger" class="room-management-form room-delete-danger" hidden>
+            <summary>ルームを削除（ゴミ箱へ移動）</summary>
+            <p class="room-management-hint">選択中のルームフォルダをOSのゴミ箱へ移動します。実行するには下の入力欄にルームID「<strong id="room-delete-target-id"></strong>」を入力してください。</p>
+            <label>確認のためルームIDを入力
+              <input id="room-delete-confirm" type="text" autocomplete="off" placeholder="ルームIDを入力">
+            </label>
+            <div class="room-management-actions">
+              <button type="button" id="room-delete-button" class="danger-button" disabled>このルームをゴミ箱へ移動</button>
+            </div>
+          </details>
+          <section id="room-persona-panel" class="room-management-form" aria-label="ペルソナ設定" hidden></section>
+          <form id="room-import-form" class="room-management-form" autocomplete="off" hidden>
+            <fieldset id="room-import-files-fields" class="room-management-fields">
+              <label>取り込み形式
+                <select id="room-import-format">
+                  <option value="chatgpt">ChatGPT公式エクスポート</option>
+                  <option value="claude">Claude公式エクスポート</option>
+                  <option value="generic">汎用JSON・Markdown・テキスト</option>
+                </select>
+              </label>
+              <label>会話ログのファイル
+                <input id="room-import-files" type="file" accept=".json,.zip" aria-describedby="room-import-file-hint">
+              </label>
+              <p class="room-management-hint room-management-wide" id="room-import-file-hint">conversations.json または ZIP を1つ選択</p>
+              <div class="room-management-actions room-management-wide">
+                <button type="button" class="secondary-button" id="room-import-preview" disabled>取り込む会話を確認</button>
+              </div>
+            </fieldset>
+            <fieldset id="room-import-result-fields" class="room-management-fields" hidden disabled>
+              <div class="room-management-wide" id="room-import-review">
+                <p id="room-import-file-summary" class="room-management-hint"></p>
+                <p id="room-import-chatgpt-prompt-note" class="room-management-hint" hidden>最初の発言があなたの発言の場合、新しいルームの初期システムプロンプトに使われます。</p>
+                <fieldset id="room-import-thread-fields" class="room-import-thread-fields" hidden>
+                  <legend>取り込むスレッド</legend>
+                  <div id="room-import-threads" class="room-import-threads"></div>
+                </fieldset>
+                <div id="room-import-excerpts" hidden></div>
+              </div>
+              <label>新しいルーム名
+                <input id="room-import-name" name="room_name" required maxlength="80">
+              </label>
+              <label>あなたの表示名
+                <input id="room-import-user" name="user_display_name" required maxlength="80">
+              </label>
+              <div id="room-import-headers" class="room-management-fields room-management-wide" hidden>
+                <label>あなたの発言ヘッダー
+                  <input id="room-import-user-header" name="user_header" maxlength="200">
+                </label>
+                <label>ペルソナの発言ヘッダー
+                  <input id="room-import-agent-header" name="agent_header" maxlength="200">
+                </label>
+                <div class="room-management-wide">
+                  <button type="button" class="text-button" id="room-import-check-headers">このヘッダーで会話を確認し直す</button>
+                </div>
+              </div>
+              <div class="room-management-actions room-management-wide">
+                <button type="submit" id="room-import-submit" disabled>新規ルームに取り込んで開く</button>
+              </div>
+            </fieldset>
+          </form>
+          <div class="room-management-feedback">
+            <p id="room-management-status" role="status"></p>
+            <button type="button" class="secondary-button" id="room-management-open-result" hidden>会話を開く</button>
+          </div>
+        </div>
+      </section>
+      <section id="avatar-settings-view" class="animation-view" aria-labelledby="avatar-settings-title" hidden>
+        <header class="animation-header">
+          <button type="button" class="text-button" id="avatar-settings-back">会話に戻る</button>
+          <h2 id="avatar-settings-title">アバター・表情管理</h2>
+          <p id="avatar-settings-room"></p>
+          <nav class="animation-actions" aria-label="アバター管理">
+            <span aria-current="page">画像・表情</span>
+            <button type="button" id="avatar-settings-animation" class="text-button">アニメーション作成</button>
+          </nav>
+        </header>
+        <div class="animation-layout avatar-settings-layout">
+          <section class="animation-preview" aria-label="アバタープレビュー">
+            <div id="avatar-settings-preview" class="avatar-settings-preview">
+              <img id="avatar-settings-scenery" class="avatar-cutout-scenery" alt="" hidden>
+              <img id="avatar-settings-image" alt="選んだ表情のプレビュー" hidden>
+              <video id="avatar-settings-video" aria-label="選んだ動画のプレビュー" muted loop playsinline hidden></video>
+              <div id="avatar-settings-breath-region" aria-hidden="true" hidden>
+                <span data-edge="left"></span><span data-edge="right"></span>
+                <span data-edge="top"></span><span data-edge="bottom"></span>
+              </div>
+              <svg id="avatar-settings-touch-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" hidden></svg>
+              <canvas id="avatar-settings-mask" aria-label="透過結果のブラシ編集" hidden></canvas>
+              <span id="avatar-settings-placeholder">画像がありません</span>
+            </div>
+            <div id="avatar-settings-compare" class="animation-fit-actions" role="group" aria-label="背景透過の比較" hidden>
+              <button type="button" id="avatar-settings-original" class="secondary-button" aria-pressed="false">元画像</button>
+              <button type="button" id="avatar-settings-result" class="secondary-button" aria-pressed="true">透過結果</button>
+              <label><input type="checkbox" id="avatar-settings-show-scenery" checked> 現在地画像に重ねる</label>
+            </div>
+            <div id="avatar-settings-brush-tools" class="avatar-brush-tools" hidden>
+              <div class="animation-fit-actions" role="group" aria-label="透過結果の修正">
+                <button type="button" id="avatar-settings-brush-move" class="secondary-button" aria-pressed="true">移動</button>
+                <button type="button" id="avatar-settings-brush-restore" class="secondary-button" aria-pressed="false">戻す</button>
+                <button type="button" id="avatar-settings-brush-erase" class="secondary-button" aria-pressed="false">消す</button>
+                <button type="button" id="avatar-settings-brush-undo" class="text-button" disabled>ひと筆取り消す</button>
+              </div>
+              <label for="avatar-settings-brush-size">ブラシの太さ <output id="avatar-settings-brush-size-value">8%</output></label>
+              <input type="range" id="avatar-settings-brush-size" min="1" max="30" value="8">
+              <div id="avatar-settings-eraser-strength-row" class="avatar-brush-tools" hidden>
+                <label for="avatar-settings-eraser-strength">消す強さ <output id="avatar-settings-eraser-strength-value">100%</output></label>
+                <input type="range" id="avatar-settings-eraser-strength" min="1" max="100" value="100">
+              </div>
+              <div id="avatar-settings-restore-strength-row" class="avatar-brush-tools" hidden>
+                <label for="avatar-settings-restore-strength">戻す強さ <output id="avatar-settings-restore-strength-value">100%</output></label>
+                <input type="range" id="avatar-settings-restore-strength" min="1" max="100" value="100">
+              </div>
+            </div>
+          </section>
+          <section class="animation-settings" aria-label="画像・表情の設定">
+            <div id="avatar-settings-preview-tools" class="animation-fit-actions" role="group" aria-label="プレビューの編集対象">
+              <button type="button" id="avatar-settings-edit-framing" class="secondary-button" aria-pressed="true">本体の構図</button>
+              <button type="button" id="avatar-settings-edit-breathing" class="secondary-button" aria-pressed="false">呼吸範囲</button>
+              <button type="button" id="avatar-settings-edit-motion" class="secondary-button" aria-pressed="false">視差・2.5D</button>
+            </div>
+            <fieldset id="avatar-settings-framing" class="animation-framing" disabled>
+              <legend>本体の構図</legend>
+              <p class="animation-hint">プレビューをドラッグして移動できます。構図は本体の全表情に共通です。</p>
+              <label for="avatar-settings-zoom">拡大率 <output id="avatar-settings-zoom-value">100%</output></label>
+              <input type="range" id="avatar-settings-zoom" min="50" max="300" value="100">
+              <label for="avatar-settings-x">左右</label>
+              <input type="range" id="avatar-settings-x" min="-50" max="50" value="0">
+              <label for="avatar-settings-y">上下</label>
+              <input type="range" id="avatar-settings-y" min="-50" max="50" value="0">
+              <button type="button" id="avatar-settings-reset" class="text-button">初期位置に戻す</button>
+              <button type="button" id="avatar-settings-framing-undo" class="text-button">構図をひとつ戻す</button>
+            </fieldset>
+            <fieldset id="avatar-settings-breathing" class="animation-framing" disabled hidden>
+              <legend>静止画の呼吸</legend>
+              <label for="avatar-settings-breath-mode">呼吸の動き</label>
+              <select id="avatar-settings-breath-mode">
+                <option value="off">オフ</option>
+                <option value="region">範囲指定</option>
+                <option value="legacy">画像全体</option>
+              </select>
+              <div id="avatar-settings-breath-values" class="animation-framing" hidden>
+                <p class="animation-hint">楕円の内側をドラッグして移動し、縁のつまみで幅・高さを変えます。</p>
+                <label for="avatar-settings-breath-strength">動きの強さ</label>
+                <input id="avatar-settings-breath-strength" type="range" min="1" max="100">
+                <details>
+                  <summary>数値で調整</summary>
+                  <div class="animation-framing">
+                    <label for="avatar-settings-breath-x">左右の位置</label>
+                    <input id="avatar-settings-breath-x" type="range" min="0" max="100">
+                    <label for="avatar-settings-breath-y">上下の位置</label>
+                    <input id="avatar-settings-breath-y" type="range" min="0" max="100">
+                    <label for="avatar-settings-breath-width">範囲の幅</label>
+                    <input id="avatar-settings-breath-width" type="range" min="10" max="100">
+                    <label for="avatar-settings-breath-height">範囲の高さ</label>
+                    <input id="avatar-settings-breath-height" type="range" min="10" max="100">
+                  </div>
+                </details>
+              </div>
+              <button type="button" id="avatar-settings-breathing-undo" class="text-button">呼吸範囲をひとつ戻す</button>
+            </fieldset>
+            <fieldset id="avatar-settings-motion" class="animation-framing" disabled hidden>
+              <legend>視差・2.5D</legend>
+              <p class="animation-hint">呼吸の動きとは独立して、マウス操作に合わせた視差や2.5D立体感を調整できます。目安：2.5D立体感は横 20〜30%・縦 10〜20% 前後が自然です（上げすぎると絵が歪みやすくなります）。</p>
+              <label for="avatar-settings-breath-parallax">背景との視差・横（左右） <output id="avatar-settings-breath-parallax-value">45%</output></label>
+              <input id="avatar-settings-breath-parallax" type="range" min="0" max="100" value="45">
+              <label for="avatar-settings-breath-parallax_y">背景との視差・縦（上下） <output id="avatar-settings-breath-parallax_y-value">25%</output></label>
+              <input id="avatar-settings-breath-parallax_y" type="range" min="0" max="100" value="25">
+              <label for="avatar-settings-breath-depth">2.5D立体感（深度）・横（左右） <output id="avatar-settings-breath-depth-value">25%</output></label>
+              <input id="avatar-settings-breath-depth" type="range" min="0" max="100" value="25">
+              <label for="avatar-settings-breath-depth_y">2.5D立体感（深度）・縦（上下） <output id="avatar-settings-breath-depth_y-value">15%</output></label>
+              <input id="avatar-settings-breath-depth_y" type="range" min="0" max="100" value="15">
+              <details id="avatar-settings-depth-detail">
+                <summary>深度マップの詳細調整</summary>
+                <label><input type="checkbox" id="avatar-settings-depth-edge-extend" style="width:auto" checked>
+                  輪郭の二重影を抑える（エッジ拡張）</label>
+                <div>
+                  <label for="avatar-settings-depth-blur">深度の滑らかさ（ブラー）
+                    <output id="avatar-settings-depth-blur-value" for="avatar-settings-depth-blur">自動</output>
+                  </label>
+                  <input type="range" id="avatar-settings-depth-blur" min="-1" max="20" value="-1">
+                </div>
+                <p class="animation-hint">変更してもAIの再生成（課金）は行わず、ローカルで即座に再計算します。</p>
+              </details>
+              <p id="avatar-settings-depth-status" class="animation-hint" role="status"></p>
+              <div id="avatar-settings-depth-install" hidden>
+                <button type="button" class="secondary-button" id="avatar-settings-depth-download"></button>
+                <p class="animation-hint" role="status" id="avatar-settings-depth-notice"></p>
+              </div>
+              <label for="avatar-settings-depth-model-preset">モデル候補（Gemini）</label>
+              <select id="avatar-settings-depth-model-preset"></select>
+              <label for="avatar-settings-depth-model">モデルID（手入力可）</label>
+              <input id="avatar-settings-depth-model" type="text" maxlength="168" placeholder="画像生成設定のモデルを使用">
+              <p class="animation-hint">保存済みの静止画全体をGoogleに送信します。同じルームの同一画像では結果を共有します。再生成すると上書きします。</p>
+              <button type="button" class="secondary-button" id="avatar-settings-depth-ai-generate">AIで2.5D深度マップを生成（有料API・1回のみ）</button>
+              <button type="button" class="text-button" id="avatar-settings-depth-ai-delete" hidden>AI深度マップを削除して戻す</button>
+              <p class="animation-hint" role="status" id="avatar-settings-depth-message"></p>
+              <button type="button" id="avatar-settings-motion-undo" class="text-button">視差・2.5Dをひとつ戻す</button>
+            </fieldset>
+            <label for="avatar-settings-mode">会話中の表示</label>
+            <div class="animation-fit-actions">
+              <select id="avatar-settings-mode"><option value="static">静止画</option><option value="video">動画を優先</option></select>
+              <button id="avatar-settings-mode-save" type="button" class="secondary-button" disabled>表示モードを保存</button>
+            </div>
+            <label for="avatar-settings-media">編集する素材</label>
+            <select id="avatar-settings-media"><option value="static">静止画</option><option value="video">動画</option></select>
+            <label for="avatar-settings-slot">画像・表情</label>
+            <select id="avatar-settings-slot"></select>
+            <div class="animation-fit-actions">
+              <button type="button" class="secondary-button" id="avatar-settings-add-name" disabled>＋ 表情を追加</button>
+              <button type="button" class="text-button" id="avatar-settings-remove-name" disabled>リストから削除</button>
+            </div>
+            <button type="button" class="secondary-button" id="avatar-settings-olivie" disabled>配布版オリヴェの最新外見・設定を適用</button>
+            <button type="button" class="secondary-button" id="avatar-settings-import" disabled>別のルームから外見をコピー</button>
+            <dialog id="avatar-settings-library" aria-labelledby="avatar-settings-library-title">
+              <h3 id="avatar-settings-library-title"></h3>
+              <p id="avatar-settings-library-target"></p>
+              <div id="avatar-settings-new-name" hidden>
+                <label for="avatar-settings-name">表情名</label>
+                <input id="avatar-settings-name" type="text" maxlength="64" placeholder="例　smirk" autocomplete="off">
+                <p>64文字以内の文字・数字・下線・ハイフン。英字は小文字で登録します。</p>
+              </div>
+              <fieldset id="avatar-settings-parts" hidden>
+                <legend>コピーする内容</legend>
+                <label for="avatar-settings-from">コピー元</label>
+                <select id="avatar-settings-from"></select>
+                <label><input type="checkbox" value="names" checked> 表情リストに追加</label>
+                <label><input type="checkbox" value="images" checked> 表情の静止画と透過前の元画像</label>
+                <label><input type="checkbox" value="blink" checked> 本体の瞬き・視線</label>
+                <label><input type="checkbox" value="layout" checked> 呼吸・視差・構図</label>
+                <label><input type="checkbox" value="stopwatch" checked> StopWatchの待機・握り返し画像、構図、瞬き・視線</label>
+                <p>コピー先だけにある表情は残ります。プロフィール画像、動画、タッチ範囲、人格、記憶、会話は対象外です。</p>
+              </fieldset>
+              <div id="avatar-settings-review" hidden></div>
+              <p role="status" id="avatar-settings-library-status"></p>
+              <div class="animation-fit-actions">
+                <button type="button" class="secondary-button" id="avatar-settings-library-close">キャンセル</button>
+                <button type="button" class="primary-button" id="avatar-settings-library-submit"></button>
+              </div>
+            </dialog>
+            <p id="avatar-settings-source"></p>
+            <div id="avatar-settings-still-controls">
+              <label for="avatar-settings-file">静止画を登録・差し替え</label>
+              <input type="file" id="avatar-settings-file" accept="image/png,image/jpeg,image/webp" disabled>
+              <fieldset id="avatar-settings-touch-transfer" class="animation-framing" hidden>
+                <legend>タッチ範囲の引き継ぎ</legend>
+                <label><input type="checkbox" id="avatar-settings-touch-use"> 前回のタッチ範囲を引き継ぐ</label>
+                <p id="avatar-settings-touch-status" role="status"></p>
+                <div id="avatar-settings-touch-fields" class="animation-framing" hidden>
+                  <label for="avatar-settings-touch-part">部位</label>
+                  <select id="avatar-settings-touch-part"></select>
+                  <label for="avatar-settings-touch-x">左右</label>
+                  <input type="range" id="avatar-settings-touch-x" min="0" max="100" value="50">
+                  <label for="avatar-settings-touch-y">上下</label>
+                  <input type="range" id="avatar-settings-touch-y" min="0" max="100" value="50">
+                  <label for="avatar-settings-touch-width">横幅</label>
+                  <input type="range" id="avatar-settings-touch-width" min="4" max="100" value="20">
+                  <label for="avatar-settings-touch-height">縦幅</label>
+                  <input type="range" id="avatar-settings-touch-height" min="4" max="100" value="20">
+                </div>
+              </fieldset>
+              <fieldset class="animation-framing">
+                <legend>背景透過</legend>
+                <label for="avatar-settings-cutout-engine">透過方式</label>
+                <select id="avatar-settings-cutout-engine">
+                  <option value="local">ローカルONNX（無料）</option>
+                  <option value="ai">AI透過（Nano Banana 3・有料API）</option>
+                </select>
+                <div id="avatar-settings-cutout-ai" hidden>
+                  <label for="avatar-settings-cutout-model-preset">モデル候補（Gemini）</label>
+                  <select id="avatar-settings-cutout-model-preset"></select>
+                  <label for="avatar-settings-cutout-model">モデルID（手入力可）</label>
+                  <input id="avatar-settings-cutout-model" type="text" maxlength="168">
+                  <p class="animation-hint">選択した静止画全体をGoogleへ送信します。生成したマスクを元画像に重ねます。ローカルモデルは不要です。</p>
+                </div>
+                <div id="avatar-settings-cutout-install" hidden>
+                  <button type="button" class="secondary-button" id="avatar-settings-cutout-download"></button>
+                  <p class="animation-hint" role="status" id="avatar-settings-cutout-notice"></p>
+                </div>
+                <button type="button" id="avatar-settings-cutout" class="secondary-button" disabled>背景を透過</button>
+              </fieldset>
+            </div>
+            <div id="avatar-settings-video-controls" hidden>
+              <label for="avatar-settings-video-file">動画を登録・差し替え</label>
+              <input type="file" id="avatar-settings-video-file" accept=".mp4,.webm,.gif,video/mp4,video/webm,image/gif" disabled>
+              <div class="animation-fit-actions">
+                <button type="button" id="avatar-settings-video-save" class="secondary-button" disabled>動画を保存</button>
+                <button type="button" id="avatar-settings-video-cancel" class="text-button" hidden>選択を取り消す</button>
+              </div>
+            </div>
+            <p id="avatar-settings-status" role="status"></p>
+            <div class="animation-actions">
+              <button type="button" id="avatar-settings-reload" class="text-button">保存済み設定を読み直す</button>
+              <button type="button" id="avatar-settings-discard-cutout" class="text-button" hidden>透過結果を取り消す</button>
+              <button type="button" id="avatar-settings-save" class="primary-button" disabled>保存する</button>
+            </div>
+          </section>
+        </div>
+      </section>
+      <section id="animation-view" class="animation-view" aria-labelledby="animation-title" hidden>
+        <header class="animation-header">
+          <button type="button" class="text-button" id="animation-back">会話に戻る</button>
+          <button type="button" class="text-button" id="animation-avatar-settings">画像・表情</button>
+          <nav class="animation-actions" aria-label="アニメーションの種類">
+            <button type="button" id="animation-blink-open" class="secondary-button">瞬き・視線（本体）</button>
+            <span aria-current="page">StopWatch用</span>
+          </nav>
+          <h2 id="animation-title">アバターのアニメーション作成</h2>
+          <p id="animation-room"></p>
+        </header>
+        <div class="animation-layout">
+          <section class="animation-preview" aria-label="StopWatchの円形プレビュー">
+            <div id="animation-stage" class="animation-stage">
+              <img id="animation-image-idle" alt="" hidden>
+              <img id="animation-image-grip" alt="" hidden>
+              <span id="animation-placeholder">待機画像がありません</span>
+              <span class="animation-edge" aria-hidden="true"></span>
+              <span class="animation-hand" aria-hidden="true"><svg class="icon"><use href="#i-hand"/></svg></span>
+            </div>
+            <button type="button" id="animation-play" class="secondary-button" disabled>握り返しを再生</button>
+          </section>
+          <section class="animation-settings" aria-label="StopWatchの画像設定">
+            <h3>StopWatchの画像</h3>
+            <button type="button" id="animation-stopwatch-blink" class="secondary-button" disabled>待機画像の瞬きを作成</button>
+            <label for="animation-idle-source">待機画像</label>
+            <select id="animation-idle-source" disabled>
+              <option value="avatar">現在の本体アバターを使う</option>
+              <option value="custom">専用のミニキャラ画像を使う</option>
+            </select>
+            <div id="animation-idle-controls" class="animation-file" hidden>
+              <label for="animation-file-idle">専用の待機画像</label>
+              <input type="file" id="animation-file-idle" accept="image/png,image/jpeg,image/webp" disabled>
+              <p id="animation-label-idle"></p>
+              <button type="button" id="animation-clear-idle" class="text-button" disabled>待機画像を外す</button>
+            </div>
+            <div class="animation-file">
+              <label for="animation-file-grip">握り返し画像（任意）</label>
+              <input type="file" id="animation-file-grip" accept="image/png,image/jpeg,image/webp" disabled>
+              <p id="animation-label-grip"></p>
+              <button type="button" id="animation-clear-grip" class="text-button" disabled>握り返し画像を外す</button>
+            </div>
+            <button type="button" id="animation-grip-blink" class="secondary-button" disabled>握り返し画像の瞬きを作成</button>
+            <p class="animation-hint">画像を保存してから、それぞれの瞬きを作成できます。握り返すときは視線を戻し、ゆっくり一度だけ瞬きします。</p>
+            <fieldset id="animation-framing" class="animation-framing" disabled>
+              <legend>円の中の画像位置</legend>
+              <p class="animation-hint">画像をドラッグして移動できます。調整は待機絵と握り返し絵に共通です。</p>
+              <label for="animation-zoom">拡大率 <output id="animation-zoom-value" for="animation-zoom">100%</output></label>
+              <input type="range" id="animation-zoom" min="50" max="300" value="100">
+              <label for="animation-x">左右</label>
+              <input type="range" id="animation-x" min="-50" max="50" value="0">
+              <label for="animation-y">上下</label>
+              <input type="range" id="animation-y" min="-50" max="50" value="0">
+              <div class="animation-fit-actions">
+                <button type="button" id="animation-cover" class="secondary-button">円いっぱいに合わせる</button>
+                <button type="button" id="animation-reset" class="text-button">初期位置に戻す</button>
+              </div>
+            </fieldset>
+            <p class="animation-hint">2枚の位置をそろえるには、同じ大きさの正方形の透過PNGを使ってください。</p>
+            <p id="animation-status" role="status"></p>
+            <div class="animation-actions">
+              <button type="button" id="animation-reload" class="text-button">保存済み設定を読み直す</button>
+              <button type="button" id="animation-save" class="primary-button" disabled>保存する</button>
+            </div>
+          </section>
+        </div>
+      </section>
+      <section id="blink-view" class="animation-view" aria-labelledby="blink-title" hidden>
+        <header class="animation-header">
+          <button type="button" id="blink-back" class="text-button">会話に戻る</button>
+          <button type="button" id="blink-avatar-settings" class="text-button">画像・表情</button>
+          <nav id="blink-navigation" class="animation-actions" aria-label="アニメーションの種類">
+            <span aria-current="page">瞬き・視線（本体）</span>
+            <button type="button" id="blink-stopwatch-open" class="secondary-button">StopWatch用</button>
+          </nav>
+          <h2 id="blink-title">瞬き（本体）</h2>
+          <p id="blink-room"></p>
+        </header>
+        <div class="animation-layout">
+          <div class="blink-preview" id="blink-preview">
+            <img id="blink-open-image" alt="選択中の元画像" draggable="false" hidden>
+            <img id="blink-closed-image" alt="閉じ目の画像" draggable="false" hidden>
+            <span class="blink-eye" id="blink-eye-0" hidden></span>
+            <span class="blink-eye" id="blink-eye-1" hidden></span>
+          </div>
+          <section class="animation-settings" aria-label="瞬きの設定">
+            <div id="blink-circle" class="animation-stage" aria-label="StopWatchの円形プレビュー" hidden>
+              <img id="blink-circle-image" alt="円形プレビューの画像" hidden>
+              <span class="animation-hand" aria-hidden="true"><svg class="icon"><use href="#i-hand"/></svg></span>
+            </div>
+            <label id="blink-slot-row">画像・表情 <select id="blink-slot"></select></label>
+            <p id="blink-route" class="animation-hint"></p>
+            <div class="animation-fit-actions">
+              <button type="button" class="primary-button" id="blink-auto" disabled>瞬きを自動作成</button>
+              <button type="button" class="secondary-button" id="blink-detect" disabled>目元だけ検出</button>
+            </div>
+            <p class="animation-hint">自動作成は左右の枠を使い、枠がなければPCで検出します。誤検出が心配なときは先に「目元だけ検出」で位置を確認できます。</p>
+            <label id="blink-aperture-row">中割りのまぶた
+              <select id="blink-aperture"><option value="more_closed">閉じ目寄り</option><option value="more_open">開き目寄り</option></select>
+            </label>
+            <div id="blink-gaze-row">
+              <label><input type="checkbox" id="blink-gaze"> ときどき横を見る</label>
+              <div class="animation-fit-actions" role="group" aria-label="視線のプレビュー">
+                <button type="button" class="secondary-button" id="blink-left" aria-pressed="false" disabled>左を見る</button>
+                <button type="button" class="secondary-button" id="blink-center" aria-pressed="true" disabled>正面</button>
+                <button type="button" class="secondary-button" id="blink-right" aria-pressed="false" disabled>右を見る</button>
+                <button type="button" class="secondary-button" id="blink-cycle" aria-pressed="false" disabled>自動再生</button>
+              </div>
+              <details id="blink-tuning">
+                <summary>視線を調整</summary>
+                <p id="blink-tune-hint" class="animation-hint">「目元だけ検出」または手動で左右の目を指定してください。</p>
+                <fieldset id="blink-tune-controls" hidden>
+                  <legend>瞳の位置と大きさ</legend>
+                  <div class="gaze-eyes">
+                    <button id="blink-iris-0" type="button" aria-pressed="true"><canvas aria-hidden="true"></canvas>画面左の瞳</button>
+                    <button id="blink-iris-1" type="button" aria-pressed="false"><canvas aria-hidden="true"></canvas>画面右の瞳</button>
+                  </div>
+                  <p class="animation-hint">正面で楕円をドラッグするか、矢印キーで動かします。瞳の色がついた部分に合わせてから、左右の動きを試してください。</p>
+                  <label>瞳の幅 <output for="blink-iris-width"></output><input type="range" id="blink-iris-width" min="10" max="90"></label>
+                  <label>瞳の高さ <output for="blink-iris-height"></output><input type="range" id="blink-iris-height" min="10" max="96"></label>
+                  <label>視線の移動量 <output for="blink-amount"></output><input type="range" id="blink-amount" min="1" max="10"></label>
+                  <label>周辺のなじませ方 <output for="blink-softness"></output><input type="range" id="blink-softness" min="0" max="100"></label>
+                  <label>横を見る頻度 <output for="blink-frequency"></output><input type="range" id="blink-frequency" min="5" max="100"></label>
+                  <p class="animation-hint">頻度は通常の瞬きの前に横を見る確率です。自動再生では確認用に間隔を短くしています。</p>
+                  <div class="animation-fit-actions">
+                    <button type="button" id="blink-tune-reset" class="text-button">標準に戻す</button>
+                    <button type="button" id="blink-tune-undo" class="text-button">調整を取り消す</button>
+                  </div>
+                </fieldset>
+              </details>
+            </div>
+            <p id="blink-status" role="status"></p>
+            <h3>手動で調整</h3>
+            <div class="animation-fit-actions" role="group" aria-label="編集するコマ">
+              <button type="button" class="secondary-button" id="blink-target-closed" aria-pressed="true">閉じ目</button>
+              <button type="button" class="secondary-button" id="blink-target-half" aria-pressed="false" disabled>半目（中割り）</button>
+            </div>
+            <p>画像を見て、片方ずつ目元をドラッグで囲んでください。</p>
+            <div class="animation-fit-actions">
+              <button type="button" class="secondary-button" id="blink-select-0" aria-pressed="true">画面左の目</button>
+              <button type="button" class="secondary-button" id="blink-select-1" aria-pressed="false">画面右の目</button>
+            </div>
+            <div class="animation-fit-actions">
+              <button type="button" class="soft-button" id="blink-generate" disabled>閉じ目を作る</button>
+              <button type="button" class="secondary-button" id="blink-play" disabled>瞬きを再生</button>
+              <button type="button" class="text-button" id="blink-compare" aria-pressed="false" disabled>閉じ目を表示</button>
+              <button type="button" class="text-button" id="blink-compare-half" aria-pressed="false" hidden>半目を表示</button>
+              <button type="button" class="text-button" id="blink-cancel" disabled>生成結果を取り消す</button>
+              <button type="button" class="primary-button" id="blink-save" disabled>保存する</button>
+            </div>
+          </section>
+        </div>
+      </section>
+      <div id="toast" class="toast" role="status" hidden></div>
+    </main>
+  </div>
+
+<template id="reading-panel-template">
+  <section aria-labelledby="reading-title">
+    <h2 id="reading-title" class="sr-only"></h2>
+    <div class="reading-controls">
+      <label id="reading-choice-field" hidden><span class="sr-only">読む項目</span><select id="reading-choice"></select></label>
+      <button id="reading-refresh" type="button" class="icon-button refresh-icon" aria-label="一覧を再取得" title="一覧を再取得">↻</button>
+    </div>
+    <p id="reading-status" role="status"></p>
+    <section id="reading-entry"></section>
+  </section>
+</template>
+<dialog id="user-guide" aria-labelledby="user-guide-title">
+  <div class="user-guide-shell">
+    <header class="user-guide-header">
+      <h2 id="user-guide-title">使い方ガイド</h2>
+      <button type="button" id="guide-tools" class="secondary-button" aria-expanded="false" aria-controls="guide-sidebar">目次と検索</button>
+      <button type="button" id="guide-close" class="icon-button" aria-label="ガイドを閉じる"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </header>
+    <aside id="guide-sidebar">
+      <label for="guide-query">ガイドを検索</label>
+      <input id="guide-query" type="search" maxlength="120" placeholder="例：APIキー、書き置き">
+      <p id="guide-search-status" role="status"></p>
+      <ol id="guide-results" hidden></ol>
+      <nav id="guide-toc" aria-label="章と見出しの目次"></nav>
+    </aside>
+    <article id="guide-body" tabindex="0" aria-label="ガイド本文">
+      <p id="guide-load-status" role="status"></p>
+      <button type="button" id="guide-retry" class="secondary-button" hidden>再読み込み</button>
+      <div id="guide-chapter"></div>
+    </article>
+  </div>
+</dialog>
+
+<dialog id="chat-image-dialog" class="chat-image-dialog" aria-labelledby="chat-image-dialog-title">
+  <form method="dialog" class="dialog-heading">
+    <h2 id="chat-image-dialog-title">添付画像</h2>
+    <button class="icon-button" aria-label="画像を閉じる"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </form>
+  <img id="chat-image-enlarged" alt="拡大した添付画像">
+</dialog>
+<dialog id="autonomy-memo" class="management-card" aria-label="書き置き"></dialog>
+
+<dialog id="items-dialog" class="location-dialog room-control-dialog" aria-labelledby="items-title">
+  <form method="dialog" class="dialog-heading">
+    <h2 id="items-title">アイテム</h2>
+    <button type="submit" class="icon-button" aria-label="閉じる"><svg class="icon"><use href="#i-close"/></svg></button>
+  </form>
+  <div class="room-control-actions">
+    <button id="items-open-create" type="button" class="text-button">アイテムを作る →</button>
+    <button id="items-open-closet" type="button" class="text-button">クローゼット →</button>
+  </div>
+  <div id="items-fields">
+    <label>一覧 <select id="items-target"><option value="user">自分の所持品</option><option value="location">現在地のアイテム</option><option value="persona">ペルソナの所持品</option></select></label>
+    <p id="items-location"></p>
+    <label>アイテム <select id="items-choice"></select></label>
+    <img id="items-image" alt="アイテム画像" hidden>
+    <p id="items-detail"></p>
+    <fieldset id="items-operation">
+      <legend>操作</legend>
+      <label>操作内容 <select id="items-action"></select></label>
+      <label>数量 <input id="items-amount" type="number" min="1" value="1" required></label>
+      <label id="items-furniture-field" hidden>置く場所（任意） <input id="items-furniture" type="text"></label>
+      <label id="items-text-only-field" hidden><input id="items-text-only" type="checkbox"> 本文だけ下書きに追加</label>
+    </fieldset>
+  </div>
+  <p id="items-status" role="status"></p>
+  <div class="room-control-actions">
+    <button id="items-refresh" type="button" class="text-button">再取得</button>
+    <button id="items-forget" type="button" class="text-button" hidden>保留を終了</button>
+    <button id="items-execute" type="button" class="primary-button" disabled>実行</button>
+  </div>
+
+
+</dialog>
+
+<dialog id="room-control-dialog" class="location-dialog room-control-dialog" aria-labelledby="room-control-title">
+  <form method="dialog" class="dialog-heading">
+    <h2 id="room-control-title">ルームの応答モデル</h2>
+    <button type="submit" class="icon-button" aria-label="閉じる"><svg class="icon"><use href="#i-close"/></svg></button>
+  </form>
+  <p id="room-control-effective"></p>
+  <div class="room-control-field">
+    <label id="room-control-label" for="room-control-choice">Geminiモデル</label>
+    <select id="room-control-choice"></select>
+  </div>
+  <p id="room-control-status" role="status"></p>
+  <div class="room-control-actions">
+    <button type="button" id="room-control-refresh" class="text-button">再取得</button>
+    <button type="button" id="room-control-reset" class="text-button" hidden>共通設定に戻す</button>
+    <button type="button" id="room-control-save" class="primary-button" disabled>このルームに保存</button>
+  </div>
+</dialog>
+<dialog id="group-chat-dialog" class="room-control-dialog" aria-labelledby="group-chat-title">
+  <form method="dialog" class="dialog-heading">
+    <h2 id="group-chat-title">グループ会話</h2>
+    <button class="text-button" type="submit">閉じる</button>
+  </form>
+  <form id="group-chat-form">
+    <fieldset id="group-chat-participants" class="room-write-fields"><legend>会話に招待するルーム</legend></fieldset>
+    <p>このルームと招待したルームの履歴に会話を保存します。グループ会話はテキストで送信できます。</p>
+    <label><input id="group-chat-director" type="checkbox"> 司会AIで発言者を選ぶ</label>
+    <label id="group-chat-rounds-row" hidden>自動継続の上限 <select id="group-chat-rounds"><option value="1">1巡</option><option value="2">2巡</option><option value="3">3巡</option></select></label>
+    <label><input id="group-chat-hide-thoughts" type="checkbox"> 思考ログを非表示</label>
+    <p id="group-chat-dialog-status" role="status"></p>
+    <button id="group-chat-start" class="primary-button" type="submit">このメンバーで開始</button>
+  </form>
+</dialog>
+<dialog id="gemini-key-dialog" class="room-control-dialog" aria-labelledby="gemini-key-title">
+  <form method="dialog" class="dialog-heading">
+    <h2 id="gemini-key-title">Gemini Developer APIキー</h2>
+    <button type="submit" class="text-button">閉じる</button>
+  </form>
+  <p id="gemini-key-target" hidden></p>
+  <form id="gemini-key-form" autocomplete="off">
+    <fieldset id="gemini-key-fields" class="room-write-fields" disabled>
+      <label id="gemini-key-name-row">キーの名前 <input id="gemini-key-name" required maxlength="100" pattern="[a-zA-Z0-9_]+"></label>
+      <label>キーの値 <input id="gemini-key-value" type="password" required maxlength="4096" autocomplete="off" spellcheck="false"></label>
+    </fieldset>
+    <p id="gemini-key-status" role="status"></p>
+    <div class="room-control-actions">
+      <button id="gemini-key-save" type="submit" class="primary-button" disabled>登録する</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="gemini-key-delete-dialog" class="room-control-dialog" aria-labelledby="gemini-key-delete-title">
+  <form method="dialog" class="dialog-heading">
+    <h2 id="gemini-key-delete-title">APIキーを削除</h2>
+    <button type="submit" class="text-button">キャンセル</button>
+  </form>
+  <p id="gemini-key-delete-target"></p>
+  <p id="gemini-key-delete-status" role="status"></p>
+  <ul id="gemini-key-delete-usage"></ul>
+  <button id="gemini-key-delete-confirm" type="button" class="danger-button" disabled>このキーを削除する</button>
+</dialog>
+<dialog id="location-dialog" class="location-dialog" aria-labelledby="location-dialog-title"><form method="dialog" class="dialog-heading"><h2 id="location-dialog-title">現在地画像</h2><button class="icon-button" aria-label="現在地画像を閉じる"><svg class="icon"><use href="#i-close"/></svg></button></form><img id="location-large-image" alt="現在地画像"></dialog>
+
+</body>
+</html>

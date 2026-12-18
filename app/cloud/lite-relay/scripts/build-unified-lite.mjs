@@ -20,6 +20,7 @@ const writeSourceMetadata = process.argv.includes("--write-source-metadata");
 const UI_ASSET_NAMES = [
   "index.html",
   "static/app.js",
+  "static/chat-image-details.js",
   "static/styles.css",
   "static/pairing-handoff.js",
   "static/lite-continuity-state.js",
@@ -75,6 +76,7 @@ await writeFile(
   "utf8",
 );
 await copyFile(path.join(sourceRoot, "static/styles.css"), path.join(staticRoot, "styles.css"));
+await copyFile(path.join(sourceRoot, "static/chat-image-details.js"), path.join(staticRoot, "chat-image-details.js"));
 await copyFile(path.join(sourceRoot, "static/pairing-handoff.js"), path.join(staticRoot, "pairing-handoff.js"));
 await copyFile(path.join(sourceRoot, "static/lite-continuity-state.js"), path.join(staticRoot, "lite-continuity-state.js"));
 await copyFile(path.join(sourceRoot, "static/travel-adapter.js"), path.join(staticRoot, "travel-adapter.js"));
@@ -82,7 +84,7 @@ await copyFile(path.join(sourceRoot, "static/lite-update-state.js"), path.join(s
 await writeFile(
   path.join(publicRoot, "service-worker.js"),
   replaceLiteScope(await readFile(path.join(sourceRoot, "service-worker.js"), "utf8"))
-    .replace(/nexus-ark-lite-v\d+/, "nexus-ark-lite-travel-phase5-v51"),
+    .replace(/nexus-ark-lite-v\d+/, "nexus-ark-lite-travel-phase5-v53"),
   "utf8",
 );
 await writeFile(

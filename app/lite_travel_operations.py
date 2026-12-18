@@ -878,6 +878,10 @@ def get_update_offer(
             "reason": "Lite用クラウドでお出かけ中のデータがあるため、更新を停止しました。",
         }
     if remote_state in {"client_update_required", "unknown_schema", "unauthorized", "secret_action_required"}:
+        if remote_state == "client_update_required":
+            manifest = _fetch_ui_manifest(binding["worker_url"], request_get=request_get)
+            if manifest.get("state") == "ready":
+                base_offer["remote_ui_build"] = manifest.get("ui_build", "")
         return {
             **base_offer,
             "state": "blocked",
@@ -913,16 +917,6 @@ def get_update_offer(
     else:
         update_kind = "assets"
     base_offer["update_kind"] = update_kind
-    if remote_state in {"ready", "maintenance_overdue"} and digest_matches:
-        reason = "Lite用クラウドは本体と同じUI版です。"
-        if remote_state == "maintenance_overdue":
-            reason += "保存期限の確認が必要です。"
-        return {
-            **base_offer,
-            "state": "up_to_date",
-            "can_update": False,
-            "reason": reason,
-        }
     try:
         resumable = _find_resumable_operation(
             base_offer,
@@ -934,6 +928,16 @@ def get_update_offer(
             "state": "blocked",
             "can_update": False,
             "reason": str(exc),
+        }
+    if remote_state in {"ready", "maintenance_overdue"} and digest_matches and resumable is None:
+        reason = "Lite用クラウドは本体と同じUI版です。"
+        if remote_state == "maintenance_overdue":
+            reason += "保存期限の確認が必要です。"
+        return {
+            **base_offer,
+            "state": "up_to_date",
+            "can_update": False,
+            "reason": reason,
         }
     operation_id = str((resumable or {}).get("operation_id") or uuid.uuid4())
     base_offer["resume_available"] = resumable is not None
@@ -977,6 +981,14 @@ def _load_operation(operation_id: str) -> Optional[dict[str, Any]]:
     return value
 
 
+def _is_postflight_resume(operation: dict[str, Any]) -> bool:
+    steps = operation.get("completed_steps") or []
+    return "deploy" in steps and "postflight" not in steps and (
+        operation.get("status") == "running"
+        or (operation.get("status") == "failed" and operation.get("failure_code") == "postflight_not_ready")
+    )
+
+
 def _find_resumable_operation(
     binding: dict[str, Any],
     *,
@@ -1000,9 +1012,7 @@ def _find_resumable_operation(
         if not operation:
             continue
         if (
-            operation.get("status") != "failed"
-            or operation.get("failure_code") != "postflight_not_ready"
-            or "deploy" not in (operation.get("completed_steps") or [])
+            not _is_postflight_resume(operation)
             or str(operation.get("target_digest") or "").lower() != target_digest
         ):
             continue
@@ -1253,7 +1263,7 @@ def run_update(
 ) -> dict[str, Any]:
     if not confirmed:
         raise LiteTravelOperationError("外部変更の確認が必要です。")
-    if operation.get("status") not in {"planned", "failed"}:
+    if operation.get("status") not in {"planned", "failed"} and not _is_postflight_resume(operation):
         raise LiteTravelOperationError("更新操作の状態が不正です。")
     target_digest = str(operation.get("target_digest") or "").strip().lower()
     if target_digest:
@@ -1270,11 +1280,7 @@ def run_update(
             target_digest=target_digest,
             request_get=postflight_manifest_get,
         )
-    if (
-        operation.get("status") == "failed"
-        and operation.get("failure_code") == "postflight_not_ready"
-        and "deploy" in (operation.get("completed_steps") or [])
-    ):
+    if _is_postflight_resume(operation):
         return _finish_update_postflight_with_retry(
             operation,
             postflight,
@@ -1428,6 +1434,18 @@ def run_connected_update(
                 raise LiteTravelOperationError(
                     "現在のお出かけ中はLite用クラウドを更新できません。帰宅後に再試行してください。"
                 )
+            if offer.get("resume_available") is True:
+                existing = _load_operation(operation_id)
+                if existing is None or not _is_postflight_resume(existing) or any(
+                    str(existing.get(key) or "") != str(offer.get(key) or "")
+                    for key in ("worker_url", "database_name", "resource_digest", "target_digest", "connection_fingerprint")
+                ):
+                    raise LiteTravelOperationError("反映済みの操作記録を確認できません。更新状態を確認してください。")
+                return run_update(
+                    existing, confirmed=True, runner=runner, postflight=postflight,
+                    node_command=node_command, postflight_manifest_get=request_get,
+                    postflight_sleep=postflight_sleep, on_postflight_retry=on_postflight_retry,
+                )
             refreshed = get_update_offer(
                 True,
                 request_get=request_get,
@@ -1472,11 +1490,7 @@ def run_connected_update(
                         raise LiteTravelOperationError(
                             "既存のLite更新記録と接続先またはUI版が一致しません。再計画してください。"
                         )
-                if (
-                    existing.get("status") == "failed"
-                    and existing.get("failure_code") == "postflight_not_ready"
-                    and "deploy" in (existing.get("completed_steps") or [])
-                ):
+                if _is_postflight_resume(existing):
                     return run_update(
                         existing,
                         confirmed=True,

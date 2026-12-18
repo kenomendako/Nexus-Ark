@@ -8,6 +8,7 @@ from PIL import Image, ImageOps
 from pathlib import Path
 import agent_delegation.manager as agent_delegation_manager
 import atelier_app_grants
+from atelier_file_access import AtelierFiles
 import gemini_api, config_manager, alarm_manager, room_manager, utils, constants, chatgpt_importer, claude_importer, generic_importer
 import gradio as gr
 import os
@@ -335,16 +336,17 @@ def handle_revoke_atelier_app_scope(room_name: str, selection: dict):
         return gr.update(), gr.update(), gr.update(), f"アトリエアプリ権限: 失効に失敗しました ({e})", gr.update()
 
 
-def _atelier_app_url(room_name: str, app_name: str, host: str = "127.0.0.1") -> str:
+def _atelier_app_url(room_name: str, app_name: str, host: str = "127.0.0.1", *, port: int | None = None) -> str:
     settings = _atelier_serve_settings()
-    port = int(settings.get("port", 8765) or 8765)
+    port = port or int(settings.get("port", 8765) or 8765)
     return f"http://{host}:{port}/atelier/{quote(str(room_name or ''), safe='')}/{quote(str(app_name or ''), safe='')}/"
 
 
-def _atelier_https_app_url(room_name: str, app_name: str) -> str:
+def _atelier_https_app_url(room_name: str, app_name: str, *, dns_name: str | None = None) -> str:
     settings = _atelier_serve_settings()
     https_port = int(settings.get("tailscale_https_port", 8443) or 8443)
-    dns_name = _get_tailscale_dns_name()
+    if dns_name is None:
+        dns_name = _get_tailscale_dns_name()
     host = dns_name if dns_name else "<PCのTailscale DNS名>.ts.net"
     return f"https://{host}:{https_port}/atelier/{quote(str(room_name or ''), safe='')}/{quote(str(app_name or ''), safe='')}/"
 
@@ -454,8 +456,9 @@ def handle_atelier_file_select(room_name: str, selected):
         if not value:
             continue
         try:
-            candidate = Path(str(value)).expanduser().resolve()
-            if candidate.is_file() and candidate.is_relative_to(root):
+            relative = Path(str(value)).expanduser().absolute().relative_to(root).as_posix()
+            candidate, _ = AtelierFiles(room_name, root).inspect(relative)
+            if candidate.is_file():
                 return gr.update(value=str(candidate), interactive=True), f"成果物: `{candidate.name}` を取り出せます。"
         except Exception:
             continue
@@ -483,6 +486,23 @@ def handle_atelier_app_row_select(room_name: str, df: pd.DataFrame, evt: gr.Sele
         return gr.update(), f"アプリ選択の処理に失敗しました: {type(e).__name__}: {e}", gr.update(), gr.update()
 
 
+def _atelier_app_qr_source(url: str) -> str:
+    """スマホ向け接続URLのQR画像を両UIで共有する。"""
+    try:
+        import base64
+        from io import BytesIO
+
+        import segno
+
+        buf = BytesIO()
+        # border=4 でクワイエットゾーン（余白）を確保し読み取りやすくする
+        segno.make(url, error="m").save(buf, kind="png", scale=6, border=4)
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        # segno未導入や生成失敗時はQRなしで継続（URLは detail テキストに表示される）
+        return ""
+
+
 def _atelier_app_qr_html(room_name: str, app_name: str) -> str:
     """スマホ用HTTPS(Tailscale) URLのQRを <img> data URI のHTMLで返す。
 
@@ -498,23 +518,13 @@ def _atelier_app_qr_html(room_name: str, app_name: str) -> str:
     if not _get_tailscale_dns_name():
         return ""
     url = _atelier_https_app_url(room, name)
-    try:
-        import base64
-        from io import BytesIO
-
-        import segno
-
-        buf = BytesIO()
-        # border=4 でクワイエットゾーン（余白）を確保し読み取りやすくする
-        segno.make(url, error="m").save(buf, kind="png", scale=6, border=4)
-        data = base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
-        # segno未導入や生成失敗時はQRなしで継続（URLは detail テキストに表示される）
+    source = _atelier_app_qr_source(url)
+    if not source:
         return ""
     return (
         "<div style=\"text-align:center;margin:4px 0\">"
         "<div style=\"font-size:0.85em;color:#9aa3ab;margin-bottom:6px\">スマホ用QR（Tailscale HTTPS）</div>"
-        f"<img alt=\"スマホ用QRコード\" src=\"data:image/png;base64,{data}\" "
+        f"<img alt=\"スマホ用QRコード\" src=\"{source}\" "
         "style=\"width:240px;height:240px;max-width:100%;background:#fff;padding:8px;"
         "border-radius:8px;display:inline-block\" />"
         "</div>"
@@ -797,109 +807,116 @@ def build_atelier_serve_connection_help(room_name: str = "", app_name: str = "")
     )
 
 
+_atelier_apply_lock = threading.RLock()
+
+
+def atelier_tailscale_status(port: int, https_port: int) -> dict:
+    """設定されたHTTPSポートのルートが配信ポートを指しているか照合する。"""
+    dns_name = _get_tailscale_dns_name()
+    status = _get_tailscale_serve_status_json(strict=True) if dns_name else None
+    available = status is not None
+    status = status or {}
+    raw_web = status.get("Web")
+    web = raw_web if isinstance(raw_web, dict) else {}
+    endpoint = f"{dns_name}:{https_port}"
+    route = web.get(endpoint) or {}
+    handlers = route.get("Handlers") or {}
+    proxy = (handlers.get("/") or {}).get("Proxy")
+    expected = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    configured = isinstance(proxy, str) and proxy.rstrip("/") in expected
+    tcp = status.get("TCP") or {}
+    occupied = bool(handlers or str(https_port) in tcp or any(key.endswith(f":{https_port}") for key in web))
+    return {
+        "dns_name": dns_name, "configured": configured, "occupied": occupied, "available": available,
+        "funnel": configured and bool((status.get("AllowFunnel") or {}).get(endpoint)),
+    }
+
+
+def configure_atelier_tailscale_https(*, running_only: bool = False) -> dict:
+    """旧画面と独自UIで同じTailscale設定処理を使う。"""
+    with _atelier_apply_lock:
+        settings = _atelier_serve_settings()
+        port = int(settings.get("port") or 8765)
+        https_port = int(settings.get("tailscale_https_port") or 8443)
+        if running_only:
+            from atelier_serve.server import server_status
+
+            runtime = server_status()
+            if runtime["state"] != "running" or runtime.get("port") != port:
+                return {"ok": False, "message": "保存済みの配信ポートでアトリエを起動してから設定してください。"}
+            if runtime.get("host") not in {"localhost", "127.0.0.1", "0.0.0.0"}:
+                return {"ok": False, "message": "Tailscale HTTPSを使うには127.0.0.1で接続できる配信ホストを設定してください。"}
+        status = atelier_tailscale_status(port, https_port)
+        if status["configured"]:
+            return {"ok": True, "message": "アトリエ用Tailscale HTTPSは設定済みです。"}
+        if not status["available"]:
+            return {"ok": False, "message": "Tailscaleの接続状態を確認してください。"}
+        if status["occupied"]:
+            return {"ok": False, "message": "HTTPSポートは別の配信設定で使用されています。"}
+        command = ["tailscale", "serve", "--bg", f"--https={https_port}", f"http://127.0.0.1:{port}"]
+        try:
+            result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
+            if result.returncode == 0 and atelier_tailscale_status(port, https_port)["configured"]:
+                return {"ok": True, "message": "アトリエ用Tailscale HTTPSを設定しました。"}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "message": "Tailscale HTTPS設定がタイムアウトしました。認証とHTTPSの有効化を確認してください。"}
+        except OSError:
+            logger.warning("Could not run Atelier Tailscale setup", exc_info=True)
+        return {"ok": False, "message": "Tailscale HTTPS設定を確認できませんでした。認証とポートを確認してください。"}
+
+
 def handle_configure_tailscale_atelier_https(room_name: str = "", app_name: str = ""):
-    """アトリエ静的配信用のTailscale Serve設定を実行する。"""
-    settings = _atelier_serve_settings()
-    port = int(settings.get("port", 8765) or 8765)
-    https_port = int(settings.get("tailscale_https_port", 8443) or 8443)
-    if not shutil.which("tailscale"):
-        return (
-            gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-            gr.update(value=f"Tailscale CLIが見つかりません。PC側で `tailscale serve --https={https_port} http://127.0.0.1:{port}` を実行してください。"),
-        )
+    result = configure_atelier_tailscale_https()
+    return gr.update(value=build_atelier_serve_connection_help(room_name, app_name)), gr.update(value=result["message"])
 
-    serve_status = _get_tailscale_serve_status()
-    serve_status_json = _get_tailscale_serve_status_json()
-    if _tailscale_serve_points_to_port(serve_status, serve_status_json, port):
-        return (
-            gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-            gr.update(value="アトリエ用Tailscale HTTPSは既に設定済みです。"),
-        )
 
-    command = ["tailscale", "serve", "--bg", f"--https={https_port}", f"http://127.0.0.1:{port}"]
-    try:
-        result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
-        output = "\n".join(part.strip() for part in [result.stdout, result.stderr] if part and part.strip())
-        if result.returncode == 0:
-            return (
-                gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-                gr.update(value="アトリエ用Tailscale HTTPS設定を実行しました。"),
-            )
-        message = output or "Tailscale Serve設定に失敗しました。"
-        return (
-            gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-            gr.update(value=f"Tailscale Serve設定に失敗しました。\n\n```text\n{message}\n```"),
+def apply_atelier_serve_settings(enabled: bool, host: str, port: int, tailscale_https_port: int,
+                                 room_name: str, *, expected_revision=None, **optional_settings) -> dict:
+    """設定保存と配信サーバーの起動・停止結果を分けて返す。"""
+    from atelier_serve import server
+
+    host = (host or "").strip() or "0.0.0.0"
+    port = int(port or 8765)
+    https_port = int(tailscale_https_port or 8443)
+    if not (1 <= port <= 65535 and 1 <= https_port <= 65535):
+        raise ValueError("配信ポートとHTTPSポートは1〜65535で指定してください。")
+    with _atelier_apply_lock:
+        if _room_atelier_https_only(room_name):
+            host = "127.0.0.1"
+        config_manager.save_atelier_serve_settings(
+            enabled=enabled, host=host, port=port, tailscale_https_port=https_port,
+            expected_revision=expected_revision, **optional_settings,
         )
-    except subprocess.TimeoutExpired:
-        return (
-            gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-            gr.update(value="Tailscale Serve設定がタイムアウトしました。Tailscaleの認証/HTTPS有効化画面が待機している可能性があります。"),
-        )
-    except Exception as e:
-        return (
-            gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-            gr.update(value=f"Tailscale Serve設定でエラーが発生しました: {e}"),
-        )
+        try:
+            status = server.server_status()
+            if not enabled or (status.get("host"),status.get("port"),status["state"]) != (host,port,"running"):
+                server.stop_server()
+                if enabled:
+                    server.start_server(port=port, host=host, daemon=True)
+            if enabled and _atelier_serve_settings().get("auto_start_tailscale_serve"):
+                threading.Thread(target=configure_atelier_tailscale_https, kwargs={"running_only": True}, daemon=True).start()
+            return {"saved":True,"runtime":server.server_status()}
+        except (OSError, RuntimeError) as exc:
+            logger.warning("Could not apply Atelier Serve runtime settings", exc_info=True)
+            return {"saved":True,"runtime":{**server.server_status(), "error":str(exc)}}
 
 
 def handle_save_atelier_serve_settings(enabled: bool, host: str, port: int, tailscale_https_port: int, auto_start_tailscale_serve: bool, api_integration_enabled: bool, room_name: str, app_name: str = ""):
-    """アトリエ静的配信サーバ設定を保存し、必要に応じて再起動する。"""
     try:
-        host = (host or "").strip() or "0.0.0.0"
-        if _room_atelier_https_only(room_name):
-            host = "127.0.0.1"
-        port = int(port or 8765)
-        https_port = int(tailscale_https_port or 8443)
-        if not (1 <= port <= 65535):
-            return gr.update(value="成果物: ❌ 配信ポート番号は1〜65535で指定してください。"), gr.update()
-        if not (1 <= https_port <= 65535):
-            return gr.update(value="成果物: ❌ HTTPSポート番号は1〜65535で指定してください。"), gr.update()
-
-        config_manager.save_atelier_serve_settings(
-            enabled=enabled,
-            host=host,
-            port=port,
-            tailscale_https_port=https_port,
+        result = apply_atelier_serve_settings(
+            enabled, host, port, tailscale_https_port, room_name,
             auto_start_tailscale_serve=auto_start_tailscale_serve,
             api_integration_enabled=api_integration_enabled,
         )
-
-        from atelier_serve.server import start_server as start_atelier_server
-        from atelier_serve.server import stop_server as stop_atelier_server
-
-        try:
-            stop_atelier_server()
-        except Exception as stop_err:
-            logger.warning(f"Failed to stop Atelier Serve server: {stop_err}")
-
-        time.sleep(0.5)
-
-        if enabled:
-            try:
-                start_atelier_server(port=port, host=host, daemon=True)
-                if auto_start_tailscale_serve and shutil.which("tailscale"):
-                    threading.Thread(
-                        target=handle_configure_tailscale_atelier_https,
-                        args=(room_name, app_name),
-                        daemon=True,
-                    ).start()
-                return (
-                    gr.update(value="成果物: 🟢 設定を保存し、アトリエ配信サーバを起動/再起動しました。"),
-                    gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-                )
-            except Exception as start_err:
-                logger.error(f"Failed to start Atelier Serve server: {start_err}")
-                return (
-                    gr.update(value=f"成果物: ⚠️ 設定を保存しましたが、配信サーバ起動に失敗しました ({start_err})。"),
-                    gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-                )
-        return (
-            gr.update(value="成果物: ⚪ 無効として保存し、アトリエ配信サーバを停止しました。"),
-            gr.update(value=build_atelier_serve_connection_help(room_name, app_name)),
-        )
-    except Exception as e:
-        logger.error(f"Failed to save Atelier Serve settings: {e}")
-        return gr.update(value=f"成果物: ❌ エラーが発生しました ({e})"), gr.update()
+        runtime = result["runtime"]
+        if runtime.get("error"):
+            message = "設定を保存しました。配信の変更を確認できませんでした。 " + runtime["error"]
+        else:
+            message = "設定を保存しました。アトリエ配信サーバーを" + ("起動しました。" if enabled else "停止しました。")
+        return gr.update(value=message), gr.update(value=build_atelier_serve_connection_help(room_name, app_name))
+    except Exception as exc:
+        logger.error("Failed to save Atelier Serve settings", exc_info=True)
+        return gr.update(value=f"配信設定を保存できませんでした。 {exc}"), gr.update()
 
 
 def _square_512(img: Image.Image) -> Image.Image:

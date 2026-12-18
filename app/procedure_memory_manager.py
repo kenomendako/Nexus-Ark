@@ -1,11 +1,41 @@
 """Procedural memory manager for reusable autonomous action routines."""
 
+import hashlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import constants
+from file_lock_utils import locked_file, _atomic_text_write
+
+
+class ProcedureConflict(ValueError):
+    """読み込み後に別の画面や処理で変更された。"""
+
+
+def procedure_template(scope: str = "private") -> str:
+    return (
+        "# 新しいSkill\n\n"
+        "## Metadata\n"
+        "- procedure_id: new_skill\n"
+        f"- scope: {scope}\n"
+        "- created_at: \n"
+        "- updated_at: \n"
+        "- source_timeline_id: \n\n"
+        "## Purpose\n"
+        "このSkillの目的を書く。\n\n"
+        "## Triggers\n"
+        "- このSkillを使うきっかけを書く\n\n"
+        "## Steps\n"
+        "1. 最初の手順を書く\n"
+        "2. 次の手順を書く\n\n"
+        "## Success Criteria\n"
+        "成功条件を書く。\n\n"
+        "## Notes\n"
+        "補足を書く。\n"
+    )
 
 
 class ProcedureMemoryManager:
@@ -122,6 +152,8 @@ class ProcedureMemoryManager:
         self.procedures_dir = self.memory_dir / "procedures"
         self.shared_procedures_dir = Path(constants.ROOMS_DIR) / "_shared" / "memory" / "procedures"
         self.timeline_dir = self.memory_dir / "autonomy_timeline"
+        self._validate_directory(self.procedures_dir)
+        self._validate_directory(self.shared_procedures_dir)
         self.procedures_dir.mkdir(parents=True, exist_ok=True)
         self.shared_procedures_dir.mkdir(parents=True, exist_ok=True)
         self._ensure_default_shared_procedures()
@@ -134,42 +166,98 @@ class ProcedureMemoryManager:
         return procedures
 
     def read_procedure(self, procedure_id: str) -> str:
-        path = self._procedure_path(procedure_id, scope="")
-        if not path.exists():
-            raise FileNotFoundError(f"Procedureが見つかりません: {procedure_id}")
-        return path.read_text(encoding="utf-8")
+        return self.read_procedure_snapshot(procedure_id)["body"]
+
+    def read_procedure_snapshot(self, procedure_id: str) -> dict:
+        path = self._procedure_path(procedure_id)
+        self._validate_path(path)
+        with locked_file(str(path)):
+            try:
+                return self._snapshot(path)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"Procedureが見つかりません: {procedure_id}") from exc
+
+    def _snapshot(self, path: Path) -> dict:
+        self._validate_path(path)
+        scope = "shared" if path.parent == self.shared_procedures_dir else "private"
+        with path.open("rb") as stream:
+            raw = stream.read()
+            stat = os.fstat(stream.fileno())
+        identity = f"{self.room_name}\0{scope}\0{path.stem}\0{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_ctime_ns}\0"
+        revision = hashlib.sha256(identity.encode() + raw).hexdigest()
+        body = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        title = next((line[2:].strip() for line in body.splitlines() if line.startswith("# ")), "")
+        return {"room_id": self.room_name, "scope": scope, "procedure_id": path.stem,
+                "title": title or path.stem.replace("_", " "), "body": body, "revision": revision}
+
+    def _validate_directory(self, directory: Path) -> None:
+        rooms = Path(constants.ROOMS_DIR)
+        if directory.resolve() != rooms.resolve() / directory.relative_to(rooms):
+            raise OSError("手順記憶の保存先を確認できません。")
+
+    def _validate_path(self, path: Path) -> None:
+        self._validate_directory(path.parent)
+        if path.is_symlink():
+            raise OSError("手順記憶ファイルの保存先を確認できません。")
 
     def save_raw_procedure(
-        self,
-        procedure_id: str,
-        content: str,
-        scope: str = "private",
+        self, procedure_id: str, content: str, scope: str = "private", *,
+        revision: str | None = None, create_only: bool = False,
     ) -> Dict[str, str]:
         procedure_id = self._safe_id(procedure_id)
         if not procedure_id:
             raise ValueError("procedure_id が必要です。")
         content = str(content or "").strip()
-        if not content:
-            raise ValueError("content が空です。")
+        if not content or "\x00" in content:
+            raise ValueError("本文を確認してください。")
         scope = self._normalize_scope(scope)
         path = self._procedure_path(procedure_id, scope=scope)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content + "\n", encoding="utf-8")
-        return {"procedure_id": procedure_id, "path": str(path), "scope": scope}
+        self._validate_path(path)
+        with locked_file(str(path)):
+            if create_only and path.exists():
+                raise ProcedureConflict("同じ範囲にこのIDの手順が既にあります。")
+            if revision is not None:
+                self._assert_revision(path, revision)
+            _atomic_text_write(str(path), content + "\n", durable=True)
+            result = {"procedure_id": procedure_id, "path": str(path), "scope": scope}
+            if create_only or revision is not None:
+                result.update(self._snapshot(path))
+            return result
 
-    def delete_procedure(self, procedure_id: str) -> Dict[str, str]:
-        path = self._procedure_path(procedure_id, scope="")
-        if not path.exists():
-            raise FileNotFoundError(f"Procedureが見つかりません: {procedure_id}")
-        path.unlink()
-        return {"procedure_id": path.stem, "path": str(path)}
+    def _assert_revision(self, path: Path, revision: str) -> None:
+        try:
+            if self._snapshot(path)["revision"] == revision:
+                return
+        except FileNotFoundError:
+            pass
+        raise ProcedureConflict("別の画面やペルソナが先に更新しました。")
+
+    def delete_procedure(self, procedure_id: str, *, revision: str | None = None) -> Dict[str, str]:
+        path = self._procedure_path(procedure_id)
+        self._validate_path(path)
+        with locked_file(str(path)):
+            if revision is not None:
+                self._assert_revision(path, revision)
+            if not path.is_file():
+                raise FileNotFoundError(f"Procedureが見つかりません: {procedure_id}")
+            if path.parent == self.shared_procedures_dir and path.stem in self._load_default_shared_procedures():
+                _atomic_text_write(str(self._default_deleted_marker(path)), "", durable=True)
+            path.unlink()
+            return {"procedure_id": path.stem, "path": str(path)}
+
+    @staticmethod
+    def _default_deleted_marker(path: Path) -> Path:
+        return path.with_name(f".{path.name}.deleted")
 
     def _ensure_default_shared_procedures(self) -> None:
         for procedure_id, content in self._load_default_shared_procedures().items():
             path = self.shared_procedures_dir / f"{procedure_id}.md"
-            if path.exists():
+            if path.exists() or self._default_deleted_marker(path).exists():
                 continue
-            path.write_text(content.strip() + "\n", encoding="utf-8")
+            self._validate_path(path)
+            with locked_file(str(path)):
+                if not path.exists() and not self._default_deleted_marker(path).exists():
+                    _atomic_text_write(str(path), content.strip() + "\n", durable=True)
 
     def _load_default_shared_procedures(self) -> Dict[str, str]:
         defaults = dict(self.DEFAULT_SHARED_PROCEDURES)
@@ -243,9 +331,8 @@ class ProcedureMemoryManager:
             "",
         ])
 
-        path = self._procedure_path(procedure_id, scope=scope)
-        path.write_text("\n".join(lines), encoding="utf-8")
-        return {"procedure_id": procedure_id, "title": title, "path": str(path), "scope": scope}
+        saved = self.save_raw_procedure(procedure_id, "\n".join(lines), scope)
+        return {**saved, "title": title}
 
     def create_from_timeline(
         self,
@@ -286,6 +373,8 @@ class ProcedureMemoryManager:
     def _list_from_dir(self, procedures_dir: Path, scope: str) -> List[Dict[str, str]]:
         procedures = []
         for path in sorted(procedures_dir.glob("*.md")):
+            if path.is_symlink() or not path.is_file():
+                continue
             title = path.stem.replace("_", " ")
             try:
                 for line in path.read_text(encoding="utf-8").splitlines():
@@ -403,7 +492,7 @@ class ProcedureMemoryManager:
         if normalized_scope == "shared":
             return self.shared_procedures_dir / f"{safe_id}.md"
         private_path = self.procedures_dir / f"{safe_id}.md"
-        if private_path.exists() or normalized_scope == "private":
+        if private_path.exists() or scope:
             return private_path
         return self.shared_procedures_dir / f"{safe_id}.md"
 

@@ -6,33 +6,24 @@ ui_handlers.<関数名> でアクセスできる。
 
 from typing import Optional, Tuple, List, Dict, Union, Any
 from pathlib import Path
-import datetime
 import html
-import shutil
 import time
 import traceback
 import gradio as gr
 import gemini_api, config_manager, alarm_manager, room_manager, utils, constants, chatgpt_importer, claude_importer, generic_importer
 import rag_manager
+import knowledge_files
+from rag_status import classify_index_message
+from filelock import Timeout
 
 
 def _get_knowledge_files(room_name: str) -> List[Dict[str, str]]:
     """指定されたルームのknowledgeフォルダ内のファイル情報をリストで取得する。"""
-    knowledge_dir = Path(constants.ROOMS_DIR) / room_name / "knowledge"
-    knowledge_dir.mkdir(parents=True, exist_ok=True)
-
-    files_info = []
-    for file_path in knowledge_dir.iterdir():
-        if file_path.is_file():
-            stat = file_path.stat()
-            files_info.append({
-                "ファイル名": file_path.name,
-                "サイズ (KB)": f"{stat.st_size / 1024:.2f}",
-                "最終更新日時": datetime.datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S')
-            })
-    # ファイル名でソートして返す
-    files_info = sorted(files_info, key=lambda x: x["ファイル名"])
-    return files_info
+    return [
+        {"ファイル名": row["name"], "サイズ (KB)": f'{row["size"] / 1024:.2f}',
+         "最終更新日時": row["updated_at"][:19].replace("T", " ")}
+        for row in knowledge_files.list_files(room_name)
+    ]
 
 
 def _render_knowledge_files_table(files_info: List[Dict[str, str]]) -> str:
@@ -133,14 +124,16 @@ def handle_knowledge_file_upload(room_name: str, files: List[Any]):
     if not files:
         return gr.update(), gr.update(), gr.update()
 
-    knowledge_dir = Path(constants.ROOMS_DIR) / room_name / "knowledge"
-    knowledge_dir.mkdir(parents=True, exist_ok=True)
-
-    for temp_file in files:
-        original_filename = Path(temp_file.name).name
-        target_path = knowledge_dir / original_filename
-        shutil.move(temp_file.name, str(target_path))
-        print(f"--- [Knowledge] ファイルをアップロードしました: {target_path} ---")
+    try:
+        uploads = []
+        for uploaded in files:
+            path = Path(uploaded.name)
+            with path.open("rb") as handle:
+                uploads.append((path.name, handle.read(knowledge_files.MAX_FILE_BYTES + 1)))
+        knowledge_files.save_files(room_name, uploads)
+    except (OSError, ValueError, Timeout) as exc:
+        gr.Error(f"知識ファイルを保存できませんでした: {exc}")
+        return handle_knowledge_tab_load(room_name)
 
     gr.Info(f"{len(files)}個のファイルを知識ベースに追加しました。索引の更新が必要です。")
 
@@ -164,26 +157,11 @@ def handle_knowledge_file_delete(room_name: str, selected_filename: Optional[str
         return gr.update(), gr.update(), gr.update()
 
     try:
-        current_files = _get_knowledge_files(room_name)
-        filenames = {item["ファイル名"] for item in current_files}
-        if selected_filename not in filenames:
-            gr.Error("選択されたファイルが見つかりません。リストが古い可能性があります。")
-            return (
-                _render_knowledge_files_table(current_files),
-                _knowledge_file_selector_update(current_files),
-                _get_knowledge_status(room_name),
-            )
-
-        file_path_to_delete = Path(constants.ROOMS_DIR) / room_name / "knowledge" / selected_filename
-
-        if file_path_to_delete.exists():
-            file_path_to_delete.unlink()
-            gr.Info(f"ファイル「{selected_filename}」を削除しました。索引の更新が必要です。")
-        else:
-            gr.Warning(f"ファイル「{selected_filename}」が見つかりませんでした。")
-
-    except (OSError, KeyError) as e:
-        gr.Error(f"ファイルの特定に失敗しました: {e}")
+        knowledge_files.delete_file(room_name, selected_filename)
+        gr.Info(f"ファイル「{selected_filename}」を削除しました。")
+    except (OSError, ValueError, Timeout) as exc:
+        gr.Error(f"ファイルを削除できませんでした: {exc}")
+        return handle_knowledge_tab_load(room_name)
 
     # 処理後、再度ファイルリストを読み込んでUIを更新
     updated_files = _get_knowledge_files(room_name)
@@ -215,7 +193,8 @@ def handle_knowledge_reindex(room_name: str, api_key_name: str):
         # 知識索引のみ更新
         result_message = manager.update_knowledge_index()
 
-        gr.Info(f"✅ {result_message}")
+        notify = gr.Info if classify_index_message(result_message) == "success" else gr.Warning
+        notify(result_message)
         yield f"ステータス: {result_message}", gr.update(interactive=True)
 
     except Exception as e:
@@ -225,5 +204,3 @@ def handle_knowledge_reindex(room_name: str, api_key_name: str):
         traceback.print_exc()
         yield error_msg, gr.update(interactive=True)
         return
-
-    yield _get_knowledge_status(room_name), gr.update(interactive=True)

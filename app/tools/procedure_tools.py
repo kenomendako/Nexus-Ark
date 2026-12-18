@@ -23,19 +23,6 @@ def _skill_event_line(action: str, procedure_id: str = "", scope: str = "", titl
     return f"[skill_event] {json.dumps(payload, ensure_ascii=False)}"
 
 
-def _resolve_procedure_scope(room_name: str, procedure_id: str) -> str:
-    raw_id = str(procedure_id or "").strip()
-    if raw_id.startswith("shared:"):
-        return "shared"
-    if raw_id.startswith("private:"):
-        return "private"
-    manager = ProcedureMemoryManager(room_name)
-    for item in manager.list_procedures(include_shared=True):
-        if item.get("procedure_id") == raw_id:
-            return item.get("scope", "")
-    return ""
-
-
 @tool
 def list_procedures(room_name: str, include_shared: bool = True) -> str:
     """
@@ -67,10 +54,11 @@ def read_procedure(room_name: str, procedure_id: str) -> str:
     共有手順を明示したい場合は `shared:<procedure_id>`、ペルソナ専用手順は `private:<procedure_id>` を指定できる。
     """
     try:
-        body = ProcedureMemoryManager(room_name).read_procedure(procedure_id)
-        clean_id = str(procedure_id or "").split(":", 1)[-1]
-        scope = _resolve_procedure_scope(room_name, procedure_id)
-        return f"{body.rstrip()}\n\n{_skill_event_line('read', procedure_id=clean_id, scope=scope)}"
+        item = ProcedureMemoryManager(room_name).read_procedure_snapshot(procedure_id)
+        return (
+            f"{item['body'].rstrip()}\n\n"
+            f"{_skill_event_line('read', procedure_id=item['procedure_id'], scope=item['scope'])}"
+        )
     except Exception as e:
         return f"【エラー】手順記憶の読み込みに失敗しました: {e}"
 

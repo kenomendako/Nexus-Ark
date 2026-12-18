@@ -11,6 +11,7 @@ from pathlib import Path
 UI_ASSET_NAMES = (
     "index.html",
     "static/app.js",
+    "static/chat-image-details.js",
     "static/styles.css",
     "static/pairing-handoff.js",
     "static/lite-continuity-state.js",

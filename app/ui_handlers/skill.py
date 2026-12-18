@@ -101,30 +101,12 @@ def handle_skill_select(room_name: str, skill_ref: str):
 
 def handle_skill_new_template(scope: str = "private"):
     scope = "shared" if str(scope or "").strip() == "shared" else "private"
-    template = (
-        "# 新しいSkill\n\n"
-        "## Metadata\n"
-        "- procedure_id: new_skill\n"
-        f"- scope: {scope}\n"
-        "- created_at: \n"
-        "- updated_at: \n"
-        "- source_timeline_id: \n\n"
-        "## Purpose\n"
-        "このSkillの目的を書く。\n\n"
-        "## Triggers\n"
-        "- このSkillを使うきっかけを書く\n\n"
-        "## Steps\n"
-        "1. 最初の手順を書く\n"
-        "2. 次の手順を書く\n\n"
-        "## Success Criteria\n"
-        "成功条件を書く。\n\n"
-        "## Notes\n"
-        "補足を書く。\n"
-    )
+    from procedure_memory_manager import procedure_template
+
     return (
         gr.update(value=scope),
         gr.update(value="new_skill"),
-        gr.update(value=template),
+        gr.update(value=procedure_template(scope)),
         "テンプレートを作成しました。IDと本文を調整して保存してください。",
     )
 

@@ -36,6 +36,8 @@ import io
 import contextlib
 import glob
 from file_lock_utils import get_file_lock, locked_file, safe_append_text, safe_json_update
+from chat_log_compat import (LegacyChatWriteBlocked, assert_text_rewrite_allowed,
+    assert_room_rewrite_allowed, assert_messages_rewrite_allowed)
 
 LOCK_FILE_PATH = Path("nexus_ark.lock")
 _MIGRATION_DONE_CACHE = set()
@@ -491,7 +493,63 @@ def _attach_lite_metadata(message: Dict[str, Any], metadata: Dict[str, str]) -> 
             message["_message_date"] = parsed.strftime("%Y-%m-%d")
 
 
-def load_chat_log(file_path: str, single_file_only: bool = False) -> List[Dict[str, str]]:
+def _parse_chat_log_content(content: str, source_file: str, *, include_deleted: bool = False) -> List[Dict[str, str]]:
+    """Purely parse one log body without migration, file I/O, or cache changes."""
+
+    from api.chat_execution_log import ChatLogError, parse_content as parse_chat_receipt, split_receipt_annotations
+
+    if not content.strip():
+        return []
+    header_pattern = re.compile(r'^## (USER|AGENT|SYSTEM):(.+?)$', re.MULTILINE)
+    matches = list(header_pattern.finditer(content))
+    current_file_msgs: List[Dict[str, str]] = []
+    pending_metadata: Dict[str, str] = {}
+    if matches:
+        _, pending_metadata = _extract_lite_metadata_suffix(content[:matches[0].start()])
+    for i, match in enumerate(matches):
+        role = match.group(1).upper()
+        responder = match.group(2).strip()
+        if role == "USER":
+            responder = "user"
+        start_of_content = match.end()
+        end_of_content = matches[i + 1].start() if i + 1 < len(matches) else len(content)
+        message_content = content[start_of_content:end_of_content]
+        receipt_content, annotations = split_receipt_annotations(
+            message_content.removeprefix("\n").rstrip("\r\n")
+        )
+        receipt = parse_chat_receipt(receipt_content)
+        if receipt is None and "<!-- nexus-ark-chat-receipt:v2:" in receipt_content:
+            raise ChatLogError("message_mutation_corrupt", "発言の変更記録を確認できません。")
+        mutation = receipt.get("mutation", {}) if receipt else {}
+        if receipt:
+            message_content = receipt["body"] + ("\n\n" + receipt["metadata"] if receipt["metadata"] else "")
+            _, next_metadata = _extract_lite_metadata_suffix(annotations)
+            leading_metadata = {}
+        else:
+            message_content, next_metadata = _extract_lite_metadata_suffix(message_content)
+            message_content, leading_metadata = _extract_lite_metadata_prefix(message_content)
+            message_content = message_content.strip()
+        message = {
+            "role": role,
+            "responder": responder,
+            "content": message_content,
+            "_source_file_": source_file,
+        }
+        if receipt:
+            message["_receipt_content"] = receipt_content
+        if mutation.get("deleted"):
+            message["_deleted"] = True
+        metadata_for_message = pending_metadata or leading_metadata
+        if i + 1 == len(matches) and not metadata_for_message and not receipt:
+            metadata_for_message = next_metadata
+        _attach_lite_metadata(message, metadata_for_message)
+        if not mutation.get("deleted") or include_deleted:
+            current_file_msgs.append(message)
+        pending_metadata = next_metadata if i + 1 < len(matches) else {}
+    return current_file_msgs
+
+
+def load_chat_log(file_path: str, single_file_only: bool = False, *, include_deleted: bool = False) -> List[Dict[str, str]]:
     """
     (Definitive Edition v7: File-level Caching)
     Reads log files and returns a unified list of dictionaries.
@@ -547,9 +605,6 @@ def load_chat_log(file_path: str, single_file_only: bool = False) -> List[Dict[s
             return messages
 
     # --- [読み込みループ (ファイル単位キャッシュ)] ---
-    # ヘッダーパターンコンパイル
-    header_pattern = re.compile(r'^## (USER|AGENT|SYSTEM):(.+?)$', re.MULTILINE)
-
     for f_path in target_files:
         try:
             mtime = os.path.getmtime(f_path)
@@ -572,49 +627,14 @@ def load_chat_log(file_path: str, single_file_only: bool = False) -> List[Dict[s
                 print(f"エラー: ログファイル '{f_path}' 読込エラー: {e}")
                 continue
 
-            if not content.strip():
-                file_messages = []
-            else:
-                current_file_msgs = []
-                matches = list(header_pattern.finditer(content))
-                pending_metadata: Dict[str, str] = {}
-                if matches:
-                    _, pending_metadata = _extract_lite_metadata_suffix(content[:matches[0].start()])
-                for i, match in enumerate(matches):
-                    role = match.group(1).upper()
-                    responder = match.group(2).strip()
-                    if role == "USER":
-                        responder = "user"
-                    start_of_content = match.end()
-                    end_of_content = matches[i + 1].start() if i + 1 < len(matches) else len(content)
-                    message_content = content[start_of_content:end_of_content]
-                    # 次の発言ヘッダー直前にある帰宅metadataは、前の本文から
-                    # 外して次回ループの発言へ渡す。旧形式では最終発言の末尾に
-                    # metadataが残る場合もあるため、最終区間からも読み取る。
-                    message_content, next_metadata = _extract_lite_metadata_suffix(message_content)
-                    message_content, leading_metadata = _extract_lite_metadata_prefix(message_content)
-                    message = {
-                        "role": role,
-                        "responder": responder,
-                        "content": message_content.strip(),
-                        "_source_file_": f_path,
-                    }
-                    # 新形式はヘッダー直前、旧形式はヘッダー直後のmetadataを
-                    # 受け入れる。両方ある場合は直前の新形式を優先する。
-                    metadata_for_message = pending_metadata or leading_metadata
-                    if i + 1 == len(matches) and not metadata_for_message:
-                        metadata_for_message = next_metadata
-                    _attach_lite_metadata(message, metadata_for_message)
-                    current_file_msgs.append(message)
-                    pending_metadata = next_metadata if i + 1 < len(matches) else {}
-                file_messages = current_file_msgs
+            file_messages = _parse_chat_log_content(content, f_path, include_deleted=True)
             
             # キャッシュ更新
             _file_log_cache[f_path] = (mtime, file_messages)
 
         # 全体リストに追加
         if file_messages:
-            messages.extend(file_messages)
+            messages.extend(msg for msg in file_messages if include_deleted or not msg.get("_deleted"))
 
     # --- [デバッグログ出力] ---
     # ファイル単位キャッシュの効果を可視化
@@ -1191,6 +1211,8 @@ def delete_message_from_log(log_file_path: str, message_to_delete: Dict[str, str
     room_dir = _get_room_dir_from_path(log_file_path)
     if not os.path.exists(room_dir): return None
 
+    assert_room_rewrite_allowed(room_dir)
+    assert_messages_rewrite_allowed([message_to_delete])
     logs_dir = os.path.join(room_dir, constants.LOGS_DIR_NAME)
     target_content = message_to_delete.get("content", "")
     target_responder = message_to_delete.get("responder", "")
@@ -1214,6 +1236,7 @@ def delete_message_from_log(log_file_path: str, message_to_delete: Dict[str, str
                 with locked_file(f_path):
                     with open(f_path, "r", encoding="utf-8") as f:
                         raw_content = f.read()
+                    assert_text_rewrite_allowed(raw_content)
 
                     if not raw_content.strip():
                         continue
@@ -1286,6 +1309,8 @@ def delete_message_from_log(log_file_path: str, message_to_delete: Dict[str, str
 
                     print(f"--- [Log Delete] {os.path.basename(f_path)} からメッセージを削除しました ---")
                     return deleted_timestamp or "00:00:00"
+            except LegacyChatWriteBlocked:
+                raise
             except Exception as e:
                 print(f"警告: ファイル読み込み/削除エラー ({os.path.basename(f_path)}): {e}")
                 continue
@@ -1294,6 +1319,8 @@ def delete_message_from_log(log_file_path: str, message_to_delete: Dict[str, str
         print("警告: ログファイル内に削除対象のメッセージが見つかりませんでした。")
         return None
 
+    except LegacyChatWriteBlocked:
+        raise
     except Exception as e:
         print(f"エラー: ログからのメッセージ削除中に予期せぬエラー: {e}"); traceback.print_exc()
         return None
@@ -1341,7 +1368,7 @@ def strip_orphan_thought_tags(text: str) -> str:
     return _THOUGHT_BOUNDARY_TAG_RE.sub("", text).strip()
 
 
-def remove_thoughts_from_text(text: str) -> str:
+def remove_thoughts_from_text(text: str, *, infer_untagged_thoughts: bool = True) -> str:
     """
     (v4: The Definitive Thought Remover - Multi-block & Quote Aware)
     テキストから、以下の形式の思考ログを除去する：
@@ -1429,6 +1456,10 @@ def remove_thoughts_from_text(text: str) -> str:
     lines = text.split('\n')
     cleaned_lines = [line for line in lines if not line.strip().upper().startswith("THOUGHT:")]
     text = "\n".join(cleaned_lines)
+
+    # 保存済み履歴の表示では、本文の語句から思考を推定しない。
+    if not infer_untagged_thoughts:
+        return strip_orphan_thought_tags(text).strip()
 
     # 4. タグなしの検討プロセス（箇条書き、候補リスト、自己修正など）を強引に落とす
     # (insight 等の重要キーが含まれる行やJSON開始行は保護する)
@@ -1526,7 +1557,9 @@ def extract_thoughts_from_text(text: str) -> str:
 
     return "\n".join(thoughts).strip()
 
-def clean_persona_text(text: str, remove_thoughts: bool = True) -> str:
+def clean_persona_text(
+    text: str, remove_thoughts: bool = True, *, infer_untagged_thoughts: bool = True
+) -> str:
     """
     AIの出力に含まれるメタデータタグや内部状態タグを除去し、
     ユーザー向けのクリーンなテキストを返す。
@@ -1543,7 +1576,7 @@ def clean_persona_text(text: str, remove_thoughts: bool = True) -> str:
 
     # 1. 思考ログの除去
     if remove_thoughts:
-        text = remove_thoughts_from_text(text)
+        text = remove_thoughts_from_text(text, infer_untagged_thoughts=infer_untagged_thoughts)
 
     # 2. 特殊なメタタグの除去 (タグとその周囲の空白・改行を適切に処理)
     # 前後の空白（改行含む）も含めてマッチさせ、適切な改行に置換または削除する方針
@@ -2137,9 +2170,14 @@ def delete_and_get_previous_user_input(log_file_path: str, ai_message_to_delete:
     room_dir = _get_room_dir_from_path(log_file_path)
     if not os.path.exists(room_dir): return None, None
     
+    assert_room_rewrite_allowed(room_dir)
+    assert_messages_rewrite_allowed([ai_message_to_delete])
     try:
         current_log_file = _resolve_monthly_log_file(log_file_path)
         with locked_file(current_log_file):
+            if os.path.exists(current_log_file):
+                with open(current_log_file, "r", encoding="utf-8", newline="") as handle:
+                    assert_text_rewrite_allowed(handle.read())
             # 【安全策】破壊的操作の前にバックアップを作成
             _create_temporary_log_backup(log_file_path)
 
@@ -2201,6 +2239,8 @@ def delete_and_get_previous_user_input(log_file_path: str, ai_message_to_delete:
         restored_input = content_without_timestamp.strip()
         print(f"--- Successfully reset conversation to index {last_user_message_index} for rerun ---")
         return restored_input, deleted_timestamp
+    except LegacyChatWriteBlocked:
+        raise
     except Exception as e:
         print(f"エラー: 再生成のためのログ削除中に予期せぬエラー: {e}"); traceback.print_exc()
         return None, None
@@ -2249,9 +2289,14 @@ def delete_user_message_and_after(log_file_path: str, user_message_to_delete: Di
     room_dir = _get_room_dir_from_path(log_file_path)
     if not os.path.exists(room_dir): return None, None
     
+    assert_room_rewrite_allowed(room_dir)
+    assert_messages_rewrite_allowed([user_message_to_delete])
     try:
         current_log_file = _resolve_monthly_log_file(log_file_path)
         with locked_file(current_log_file):
+            if os.path.exists(current_log_file):
+                with open(current_log_file, "r", encoding="utf-8", newline="") as handle:
+                    assert_text_rewrite_allowed(handle.read())
             _create_temporary_log_backup(log_file_path)
 
             all_messages = load_chat_log(log_file_path)
@@ -2286,6 +2331,8 @@ def delete_user_message_and_after(log_file_path: str, user_message_to_delete: Di
         restored_input = content_without_timestamp.strip()
         print(f"--- Successfully reset conversation to index {target_index} for rerun ---")
         return restored_input, None
+    except LegacyChatWriteBlocked:
+        raise
     except Exception as e:
         print(f"エラー: ユーザー発言以降のログ削除中に予期せぬエラー: {e}"); traceback.print_exc()
         return None, None
@@ -2344,6 +2391,7 @@ def _overwrite_log_file(file_path: str, messages: List[Dict]):
     含まれていない場合は、指定された file_path に全件を書き込む。
     上書き前に自動バックアップ (.bak) を作成する。
     """
+    assert_messages_rewrite_allowed(messages)
     from collections import defaultdict
     import shutil
 
@@ -2366,8 +2414,14 @@ def _overwrite_log_file(file_path: str, messages: List[Dict]):
     if not has_source and not messages_by_file:
         messages_by_file = {file_path: messages}
         
+    for target_file in messages_by_file:
+        assert_room_rewrite_allowed(_get_room_dir_from_path(target_file))
+
     for target_file, msgs in messages_by_file.items():
         with locked_file(target_file):
+            if os.path.exists(target_file):
+                with open(target_file, "r", encoding="utf-8", newline="") as handle:
+                    assert_text_rewrite_allowed(handle.read())
             if not os.path.exists(os.path.dirname(target_file)):
                 os.makedirs(os.path.dirname(target_file), exist_ok=True)
                 
@@ -2425,6 +2479,7 @@ def truncate_chat_logs(room_dir: str, target_index: int):
             with locked_file(f_path):
                 with open(f_path, "r", encoding="utf-8") as f:
                     content = f.read()
+                assert_text_rewrite_allowed(content)
 
                 matches = list(header_pattern.finditer(content))
                 file_msg_count = len(matches)
@@ -2454,6 +2509,8 @@ def truncate_chat_logs(room_dir: str, target_index: int):
 
                 # このファイルは丸ごと「過去」なので維持
                 current_msg_count += file_msg_count
+        except LegacyChatWriteBlocked:
+            raise
         except Exception as e:
             print(f"警告: ログ切り詰め中の読み込みエラー ({f_path}): {e}")
             continue
@@ -2760,6 +2817,21 @@ def resize_image_for_api(
         source_info = image_source if isinstance(image_source, str) else f"PIL Image ({type(image_source)})"
         print(f"警告: 画像のリサイズに失敗しました ({source_info}): {e}")
         return None
+
+
+def chat_image_data_url(data: bytes, media_type: str) -> str:
+    """モデル向けの添付だけを旧UIと同じ最大768pxにする。"""
+    import base64
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as image:
+        if max(image.size) > 768:
+            resized = resize_image_for_api(image, max_size=768, return_image=False)
+            if not resized:
+                raise ValueError("chat image resizing failed")
+            encoded, output_format = resized
+            return f"data:image/{output_format};base64,{encoded}"
+    return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
 
 
 def extract_text_from_llm_content(raw_content) -> str:

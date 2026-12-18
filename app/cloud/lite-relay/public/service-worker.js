@@ -1,15 +1,16 @@
-const CACHE_NAME = "nexus-ark-lite-travel-phase5-v51";
+const CACHE_NAME = "nexus-ark-lite-travel-phase5-v53";
 const CACHE_NAMESPACE = CACHE_NAME.replace(/\d+$/, "");
 const NETWORK_TIMEOUT_MS = 2500;
 const ASSETS = [
   "/",
   "/manifest.webmanifest",
-  "/static/styles.css?v=116",
-  "/static/app.js?v=116",
-  "/static/pairing-handoff.js?v=116",
-  "/static/lite-continuity-state.js?v=116",
-  "/static/travel-adapter.js?v=116",
-  "/static/lite-update-state.js?v=116",
+  "/static/styles.css?v=118",
+  "/static/app.js?v=118",
+  "/static/chat-image-details.js?v=118",
+  "/static/pairing-handoff.js?v=118",
+  "/static/lite-continuity-state.js?v=118",
+  "/static/travel-adapter.js?v=118",
+  "/static/lite-update-state.js?v=118",
   "/icon.png",
   "/icon-maskable.png",
   "/badge.png"

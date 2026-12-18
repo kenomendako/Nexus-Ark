@@ -1,14 +1,12 @@
 import ijson
-import json
 import os
 import traceback
 import zipfile
 import tempfile
 import datetime
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List
 
 import room_manager
-import constants
 
 def resolve_conversations_file_path(file_path: str) -> str:
     """
@@ -75,7 +73,9 @@ def _reconstruct_thread(mapping: Dict[str, Any], start_node_id: str) -> List[Dic
     """
     thread = []
     current_id = start_node_id
-    while current_id and current_id in mapping:
+    visited = set()
+    while current_id and current_id in mapping and current_id not in visited:
+        visited.add(current_id)
         node = mapping[current_id]
         message = node.get("message")
         if message and message.get("author") and message.get("content"):
@@ -93,7 +93,20 @@ def _reconstruct_thread(mapping: Dict[str, Any], start_node_id: str) -> List[Dic
             break # スレッドの終わり
     return thread
 
-def import_from_chatgpt_export(file_path: str, conversation_id: Any, room_name: str, user_display_name: str) -> Optional[str]:
+def get_chatgpt_thread_list(file_path: str) -> list[tuple[str, str]]:
+    """旧画面と独自UIで公式エクスポートのスレッド候補を共用する。"""
+    choices = []
+    with open(resolve_conversations_file_path(file_path), "rb") as source:
+        for conversation in ijson.items(source, "item"):
+            if isinstance(conversation, dict) and isinstance(conversation.get("mapping"), dict):
+                thread_id = next(iter(conversation["mapping"]), None)
+                title = conversation.get("title")
+                if thread_id and isinstance(title, str) and title:
+                    choices.append((title, thread_id))
+    return sorted(choices)
+
+
+def import_from_chatgpt_export(file_path: str, conversation_id: Any, room_name: str, user_display_name: str, *, desktop: bool = False) -> Optional[str]:
     """
     ChatGPTのエクスポートファイルから指定された会話をインポートし、新しいルームを作成する。
 
@@ -153,14 +166,7 @@ def import_from_chatgpt_export(file_path: str, conversation_id: Any, room_name: 
         # create_time がない場合(None)は 0.0 として扱い先頭にする
         all_thread_messages.sort(key=lambda x: x.get("create_time") or 0.0)
 
-        # 4. ルームのフォルダ名と基本ファイルを作成
-        safe_folder_name = room_manager.generate_safe_folder_name(room_name)
-        if not room_manager.ensure_room_files(safe_folder_name):
-            print(f"[ChatGPT Importer] ERROR: Failed to create room files for '{safe_folder_name}'.")
-            return None
-        print(f"--- [ChatGPT Importer] Created room skeleton: {safe_folder_name} ---")
-
-        # 5. ログ形式への変換とSystemPromptの準備
+        # 4. ログ形式への変換とSystemPromptの準備
         log_entries = []
         first_user_prompt = None
 
@@ -190,50 +196,22 @@ def import_from_chatgpt_export(file_path: str, conversation_id: Any, room_name: 
                 text_content = f"{timestamp_str}\n{text_content}"
 
             if author_role == "user":
-                log_entries.append(f"## USER:user\n{text_content}")
+                log_entries.append(("user", text_content))
                 if first_user_prompt is None:
                     first_user_prompt = text_content
             elif author_role == "assistant":
-                log_entries.append(f"## AGENT:{safe_folder_name}\n{text_content}")
+                log_entries.append(("agent", text_content))
 
-        # 6. ファイルへの書き込み
-        # 6a. log.txt
-        log_file_path = os.path.join(constants.ROOMS_DIR, safe_folder_name, "log.txt")
-        full_log_content = "\n\n".join(log_entries)
-        # コンテンツがある場合のみ、末尾に改行を追加して次の追記に備える
-        if full_log_content:
-            full_log_content += "\n\n"
-        with open(log_file_path, "w", encoding="utf-8") as f:
-            f.write(full_log_content)
-        print(f"--- [ChatGPT Importer] Wrote {len(log_entries)} entries to log.txt ---")
-
-        # 6b. SystemPrompt.txt
-        # 仕様: ソート後の最初のメッセージがユーザー発言であった場合のみ書き込む
-        if all_thread_messages and all_thread_messages[0].get("author", {}).get("role") == "user":
-             # 念のため first_user_prompt が設定されているか確認（ループ内で設定されるはずだが）
-            system_prompt_path = os.path.join(constants.ROOMS_DIR, safe_folder_name, "SystemPrompt.txt")
-            with open(system_prompt_path, "w", encoding="utf-8") as f:
-                f.write(first_user_prompt or "") 
-            print(f"--- [ChatGPT Importer] Wrote first user prompt to SystemPrompt.txt ---")
-        else:
-            print(f"--- [ChatGPT Importer] First message was not from user, SystemPrompt.txt left empty. ---")
-
-        # 6c. room_config.json の更新
-        config_path = os.path.join(constants.ROOMS_DIR, safe_folder_name, "room_config.json")
-        with open(config_path, "r+", encoding="utf-8") as f:
-            config = json.load(f)
-            config["room_name"] = room_name
-            config["user_display_name"] = user_display_name if user_display_name else "ユーザー"
-            config["description"] = f"ChatGPTからインポートされた会話ログです。\nOriginal Title: {original_title} (+{len(target_ids)-1} threads)"
-            f.seek(0)
-            json.dump(config, f, indent=2, ensure_ascii=False)
-            f.truncate()
-        print(f"--- [ChatGPT Importer] Updated room_config.json ---")
-
-        print(f"--- [ChatGPT Importer] Successfully imported conversation to room: {safe_folder_name} ---")
-        return safe_folder_name
+        prompt = first_user_prompt if all_thread_messages[0].get("author", {}).get("role") == "user" else ""
+        description = f"ChatGPTからインポートされた会話ログです。\nOriginal Title: {original_title} (+{len(target_ids)-1} threads)"
+        return room_manager.save_imported_room(
+            room_name, user_display_name, description, log_entries,
+            system_prompt=prompt or "", desktop=desktop,
+        )
 
     except Exception as e:
+        if desktop:
+            raise
         print(f"[ChatGPT Importer] An unexpected error occurred during import: {e}")
         traceback.print_exc()
         return None

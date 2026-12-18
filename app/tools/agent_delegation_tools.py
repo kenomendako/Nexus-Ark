@@ -9,6 +9,7 @@ from langchain_core.tools import tool
 
 import agent_delegation
 import curation_manager
+from file_lock_utils import locked_file
 
 # 委任成果（レポート本文）の読み出し・取り込み時のサイズ上限（トークン暴発・ノート肥大の防止）。
 AGENT_REPORT_MAX_CHARS = 12000
@@ -746,6 +747,16 @@ def read_agent_task_report(room_name: str, task_id: str = "") -> str:
         return f"【成果読み出しエラー】{type(exc).__name__}: {exc}"
 
 
+def _research_note_shared_message(task: dict) -> str:
+    already = ((task.get("metadata") or {}).get("shared_results") or {}).get("research_notes")
+    if not already:
+        return ""
+    return (
+        f"【すでに共有済みです】このタスクの結果は {already} に研究ノートへ取り込み済みです。"
+        "重複を避けるため再取り込みはしません。全文は `read_agent_task_report` で読めます。"
+    )
+
+
 @tool
 def share_research_result(
     room_name: str,
@@ -772,12 +783,9 @@ def share_research_result(
         task = agent_delegation.check_task_status(task_id or None, room_name=room_name)
         if task.get("room_name") and task.get("room_name") != room_name:
             return "【エラー】このタスクIDは現在のルームの委任タスクではありません。"
-        already = ((task.get("metadata") or {}).get("shared_results") or {}).get("research_notes")
+        already = _research_note_shared_message(task)
         if already:
-            return (
-                f"【すでに共有済みです】このタスクの結果は {already} に研究ノートへ取り込み済みです。"
-                "重複を避けるため再取り込みはしません。全文は `read_agent_task_report` で読めます。"
-            )
+            return already
         path, text = _locate_task_report(task)
         if not text:
             return (
@@ -790,8 +798,16 @@ def share_research_result(
         entry = _build_research_note_entry(task, gist, sources, path, text if full else None)
 
         from tools.research_tools import _apply_research_notes_edits
-        apply_result = _apply_research_notes_edits([{"content": entry}], room_name)
-        agent_delegation.mark_result_shared(str(task.get("id")), target="research_notes")
+        # 同じタスクを旧UI・独自UI・ペルソナから同時に取り込む場合も照合を直列化する。
+        with locked_file(str(Path(task["workspace"]) / ".research-result-import")):
+            current = agent_delegation.check_task_status(str(task["id"]), room_name=room_name)
+            already = _research_note_shared_message(current)
+            if already:
+                return already
+            apply_result = _apply_research_notes_edits([{"content": entry}], room_name)
+            if not apply_result.startswith("成功"):
+                return "【リサーチ結果共有エラー】研究ノートへ書き込めませんでした。"
+            agent_delegation.mark_result_shared(str(task["id"]), target="research_notes")
         return (
             "【リサーチ結果を研究ノートへ取り込みました】\n"
             f"- task_id: `{task.get('id')}`\n"

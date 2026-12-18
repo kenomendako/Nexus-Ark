@@ -457,16 +457,29 @@ class CustomToolManager:
             url = server_conf.get("url", "")
             if not url:
                 raise ValueError("Streamable HTTP サーバの URL が指定されていません。")
-            async with streamable_http_client(url) as (read, write, _get_session_id):
-                yield read, write
+            headers = server_conf.get("headers") or {}
+            if headers:
+                async with httpx.AsyncClient(
+                    headers=headers, timeout=httpx.Timeout(30, read=300),
+                ) as client:
+                    async with streamable_http_client(url, http_client=client) as (read, write, _):
+                        yield read, write
+            else:
+                async with streamable_http_client(url) as (read, write, _):
+                    yield read, write
 
         elif transport_type == "sse":
             from mcp.client.sse import sse_client
             url = server_conf.get("url", "")
             if not url:
                 raise ValueError("SSE サーバの URL が指定されていません。")
-            async with sse_client(url) as (read, write):
-                yield read, write
+            headers = server_conf.get("headers") or {}
+            if headers:
+                async with sse_client(url, headers=headers, httpx_client_factory=httpx.AsyncClient) as (read, write):
+                    yield read, write
+            else:
+                async with sse_client(url) as (read, write):
+                    yield read, write
 
         else:
             raise ValueError(f"未対応のトランスポート種別: {transport_type}")
@@ -527,7 +540,7 @@ class CustomToolManager:
                     raise ValueError("Simple HTTP サーバの URL が指定されていません。")
                 
                 # list_tools を呼び出す
-                resp = await self._call_simple_http_jsonrpc(url, "tools/list", {})
+                resp = await self._call_simple_http_jsonrpc(url, "tools/list", {}, headers=server_conf.get("headers"))
                 if "result" in resp and "tools" in resp["result"]:
                     from langchain_core.tools import StructuredTool
                     for mcp_tool in resp["result"]["tools"]:
@@ -586,7 +599,9 @@ class CustomToolManager:
                         return "\n".join(text_parts) if text_parts else str(result)
             else:
                 url = server_conf.get("url", "")
-                resp = await self._call_simple_http_jsonrpc(url, "tools/call", {"name": tool_name, "arguments": args})
+                resp = await self._call_simple_http_jsonrpc(
+                    url, "tools/call", {"name": tool_name, "arguments": args}, headers=server_conf.get("headers"),
+                )
                 if "result" in resp and "content" in resp["result"]:
                     text_parts = [p.get("text", "") for p in resp["result"]["content"] if p.get("type") == "text"]
                     return "\n".join(text_parts) if text_parts else str(resp["result"])
@@ -597,7 +612,9 @@ class CustomToolManager:
         except BaseException as e:
             return f"Error calling MCP tool '{tool_name}': {str(e)}"
 
-    async def _call_simple_http_jsonrpc(self, url: str, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    async def _call_simple_http_jsonrpc(
+        self, url: str, method: str, params: Dict[str, Any], *, headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         """シンプルな JSON-RPC over HTTP POST 呼び出し"""
         payload = {
             "jsonrpc": "2.0",
@@ -606,7 +623,7 @@ class CustomToolManager:
             "params": params
         }
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+            resp = await client.post(url, json=payload, headers=headers)
             resp.raise_for_status()
             return resp.json()
 
@@ -638,6 +655,7 @@ class CustomToolManager:
             env["VIRTUAL_ENV"] = venv_dir
             env["PATH"] = os.path.join(venv_dir, "bin") + os.pathsep + env.get("PATH", "")
         
+        env.update(server_conf.get("env") or {})
         return StdioServerParameters(
             command=command,
             args=resolved_args,

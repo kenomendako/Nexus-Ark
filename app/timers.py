@@ -3,6 +3,7 @@
 import time
 import threading
 import traceback
+import uuid
 import gemini_api
 import alarm_manager
 import utils
@@ -48,12 +49,22 @@ def mark_scheduled_autonomous_trigger(room_name: str):
     except Exception as e:
         print(f"  - [Timer] 予約自律行動の発火時刻更新エラー（続行します）: {e}")
 
+def is_autonomous_schedule_timer(timer) -> bool:
+    """AIの自己行動予約（schedule_next_action）由来のタイマーかどうかを判定する。"""
+    if getattr(timer, "timer_type", "") != "通常タイマー":
+        return False
+    theme = str(getattr(timer, "theme", "") or "")
+    return theme.startswith("【自律行動】")
+
+
 class UnifiedTimer:
     def __init__(self, timer_type, room_name, api_key_name, **kwargs):
         self.timer_type = timer_type
         self.room_name = room_name
         self.api_key_name = api_key_name
-        self.kwargs = kwargs # 保存用に保持
+        self.kwargs = dict(kwargs) # 保存用に保持
+        self.timer_id = str(self.kwargs.get("timer_id") or uuid.uuid4())
+        self.kwargs["timer_id"] = self.timer_id
 
         if self.timer_type == "通常タイマー":
             self.duration = kwargs.get('duration_minutes', 10) * 60

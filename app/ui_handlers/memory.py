@@ -21,34 +21,40 @@ import gradio as gr
 import gemini_api, config_manager, alarm_manager, room_manager, utils, constants, chatgpt_importer, claude_importer, generic_importer
 import rag_manager
 import utils
+from rag_status import classify_index_message
 from dream_journal_display import format_dream_journal_entry
 from room_manager import get_room_files_paths, get_world_settings_path
 from episodic_memory_manager import EpisodicMemoryManager
-from file_lock_utils import safe_json_read, safe_text_read, safe_text_write
+from file_lock_utils import locked_file, safe_json_read, safe_text_read, safe_text_write
 
 
-_RAG_FAILURE_MARKERS = ("失敗", "エラー", "中止", "中断", "日次上限", "途中保存")
+_RAG_STATUSES = {"success", "held", "partial", "failure"}
 
 
 def _is_rag_failure_message(message: str) -> bool:
     """RAG更新の非成功メッセージを、成功通知へ流さないために判定する。"""
-    return message.startswith("⚠️") or any(marker in message for marker in _RAG_FAILURE_MARKERS)
+    return classify_index_message(message) != "success"
+
+
+def _notify_incremental_rag_status(message: str) -> str:
+    """増分更新は保留・部分完了を成功（✅）として表示しない。"""
+    status = classify_index_message(message)
+    if status == "success":
+        gr.Info(f"✅ {message}")
+    else:
+        # 既存の増分更新UIは失敗もWarningで案内してきたため、表示契約を維持しつつ
+        # held/partialを成功通知へ流さない。
+        gr.Warning(message)
+    return status
 
 
 def load_core_memory_content(room_name: str) -> str:
     """core_memory.txtの内容を安全に読み込むヘルパー関数。"""
     if not room_name: return ""
-    core_memory_path = os.path.join(constants.ROOMS_DIR, room_name, "core_memory.txt")
-    # core_memory.txt は ensure_room_files で作成されない場合があるため、ここで存在チェックと作成を行う
-    if not os.path.exists(core_memory_path):
-        try:
-            safe_text_write(core_memory_path, "") # 空ファイルを作成
-            return ""
-        except Exception as e:
-            print(f"コアメモリファイルの作成に失敗: {e}")
-            return "（コアメモリファイルの作成に失敗しました）"
-
-    return safe_text_read(core_memory_path)
+    try:
+        return room_manager.read_persona_text(room_name, "core_memory")["body"]
+    except FileNotFoundError:
+        return ""
 
 
 def handle_save_core_memory(
@@ -66,17 +72,11 @@ def handle_save_core_memory(
         gr.Warning("ルームが選択されていません。")
         return
 
-    # ▼▼▼【ここに追加】▼▼▼
-    room_manager.create_backup(room_name, 'core_memory')
-
-    core_memory_path = os.path.join(constants.ROOMS_DIR, room_name, "core_memory.txt")
     try:
-        safe_text_write(core_memory_path, content)
+        room_manager.save_persona_text(room_name, "core_memory", content)
         gr.Info(f"「{room_name}」のコアメモリを保存しました。")
-        return
     except Exception as e:
         gr.Error(f"コアメモリの保存エラー: {e}")
-        return
 
 
 def handle_reload_core_memory_for_editor(room_name: str):
@@ -863,7 +863,12 @@ def format_sleep_maintenance_status(room_name: str) -> str:
             continue
         label = job.get("label") or job_key
         status = job.get("last_status") or "unknown"
-        status_label = {"success": "成功", "failure": "失敗"}.get(status, status)
+        status_label = {
+            "success": "成功",
+            "failure": "失敗",
+            "held": "保留",
+            "partial": "部分完了",
+        }.get(status, status)
         message = str(job.get("last_message") or "").strip() or "メッセージなし"
         last_success = job.get("last_success_at") or "-"
         lines.append(f"- {label}: {status_label} / 最終成功: {last_success} / {message}")
@@ -2546,31 +2551,31 @@ def handle_reflect_identity_to_core(room_name: str):
         with open(memory_identity_path, 'r', encoding='utf-8') as f:
             identity_content = f.read().strip()
 
-        # コアメモリの読み込みと差し替え
-        if os.path.exists(core_memory_path):
-            with open(core_memory_path, 'r', encoding='utf-8') as f:
-                core_content = f.read()
+        with locked_file(core_memory_path):
+            # コアメモリの読み込みと差し替え
+            if os.path.exists(core_memory_path):
+                with open(core_memory_path, 'r', encoding='utf-8') as f:
+                    core_content = f.read()
 
-            # セクション分割
-            # 正規表現でセクションを特定して置換
-            # セクション末尾は次のセクションの開始かファイル末尾
-            pattern = r"(--- \[永続記憶 \(Permanent\) - 要約せずそのまま記載\] ---\n)(.*?)(\n--- \[|$)"
-            if re.search(pattern, core_content, re.DOTALL):
-                # 既存セクションを置換
-                new_core_content = re.sub(pattern, rf"\1{identity_content}\3", core_content, flags=re.DOTALL)
+                # セクション分割
+                # 正規表現でセクションを特定して置換
+                # セクション末尾は次のセクションの開始かファイル末尾
+                pattern = r"(--- \[永続記憶 \(Permanent\) - 要約せずそのまま記載\] ---\n)(.*?)(\n--- \[|$)"
+                if re.search(pattern, core_content, re.DOTALL):
+                    # 既存セクションを置換
+                    new_core_content = re.sub(pattern, rf"\1{identity_content}\3", core_content, flags=re.DOTALL)
+                else:
+                    # セクションが見つからない場合は先頭に追加
+                    new_core_content = f"--- [永続記憶 (Permanent) - 要約せずそのまま記載] ---\n{identity_content}\n\n" + core_content
             else:
-                # セクションが見つからない場合は先頭に追加
-                new_core_content = f"--- [永続記憶 (Permanent) - 要約せずそのまま記載] ---\n{identity_content}\n\n" + core_content
-        else:
-            # 新規作成（標準的なヘッダーを付与）
-            new_core_content = (
-                f"--- [永続記憶 (Permanent) - 要約せずそのまま記載] ---\n{identity_content}\n\n"
-                f"--- [日記 (Diary) - AIによる要約] ---\n（日記の記録はまだありません）"
-            )
+                # 新規作成（標準的なヘッダーを付与）
+                new_core_content = (
+                    f"--- [永続記憶 (Permanent) - 要約せずそのまま記載] ---\n{identity_content}\n\n"
+                    f"--- [日記 (Diary) - AIによる要約] ---\n（日記の記録はまだありません）"
+                )
 
-        # 保存
-        with open(core_memory_path, 'w', encoding='utf-8') as f:
-            f.write(new_core_content.strip() + "\n")
+            # 保存
+            room_manager.save_persona_text(room_name, "core_memory", new_core_content.strip() + "\n")
 
         gr.Info(f"✅ 「{room_name}」の永続記憶をコアメモリに反映しました。")
 
@@ -2706,10 +2711,7 @@ def handle_memory_reindex(room_name: str, api_key_name: str):
             last_message = status_message
             yield f"{status_message}", gr.update(interactive=False)
 
-        if _is_rag_failure_message(last_message):
-            gr.Warning(last_message)
-        else:
-            gr.Info(f"✅ {last_message}")
+        _notify_incremental_rag_status(last_message)
         last_updated = _get_rag_index_last_updated(room_name, "memory")
         yield f"{last_message}（最終更新: {last_updated}）", gr.update(interactive=True)
 
@@ -2743,16 +2745,23 @@ def handle_full_reindex(room_name: str, api_key_name: str):
             yield status_message, gr.update(interactive=False)
 
         result = manager.last_rebuild_result
-        if not result.get("success"):
-            error_message = result.get("message", "完全再構築に失敗しました。")
-            gr.Error(error_message)
-            yield error_message, gr.update(interactive=True)
+        result_message = result.get("message", "完全再構築に失敗しました。")
+        result_status = result.get("status")
+        if result_status not in _RAG_STATUSES:
+            result_status = classify_index_message(result_message)
+        if result_status == "success" and not result.get("success"):
+            result_status = "failure"
+        if result_status == "success":
+            gr.Info(f"✅ {result_message}")
+        elif result_status in {"held", "partial"}:
+            gr.Warning(result_message)
+        else:
+            gr.Error(result_message)
+            yield result_message, gr.update(interactive=True)
             return
-
-        success_message = result.get("message", "完全再構築が完了しました。")
-        gr.Info(f"✅ {success_message}")
         last_updated = _get_rag_index_last_updated(room_name, "memory")
-        yield f"{success_message}（最終更新: {last_updated}）", gr.update(interactive=True)
+        label = "最終更新" if result_status == "success" else "前回の更新"
+        yield f"{result_message}（{label}: {last_updated}）", gr.update(interactive=True)
 
     except Exception as e:
         error_msg = f"再構築中にエラーが発生しました: {e}"
@@ -2785,10 +2794,7 @@ def handle_current_log_reindex(room_name: str, api_key_name: str):
             last_message = status_message
             yield f"{status_message}", gr.update(interactive=False)
 
-        if _is_rag_failure_message(last_message):
-            gr.Warning(last_message)
-        else:
-            gr.Info(f"✅ {last_message}")
+        _notify_incremental_rag_status(last_message)
         last_updated = _get_rag_index_last_updated(room_name, "current_log")
         yield f"{last_message}（最終更新: {last_updated}）", gr.update(interactive=True)
 

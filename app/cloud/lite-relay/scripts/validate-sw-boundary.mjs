@@ -19,6 +19,8 @@ const continuityState = await readFile(path.join(repositoryRoot, "mobile_app/sta
 const generatedContinuityState = await readFile(path.join(here, "../public/static/lite-continuity-state.js"), "utf8");
 const travelManifest = await readFile(path.join(here, "../public/manifest.webmanifest"), "utf8");
 const travelIndex = await readFile(path.join(here, "../public/index.html"), "utf8");
+const chatImageDetails = await readFile(path.join(repositoryRoot, "mobile_app/static/chat-image-details.js"), "utf8");
+const generatedChatImageDetails = await readFile(path.join(here, "../public/static/chat-image-details.js"), "utf8");
 
 const homeCacheVersion = serviceWorker.match(/nexus-ark-lite-v(\d+)/)?.[1] || "";
 const homeIndexVersion = homeIndex.match(/\/lite\/static\/app\.js\?v=(\d+)/)?.[1] || "";
@@ -57,6 +59,11 @@ const checks = {
   travel_adapter_is_generated_identically: travelAdapter === generatedTravelAdapter,
   pairing_handoff_is_generated_identically: pairingHandoff === generatedPairingHandoff,
   continuity_state_is_generated_identically: continuityState === generatedContinuityState,
+  chat_image_details_is_shared_and_precached: chatImageDetails === generatedChatImageDetails
+    && app.includes(`from "./chat-image-details.js?v=${homeCacheVersion}"`)
+    && travelApp.includes(`from "./chat-image-details.js?v=${homeCacheVersion}"`)
+    && serviceWorker.includes(`"/lite/static/chat-image-details.js?v=${homeCacheVersion}"`)
+    && travelServiceWorker.includes(`"/static/chat-image-details.js?v=${homeCacheVersion}"`),
   travel_app_uses_distinct_storage: travelAdapter.includes("nexusLite.travel.device.accessToken") && travelApp.includes("nexusLite.token"),
   travel_app_keeps_owner_secret_out: !travelApp.includes("OWNER_AUTH_TOKEN") && !travelApp.includes("BUNDLE_SIGNING_KEY"),
   travel_app_reconciles_pending_send: travelAdapter.includes("nexusLite.travel.pendingMessage") && travelAdapter.includes("pendingStatus"),

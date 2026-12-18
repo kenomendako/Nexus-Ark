@@ -1,0 +1,50 @@
+.desktop-chess-board {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  inline-size: min(100%, 30rem);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.desktop-chess-square {
+  position: relative;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  min-inline-size: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: #ecede1;
+  color: #22291c;
+  font-size: clamp(1.2rem, 6vw, 2.65rem);
+  font-family: "DejaVu Sans", "Segoe UI Symbol", sans-serif;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.desktop-chess-square[data-tone="dark"] { background: #9ba886; }
+.desktop-chess-square[aria-pressed="true"] { background: #dbc782; }
+.desktop-chess-square:focus-visible {
+  z-index: 1;
+  outline: 2px solid #463810;
+  outline-offset: -3px;
+}
+.desktop-chess-square:disabled { cursor: default; opacity: 1; }
+.desktop-chess-square[data-chess-target]::after {
+  content: "";
+  position: absolute;
+  inset: 15%;
+  border: 2px solid #65511a;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.desktop-chess-history {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 2rem;
+  margin: 0;
+  padding-inline-start: 1.5rem;
+}

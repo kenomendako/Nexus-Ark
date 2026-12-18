@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import errno
 import html
 import json
 import logging
 import mimetypes
 import re
+import socket
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -25,6 +28,8 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="Nexus Ark Atelier Static Apps", version="0.1.0", docs_url=None, redoc_url=None)
 _server: Optional[uvicorn.Server] = None
 _server_thread: Optional[threading.Thread] = None
+_lifecycle = threading.RLock()
+_start_error = ""
 
 _APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 _ATELIER_PWA_VERSION = "v5"
@@ -715,30 +720,70 @@ def _file_response(path: Path) -> FileResponse:
     return FileResponse(path, media_type=media_type or "application/octet-stream")
 
 
+def server_status() -> dict:
+    with _lifecycle:
+        alive = bool(_server_thread and _server_thread.is_alive())
+        if not alive:
+            return {"state": "failed" if _start_error else "stopped", "error": _start_error}
+        if _server.should_exit:
+            state = "stopping"
+        else:
+            state = "running" if _server.started else "starting"
+        return {"state": state, "host": _server.config.host, "port": _server.config.port, "error": _start_error}
+
+
 def start_server(port: Optional[int] = None, host: Optional[str] = None, daemon: bool = True) -> None:
-    global _server, _server_thread
-    if _server_thread and _server_thread.is_alive():
-        print("--- [Atelier Serve] 既に実行中です ---")
-        return
+    global _server, _server_thread, _start_error
+    with _lifecycle:
+        if _server_thread and _server_thread.is_alive():
+            if _server.started and not _server.should_exit:
+                return
+            raise RuntimeError("前の配信サーバーが停止するまで待ってください。")
+        settings = _settings()
+        host = host or settings.get("host") or "0.0.0.0"
+        port = int(port or settings.get("port") or 8765)
+        config = uvicorn.Config(app, host=host, port=port, log_level="info")
+        _start_error = ""
+        listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+        except OSError as exc:
+            listener.close()
+            if exc.errno in {errno.EADDRINUSE, 10048}:
+                reason = "ポートが使用中です。"
+            elif exc.errno in {errno.EACCES, 10013}:
+                reason = "待ち受けが許可されていないか、ポートが予約されています。"
+            else:
+                reason = "配信ホストがこのPCで使えるか確認してください。"
+            _start_error = f"{host}:{port} で待ち受けできません。{reason}"
+            raise RuntimeError(_start_error) from exc
+        server = _server = uvicorn.Server(config)
 
-    settings = _settings()
-    host = host or settings.get("host") or "0.0.0.0"
-    port = int(port or settings.get("port") or 8765)
-    log_config = uvicorn.config.LOGGING_CONFIG
-    log_config["formatters"]["access"]["fmt"] = "%(asctime)s - uvicorn.access - %(levelname)s - %(message)s"
-    config = uvicorn.Config(app, host=host, port=port, log_level="info", log_config=log_config)
-    _server = uvicorn.Server(config)
+        def run_server() -> None:
+            with listener:
+                server.run(sockets=[listener])
 
-    def run_server() -> None:
-        print(f"--- [Atelier Serve] http://{host}:{port} で開始しました ---")
-        _server.run()
-
-    _server_thread = threading.Thread(target=run_server, daemon=daemon)
-    _server_thread.start()
+        _server_thread = threading.Thread(target=run_server, daemon=daemon)
+        _server_thread.start()
+        deadline = time.monotonic() + 5
+        while _server_thread.is_alive() and not server.started and time.monotonic() < deadline:
+            time.sleep(.02)
+        if not server.started or not _server_thread.is_alive():
+            server.should_exit = True
+            _start_error = "配信サーバーが起動することを確認できませんでした。"
+            raise RuntimeError(_start_error)
 
 
 def stop_server() -> None:
-    global _server
-    if _server:
-        _server.should_exit = True
-        print("--- [Atelier Serve] 停止しました ---")
+    global _start_error
+    with _lifecycle:
+        if _server_thread and _server_thread.is_alive():
+            _server.should_exit = True
+            _server_thread.join(5)
+            if _server_thread.is_alive():
+                raise RuntimeError("配信サーバーは停止処理中です。")
+        _start_error = ""

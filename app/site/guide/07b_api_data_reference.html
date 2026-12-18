@@ -46,7 +46,18 @@
     </aside>
     <article class="guide-article">
       <h1>取得できる情報から探すAPIガイド</h1>
-<p>Liteで表示している情報を、自作ツールやアトリエアプリでも利用するためのガイドです。APIを選ぶときは、取得情報・返却形式・権限・接続先を確認してください。 全APIと利用条件の正本は本体の「外部接続」→「API・外部ツール」→「利用可能なAPI一覧・外部連携リファレンス」に表示されます。同じ一覧を <code>GET /api/v1/rooms/{room_id}/capabilities</code> からJSONで取得でき、ペルソナのアトリエ能力確認にも使われます。 以下は目的別の読み方と合成データの例です。例のフィールドは一部を省略しています。実際の全項目・型は本体の <code>/docs</code> で確認できます。</p>
+<p>Liteで表示している情報を、自作ツールやアトリエアプリでも利用するためのガイドです。APIを選ぶときは、取得情報・返却形式・権限・接続先を確認してください。 独自UIの「管理」→「利用可能なAPI一覧」で機能名・パス・権限を検索できます。所有者限定の Lite 安全診断は、条件を満たす場合に同一Wi-Fi用の候補を gateway.lan_origin で返します。</p>
+<p>旧Gradioの一覧は本体の「外部接続」→「API・外部ツール」→「利用可能なAPI一覧・外部連携リファレンス」に表示されます。同じ一覧を <code>GET /api/v1/rooms/{room_id}/capabilities</code> からJSONで取得でき、ペルソナのアトリエ能力確認にも使われます。 以下は目的別の読み方と合成データの例です。例のフィールドは一部を省略しています。実際の全項目・型は本体の <code>/docs</code> で確認できます。</p>
+<p>独自UIの発言操作は所有者専用です。<code>chat/messages/{entry_id}</code>のPUT／DELETEは編集／単発削除、<code>/mutation</code>のGETは結果照合です。<code>/regeneration</code>のPOSTは最新通常応答のtoolsなし生成・保存済み結果の反映・停止確認後の終了を明示的に区別し、GETは読取だけです。アトリエ権限には開放しません。<a href="../specs/CHAT_TEXT_REGENERATION.md">限定再生成の契約</a>。通常テキストの編集では履歴ページの <code>edit_token</code> と明示確認を使います。履歴ページでは、画像付きなど編集の対象外でも単発削除できる行に <code>delete_token</code> が付きます。DELETEの照合用 <code>edit_token</code> にその値を渡します。 再生成の照合では、失敗時に理由コードと表示用の <code>failure_message</code> を返す場合があります。 過去発言からの場合は、対象の照合用トークンで <code>GET /regeneration/preview</code> を呼び、元の発言・添付数・置換の範囲を確認します。生成のPOSTに、応答の <code>revision</code> を <code>preview_revision</code> として指定します。</p>
+<h2>独自UIの起動と所有者認証</h2>
+<p><code>POST /api/v1/desktop/launch-exchange</code> は本体PCの起動タブ専用です。プロキシを経由せず、60秒以内に使い切りの <code>code</code> を送ると所有者用の <code>token</code> を返します。外部連携やアトリエアプリでは使えません。 所有者専用の <code>GET /api/v1/desktop/system-extras</code> は <code>network</code> に起動画面 <code>desktop_ui_launch_mode</code> と参照専用の旧画面URL <code>legacy_gradio_url</code> を返します。PUTではほかの設定と一緒に最上位に <code>desktop_ui_launch_mode</code>（<code>desktop</code> または <code>gradio</code>）を指定します。</p>
+<h2>画像生成の指示テンプレート</h2>
+<p>所有者専用の <code>GET /api/v1/rooms/{room_id}/user-image-gen/options</code> で <code>template_revision</code> を取得します。<code>POST /api/v1/rooms/{room_id}/user-image-gen/templates</code> にその値を <code>revision</code> として渡し、<code>action</code> に <code>save</code> または <code>delete</code>、<code>name</code> に対象の名前を指定します。保存時は <code>instruction</code> が必要です。同名なら上書きします。全ルーム共通で、画像生成や外部送信は行いません。409の場合は最新の一覧を読み直してください。</p>
+<h2>所有者Tokenの再発行</h2>
+<p><a href="02_ui_overview.html">独自UIでの確認と再発行</a>には所有者認証を使います。<code>POST /api/v1/desktop/owner-token/rotate</code> は本文不要で旧Tokenを失効させ、新しい <code>token</code> を保存して返します。応答は保存禁止です。通常のセッション確認ではTokenを返しません。通信が切れた場合は自動再試行せず、本体PCで確認してください。API仕様は本体の <code>/openapi.json</code> で取得できます。</p>
+<h2>Lite用クラウドの初回準備</h2>
+<p>準備ツールは所有者専用です。<code>GET /api/v1/desktop/lite-setup/runtime</code> で状態を確認し、導入・修復が必要なら同じパスの末尾に <code>/check</code> を付けてPOSTします。実行可能な場合だけ、確認した操作に対する10分間有効な使い捨ての <code>ticket</code> が返ります。同じパスの末尾に <code>/apply</code> を付け、<code>ticket</code> と <code>confirmed: true</code> をPOSTすると実行します。署名済み更新による修復では本体が再起動します。</p>
+<p><code>POST /api/v1/desktop/lite-setup/cloud</code> は所有者専用です。<code>action</code> の <code>open</code> は本体の状態を確認し、次の操作に限り使える <code>ticket</code> を返します。<code>check</code> と <code>account</code> はCloudflareの照会、<code>plan</code> は計画表示です。<code>login</code>、<code>prepare</code>（非公開の準備）、<code>publish</code>（公開）、<code>register</code>（保存済みキー1件の転送）、<code>route</code>（使用する接続とモデルの保存）はそれぞれ <code>confirmed: true</code> が必要です。<code>selection</code> は画面の候補番号、<code>subdomain</code> は公開名、<code>model</code> はモデルIDです。APIキーの値は入力しません。結果が不明な場合は操作を繰り返さず、状態を確認し直してください。</p>
 <h2>本体接続と独立モードの接続先</h2>
 <table>
 <thead><tr>
@@ -85,6 +96,42 @@
 <td>追加承認不要</td>
 </tr>
 <tr>
+<td>アラーム一覧を読む</td>
+<td><code>/api/v1/desktop/alarms</code></td>
+<td>時刻、曜日または日付、対象ルーム、内容、緊急通知、一覧の版</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>クローゼットを読む</td>
+<td><code>/api/v1/rooms/{room_id}/closet</code></td>
+<td>ユーザーとペルソナの服、装い、メモ、姿見参照、ユーザーの適用元。画像は <code>/closet/image?path=...</code></td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>所持品を管理</td>
+<td><code>/api/v1/rooms/{room_id}/closet/inventory</code></td>
+<td>GET で自分・ペルソナの一覧と版を取得。POST で同じ版を指定し編集・複製・削除・受け渡し・服に登録</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>クローゼット素材を管理</td>
+<td><code>/api/v1/rooms/{room_id}/closet/assets</code></td>
+<td>POST で同じ版を指定し服と外見参照画像を追加・削除、または姿見を生成</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>情景画像の操作候補を読む</td>
+<td><code>/api/v1/rooms/{room_id}/scenery/image-controls</code></td>
+<td>仮想現在地、登録先、画風、季節・時間帯、画像生成の有効状態</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>適用中の情景描写を読む</td>
+<td><code>/api/v1/rooms/{room_id}/scenery</code></td>
+<td><code>source</code>、<code>location_name</code>、<code>text</code>。保存済みの描写または世界設定を読み取る</td>
+<td>所有者限定</td>
+</tr>
+<tr>
 <td>移動先を選ぶ</td>
 <td><code>/api/v1/rooms/{room_id}/locations</code></td>
 <td>現在地と<code>locations[].id/name/area</code></td>
@@ -95,6 +142,63 @@
 <td><code>/api/v1/rooms/{room_id}/chat/history</code></td>
 <td><code>messages[]</code>。<code>limit=1〜50</code>、既定12。本文、話者、ID、時刻、モデル、添付パス</td>
 <td><code>read_chat</code></td>
+</tr>
+<tr>
+<td>会話の受領と送信保留を確認する</td>
+<td><code>/api/v1/rooms/{room_id}/chat/recovery</code></td>
+<td><code>recovery_context</code>が必要。保留の受領を返し、所有者接続では独立お出かけ中を示す<code>send_block_reason</code>も確認できる</td>
+<td><code>read_chat</code></td>
+</tr>
+<tr>
+<td>本体のアバター・表情素材を確認する</td>
+<td><code>/api/v1/rooms/{room_id}/avatar/expressions</code></td>
+<td>ルームの表示モード・構図・呼吸設定・静止画と動画の版。<code>/video/{slot}?version=...</code> で登録済みの動画を取得</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>背景透過のプレビュー</td>
+<td><code>POST /api/v1/rooms/{room_id}/avatar/expressions/background-preview</code></td>
+<td>所有者限定。<code>slot</code> と保存画像の <code>version</code> または新規画像のバイト列を指定。既定の <code>engine=local</code> はPC内で処理。<code>engine=ai</code> は画像全体をGeminiへ送信して有料でマスクを生成（任意の <code>model</code> を指定可）。透過PNGを返し、保存はしません。</td>
+</tr>
+<tr>
+<td>2.5D用の深度を確認・変更する</td>
+<td><code>/api/v1/rooms/{room_id}/avatar/expressions/depth/{slot}</code></td>
+<td>所有者限定。GETは <code>version</code> 指定でPNGと <code>X-Nexus-Depth-Source</code>（ai / local）、未生成なら204。任意の <code>blur</code>（-1は自動、0〜20px）と <code>edge_extend</code>（既定true）は本体PCで再計算。表情設定の <code>breathing.depth_blur</code> と <code>breathing.depth_edge_extend</code> に保存できます。POST <code>/generate</code> は <code>version</code> と任意の <code>model</code> で画像全体をGeminiに送信し有料生成。DELETE <code>/ai?version=…</code> でAI深度を削除。</td>
+</tr>
+<tr>
+<td>本体PCのモデルを取得する</td>
+<td><code>/api/v1/desktop/avatar-models</code></td>
+<td>所有者限定。GETはONNX Runtimeと導入状況、容量、ライセンス、保存先を確認。POST <code>/download</code> は <code>model_id</code>（cutout / depth）と <code>confirmed: true</code> で外部から取得し、SHA-256検証後に保存。</td>
+</tr>
+<tr>
+<td>StopWatchの瞬き差分を確認する</td>
+<td><code>/api/v1/rooms/{room_id}/avatar/blink?target=stopwatch</code></td>
+<td>待機画像は <code>slot=idle</code> または省略、握り返し画像は <code>slot=grip</code>。画像別に元画像、瞬きの版、視線設定、画像割り当て版と構図を返す。検出・生成・保存・差分取得にも同じ指定を使う</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>本体の表情ごとの瞬きを編集する</td>
+<td><code>/api/v1/rooms/{room_id}/avatar/blink?slot=thinking</code></td>
+<td>GETで元画像・目元・版・半目の寄せ方・視線を確認。PUTで差分や視線を保存。<code>slot</code> 省略時は待機画像</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>本体の表情とStopWatchの待機画像の視線を調整する</td>
+<td><code>/api/v1/rooms/{room_id}/avatar/blink</code></td>
+<td>GETの <code>gaze_settings</code> は未調整なら <code>null</code>。PUTでは <code>source_sha256</code>、<code>revision</code>、保存済みの <code>eyes</code>、<code>gaze</code> と一緒に <code>gaze_settings</code> を送る。移動量 <code>amount</code>（1〜10）、なじませ方 <code>softness</code>（0〜100）、頻度 <code>frequency</code>（5〜100）、<code>eyes</code> 順の <code>irises</code> 2件を整数の百分率で指定。各楕円は目元枠内の中心 <code>x, y</code> と直径 <code>width</code>（10〜90）、<code>height</code>（10〜96）</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>左右の目をPCで検出する</td>
+<td><code>POST /api/v1/rooms/{room_id}/avatar/blink/detect</code></td>
+<td>元画像の <code>source_sha256</code> を指定し、両目の矩形または <code>eyes: null</code> を返す。外部送信なし</td>
+<td>所有者限定</td>
+</tr>
+<tr>
+<td>瞬きの試作と取得</td>
+<td><code>/api/v1/rooms/{room_id}/avatar/blink/preview</code>、<code>/image</code></td>
+<td>POSTで目元周辺を外部モデルに送り1枚試作。GETで指定版の保存済みコマを取得</td>
+<td>所有者限定</td>
 </tr>
 <tr>
 <td>生成画像・アイテム画像を見る</td>
@@ -129,7 +233,7 @@
 <tr>
 <td>手紙本文を読む</td>
 <td><code>/api/v1/rooms/{room_id}/letters/{letter_id}</code></td>
-<td><code>body</code>、作成日時、既読日時。既定で既読化。確認だけなら<code>mark_read=false</code></td>
+<td><code>body</code>、作成日時、既読日時。GET は閲覧専用</td>
 <td><code>read_letters</code></td>
 </tr>
 <tr>
@@ -164,17 +268,24 @@
 </tr>
 </tbody>
 </table>
-<p>履歴の添付パスを読む権限と、画像本体を取得する<code>read_items</code>は別です。画像付き会話ビューでは、両方の承認が必要になります。 手紙本文の既読化、Push状態取得時の無効な登録情報の整理など、GETでも状態が変わるものがあります。記憶検索は構成により検索用Embeddingの外部API送信・費用を伴います。</p>
+<p>履歴の添付パスを読む権限と、画像本体を取得する<code>read_items</code>は別です。画像付き会話ビューでは、両方の承認が必要になります。 手紙の既読化はオーナー専用の <code>POST /api/v1/rooms/{room_id}/letters/{letter_id}/read</code> で行います。Push状態の取得では無効な登録情報を整理することがあります。記憶検索は構成により検索用Embeddingの外部API送信・費用を伴います。</p>
 <h3>履歴の音楽カード・通知・ツール案内</h3>
-<p><code>role: "system"</code>の<code>content</code>には、PC向けに整形した音楽カードや通知・タイマー設定・現在地変更・ツール失敗等の案内が入ります。音楽はMarkdown形式の曲名・理由・検索リンクで、曲の専用JSON配列や音声データではありません。 <code>[RAW_RESULT]</code>以下の内部結果は返しません。通知ツールが記録した通知本文と、ツールの実行結果を知らせる案内は別の履歴行になることがあります。 添付画像は<code>attachments[]</code>から取得します。案内・添付を持つ行も履歴件数に含まれます。履歴は保存済みの表示情報で、現在稼働中のタイマー一覧や自律行動の全タイムラインを返すAPIではありません。 <code>include_thoughts=true</code>は所有者Tokenで明示したときだけ利用でき、さらに本体の表示設定に従います。アトリエの<code>read_chat</code>承認だけでは取得できません。</p>
+<p><code>role: "system"</code>の<code>content</code>には、PC向けに整形した音楽カードや通知・タイマー設定・現在地変更・ツール失敗等の案内が入ります。音楽はMarkdown形式の曲名・理由・検索リンクで、曲の専用JSON配列や音声データではありません。 <code>[RAW_RESULT]</code>以下の内部結果は返しません。通知ツールが記録した通知本文と、ツールの実行結果を知らせる案内は別の履歴行になることがあります。 添付画像は<code>attachments[]</code>から取得します。 添付画像以外も同じattachments[]のルーム相対パスから認証付きで取得し、PDF・音声・動画は開くかダウンロード、テキスト系は内容を読み取れます。会話用の添付は POST .../uploads?chat_attachment=true で1件ずつ保存し、1回の送信につき最大10件、各20 MiB以下、合計50 MiB以下です。送信前のPOST .../chat/attachments/checkは形式・サイズ・選択モデルだけを確認し、受領記録や外部送信を発生させません。案内・添付を持つ行も履歴件数に含まれます。履歴は保存済みの表示情報で、現在稼働中のタイマー一覧や自律行動の全タイムラインを返すAPIではありません。</p>
+<p>受領記録付きの会話では、ペルソナの返答画像も、POSTの返答・保存済み応答の照合・履歴の <code>attachments[]</code> に同じルーム相対パスで入ります。表示はルームの認証付き画像APIを使います。保存した返答の復旧で画像生成やアイテム操作は再実行されません。 <code>include_thoughts=true</code>は所有者Tokenで明示したときだけ利用でき、さらに本体の表示設定に従います。アトリエの<code>read_chat</code>承認だけでは取得できません。</p>
 <h3>ノート・記憶の読み方</h3>
 <p><code>note_type</code>は<code>research</code>（研究）、<code>creative</code>（創作）、<code>diary</code>（日記）、<code>notepad</code>（メモ帳）、<code>dream</code>（夢日記）、<code>episodic</code>（エピソード）です。</p>
 <ul>
 <li><code>headings_only=true</code>: 見出し一覧だけを取得。</li>
 <li><code>heading=&lt;見出し&gt;</code>: 選んだセクションを取得。URLエンコードして指定。</li>
 <li><code>latest=true</code>: 最新の一件を取得。夢日記・エピソードにも利用可能。</li>
-<li>研究・創作の本文更新は<code>write_notes</code>と<code>PUT</code>が必要です。<code>base_hash</code>で更新前の内容を照合します。日記・メモ帳・夢・エピソードは読み取り専用です。</li>
+<li><code>strict_read=true</code>: G2用の副作用なし読取。失敗を空扱いせず、通常ノートの自動移行・初期化も行いません。省略時は従来互換です。</li>
+<li>研究・創作の本文更新は<code>write_notes</code>と<code>PUT</code>が必要です。<code>base_hash</code>で更新前の内容を照合します。日記・夢・エピソードは読み取り専用です。G2候補の共有メモ帳更新は所有者専用PUT <code>notes/notepad</code>で、<code>content</code>と取得済み<code>base_hash</code>が必須です。<code>write_notes</code>承認だけでは利用できません。</li>
 </ul>
+<h2>独自UIの本体更新・再起動</h2>
+<p>所有者認証で <code>GET /api/v1/desktop/system</code> から稼働バージョン・起動ID・操作状態を取得できます。 <code>POST /api/v1/desktop/system/check</code> は更新先バージョンを照会します。<code>POST /api/v1/desktop/system/operations</code> は <code>action</code>（<code>update</code> または <code>restart</code>）、<code>boot_id</code>、UUIDの <code>request_id</code> を受け取り、更新時は確認した <code>target_version</code> も要求します。ブラウザーは操作を再送せず、状態を読み直して復帰を確認します。</p>
+<p>スマホ版Liteの更新は所有者認証が必要です。<code>GET /api/v1/desktop/lite-update</code> は操作状態を返し、<code>POST /api/v1/desktop/lite-update/check</code> は登録済み接続の配信中の版と更新先を照会します。<code>POST /api/v1/desktop/lite-update/operations</code> は確認済みの <code>offer_id</code> と <code>action</code>（<code>apply</code>、<code>resume</code>、<code>reauthenticate</code>）、<code>confirmed: true</code> を受け付けます。<code>resume</code> は同じ接続と資産digestの操作記録を照合し、配信後の結果確認のみを行います。</p>
+<h2>独自UIの会話ログのバックアップ・復元</h2>
+<p>所有者認証の <code>GET /api/v1/rooms/{room}/chat/backups</code> で一覧を取得し、同じパスの <code>POST</code> で今月のログをバックアップします。<code>GET …/chat/backups/preview?backup_id=…</code> は対象月・作成日時・ログとバックアップの照合値を返します。<code>POST …/chat/backups/restore</code> はそのIDと両方の照合値、<code>confirmed: true</code> を指定します。対象月の復元と復元直前の保全を行い、会話索引を保留します。</p>
 <h2>所有者Tokenで確認できる本体管理情報</h2>
 <p>Liteが利用していても、以下はアトリエアプリへ無条件に公開するAPIではありません。アプリの承認へscopeを追加しても所有者限定のAPIは利用できません。</p>
 <table>
@@ -201,7 +312,7 @@
 </tr>
 <tr>
 <td><code>/api/v1/rooms/{room_id}/temporary-location</code></td>
-<td>一時的現在地の適用状態・名前・情景文・写真有無と画像URL</td>
+<td>一時的現在地の適用状態・名前・情景文・写真有無と画像URL、更新確認用の <code>revision</code></td>
 </tr>
 <tr>
 <td><code>/api/v1/rooms/{room_id}/temporary-location/saved</code></td>
@@ -291,6 +402,7 @@
   &quot;profile_image_path&quot;: &quot;profile.png&quot;,
   &quot;updated_at&quot;: &quot;2026-10-21T09:00:00Z&quot;
 }</code></pre>
+<p>ルーム状態の任意項目 <code>body_response</code> は、鼓動連動が有効で取得できた場合に <code>bpm_delta</code> と <code>beat_multiplier</code> のみを返します。省略時は従来の計算を使えます。オーナー専用の <code>desktop-record-emotions</code> では感情ごとの係数を追加・更新でき、PATCH でルームの鼓動連動 <code>heartbeat_enabled</code>、会話提示 <code>context_enabled</code>、触れ合い連動 <code>touch_enabled</code> を revision 照合付きで保存します。いずれも初期オフで、省略した設定は変わりません。GET と PATCH の <code>touch_notice</code> は利用条件を満たさないときの案内です。POST <code>desktop-record-emotions/preview</code> は保存せず試算します。</p>
 <p>持続感情の一覧は、独自項目を含む本人の申告記録です。<code>intensity</code>は申告値、<code>started_at</code>は申告日時、 <code>current_intensity</code>は取得時点の減衰参考値です。未申告は<code>status="unreported"</code>で数値・日時がnullとなり、0と異なります。 <code>status</code>は保存上の状態、<code>presentation_status</code>は表示用で、<code>active</code>・<code>unreported</code>・<code>settled</code>・<code>expired</code>・ <code>below_threshold</code>・<code>disabled</code>・<code>invalid</code>・<code>unsupported</code>を返します。<code>expired</code>は本人による終了ではありません。 <code>persistent_emotions_available=false</code>は読取不能で、未申告や空一覧と同一視しません。理由・revision・設定編集機能は公開しません。</p>
 <p><code>arousal</code>は記憶整理・想起のために使う内部スコアの本日平均です。対話に加え、内省で問いを解決した際の記録も含みます。 有効記録数<code>arousal_sample_count=0</code>では実測値がなく、<code>arousal=0.5</code>は互換用の値です。 件数nullは取得不明、<code>arousal_date</code>は集計対象日です。UI110ではLiteの画面表示を外し、APIの値・件数・日付と内部処理は維持します。 既存の記録がないルームへ状態GETを行っても、感情値・申告時刻・設定・ログ・索引を新規作成／変更しません。</p>
 <h3>音楽カードを含む履歴</h3>
@@ -324,6 +436,7 @@
 }</code></pre>
 <h3>ノートの選択セクション</h3>
 <p>取得先: <code>GET /api/v1/rooms/{room_id}/notes/{note_type}</code></p>
+<p>独自UIの厳密読取（<code>strict_read=true</code>）で日記に <code>latest=true</code> を指定すると、日付見出しと時刻で判定した最新の1件を返します。日付区切りを判定できない旧形式は全文表示から確認できます。</p>
 <pre><code class="language-json">{
   &quot;room_id&quot;: &quot;example-room&quot;,
   &quot;note_type&quot;: &quot;research&quot;,
@@ -345,7 +458,7 @@
   &quot;preset&quot;: &quot;normal&quot;
 }</code></pre>
 <h3>既読にせず読む手紙</h3>
-<p><code>GET /api/v1/rooms/{room_id}/letters/{letter_id}?mark_read=false</code>で確認だけ行う例です。</p>
+<p><code>GET /api/v1/rooms/{room_id}/letters/{letter_id}</code>で確認だけ行う例です。</p>
 <p>取得先: <code>GET /api/v1/rooms/{room_id}/letters/{letter_id}</code></p>
 <pre><code class="language-json">{
   &quot;room_id&quot;: &quot;example-room&quot;,
@@ -366,6 +479,102 @@ if (!response.ok) throw new Error(`履歴取得失敗: ${response.status}`);
 const { messages } = await response.json();
 // contentは文字列として表示。独自HTMLとして直接流し込まない。</code></pre>
 <p>この例には<code>read_chat</code>の承認が必要です。401/403では設定を一度再取得して再試行し、それでも取得できなければ権限・接続状態を表示してください。画像も表示する場合は<code>read_items</code>を宣言し、<code>assets?path=...</code>で取得します。</p>
+<p>共有メモ帳のCAS・旧形式・保存結果不明時の扱いは<a href="../specs/RECORDS_AND_SHARED_NOTEPAD.md">専用仕様</a>を参照してください。稼働反映は別工程です。</p>
+<h2>G2候補: 保存済み目標・問い・アクション・WM</h2>
+<p>所有者専用 <code>GET /api/v1/rooms/{room_id}/records/{record_type}?limit=200</code>。 record_typeはgoals／questions／actions／working、limitは1〜200です。read_memory／read_notes承認のアトリエアプリからは利用できません。 contentは表示項目だけのテキストで、hash／sizeも可視本文の値です。count／has_more／noticesで表示範囲を確認できます。 GETで初期化・移行・生成・状態更新をしません。未作成・既知空と破損／取得失敗503を区別します。 アクションは保存状態okでも実際の結果を未確認とし、引数・返却本文・内部情報を公開しません。 更新APIは追加していません。<a href="../specs/STORED_MEMORY_RECORD_VIEWS.md">項目・正本・制限</a>。本体未反映。</p>
+<h2>G2候補: 外観設定と既存画像</h2>
+<p>所有者専用の<code>GET/PUT /api/v1/rooms/{room_id}/appearance</code>を使います。 GETは共通・room差分・実効値・各revision、PUTは<code>{scope,base_revision,changes,inherit_all}</code>です。 changesは調整した項目だけ、古いnamespace基準は409。取得失敗と初期値を混ぜて保存しません。 選択中のメニュー背景色は <code>light_nav_active</code>／<code>dark_nav_active</code>（6桁HEX）です。「保存する」などの背景色は <code>light_accent_bg</code>／<code>dark_accent_bg</code>（6桁HEX）です。パネル背景の透明度は <code>panel_transparency</code>（整数0〜100、既定値0）です。</p>
+<p>アバター画像の背後は <code>avatar_background_use_panel</code>（真偽値、既定 <code>true</code>）、<code>light_avatar_background</code>／<code>dark_avatar_background</code>（6桁HEX）、<code>avatar_background_transparency</code>（整数0〜100、既定0）です。現在地画像をアバター背景に選ぶと、ブラウザが縦横比を保ったまま枠全体を覆うように表示します。 全体背景に <code>background_fit</code>（<code>contain</code>／<code>cover</code>）、<code>background_x</code>／<code>background_y</code>（整数0〜100）、<code>background_blur</code>（整数0〜20 px）を保存できます。 GET <code>appearance/images</code>は画像なし／未対応／失敗とサイズ等を返します。表示可能な画像には元画像のSHA-256（<code>sha256</code>）が付きます。GET <code>appearance/images/{kind}</code>はavatar／sceneryの元画像です。 認証headerを使い、Tokenや任意pathをURLへ渡しません。既存の選択済みルーム内静止画だけを配信します。 <a href="../specs/DESKTOP_UI_APPEARANCE.md">項目・継承・保存失敗・画像境界</a>。本体未反映。</p>
+<h3>G2候補: ルーム別アップロード背景</h3>
+<p>採用済みの外観UIで静止画を背景に使う場合は、チャット添付とは別のowner_only APIを使います。 <code>uploads</code>へ保存した添付を背景へ流用したり、任意pathを指定したりする経路はありません。</p>
+<table>
+<thead><tr>
+<th>操作</th>
+<th>API</th>
+<th>契約</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>保存済み背景の状態</td>
+<td><code>GET /api/v1/rooms/{room_id}/appearance/background</code></td>
+<td><code>revision</code>、<code>source</code>、画像の<code>missing/error/ready</code>、寸法・透過情報。GETは初期化・生成・状態更新をしない</td>
+</tr>
+<tr>
+<td>静止画保存</td>
+<td><code>POST /api/v1/rooms/{room_id}/appearance/background</code></td>
+<td>raw PNG/JPEG/WebP、<code>If-Match</code>必須。20MiB・4000万画素まで。必要時<code>X-Appearance-Revision</code>と<code>show</code>を指定</td>
+</tr>
+<tr>
+<td>背景ソース選択</td>
+<td><code>PUT .../appearance/background</code></td>
+<td><code>{base_revision,source,show?,appearance_revision?}</code>。<code>source</code>は<code>location</code>または<code>upload</code></td>
+</tr>
+<tr>
+<td>背景設定の解除</td>
+<td><code>DELETE .../appearance/background</code></td>
+<td><code>{base_revision,confirmed:true}</code>。参照だけを外し、元画像・他ルーム素材は削除しない</td>
+</tr>
+<tr>
+<td>保存済みbytes</td>
+<td><code>GET .../appearance/background/image?revision=...</code></td>
+<td>所有者認証とrevision一致が必要。元bytesをそのまま返す</td>
+</tr>
+</tbody>
+</table>
+<p>保存は専用領域への検証済みbytes確定後にroom configをCAS更新します。競合・保存結果不明では 端末の背景表示と未保存の選択を保持し、再読込や再接続で再送しません。保存完了後に応答だけ 失われた場合は新参照になり得るためGETで照合します。未保存Fileは認証文脈・タブ・ ルーム別のIndexedDB draftへ一時保持します。アトリエTokenや通常の<code>send_chat</code>／<code>uploads</code>には 公開せず、本体未反映のG2候補です。<a href="../specs/DESKTOP_UI_APPEARANCE.md">保存と表示の詳細</a>。</p>
+<h3>開発候補：旧再生成と正式記録の互換性</h3>
+<p>旧<code>POST /api/v1/rooms/{room_id}/chat/regenerate</code>は、正式な送信受領・改訂記録があるroomでは 記録を失う巻き戻しを行わず409と理由を返します。所有者専用の <code>chat/messages/{entry_id}/regeneration</code> は、最新通常テキスト1応答の差し替えと、停止を確認して継続承認した最新の未応答USERへの返答追記を扱います。過去発言からの再生成では確認済みの範囲を差し替えます。元発言の使用時データがあれば補足として参照します。 <code>chat/recovery</code> の <code>reply_recovery_candidates</code> と <code>recovered_reply_sources</code> は、この経路の画面表示に使う送信IDの情報です。所有者認証時の <code>reply_card</code> には、停止・未応答として確認できた発言のIDと、会話にひもづく <code>food_uses</code> を返します。各行はアイテムの <code>name</code>、<code>count</code>、<code>state</code>（<code>reserved</code> または <code>confirmed</code>）を持ちます。<code>reserved</code> は返答が正式保存されるまで消費を確定しない取り置き中、<code>confirmed</code> は消費済みです。既存の確定済み飲食結果も含みます。旧形式で <code>state</code> が省略された行は、既存互換のため <code>confirmed</code> として表示します。<code>food_unavailable</code> または未対応の状態は、使用結果を確認できないものとして成功扱いしません。味や食感はカードの応答へ含めません。 返答の正式保存と元の自分の発言の削除が競合する場合、取り置きの確定または取消のどちらか一方だけを成立させます。確定前の削除では元の所持品・配置先へ取り置きを戻し、確定後の削除では使用済みの個数を戻しません。通信断後は所有者の <code>chat/recovery</code> と <code>chat/messages/{entry_id}/mutation</code> で、正式な返答または削除の証拠がある取り置きだけを確定・解除できます。発言変更自体や生成は再実行しません。アトリエアプリによる会話復旧状態の取得は読み取り専用です。旧routeのscope・payloadは変更せず、新scopeも追加しません。通常送信・末尾追記と従来roomは維持します。 RAW保存や旧backup復元は正式情報対応の経路が整うまで保留です。本体へは未反映です。</p>
+<h3>開発候補：独自UIの接続確認</h3>
+<p>通常APIの<code>/desktop/</code>で独自UIの画面を配信します。<code>GET /api/v1/desktop/session</code>は所有者Token限定で、 表示契約の<code>context</code>と操作別の<code>message_actions</code>（<code>edit: false</code>、<code>delete: true</code>、<code>regenerate: true</code>）を返します。旧クライアント向けの<code>message_writes</code>は<code>false</code>です。APIの所有者認証を有効にしてください。 Tokenや個人設定は返さず、アトリエTokenでは利用できません。 APIカタログの公開区分は<code>owner_only</code>、新しいscopeはありません。認証情報はAuthorization headerへ渡します。 <a href="../specs/DESKTOP_UI_SERVING.md">配信・認証仕様</a>。LiteのURL・配信・認証は変更しません。</p>
+<h2>独自UIのワールド・ビルダー</h2>
+<p>所有者限定の <code>GET /api/v1/rooms/{room_id}/world-settings</code> は、旧本体と共用する世界設定の <code>raw</code> 全文、<code>areas</code>（エリア名→場所名→本文）、保存用の <code>version</code> を返します。ファイルの修復・移行や現在地変更は行いません。現行の保存先は、旧本体の解決関数と同じルーム内 <code>spaces/world_settings.txt</code> です。</p>
+<p>同じパスへのPUTは <code>version</code> と <code>operation</code> が必須です。<code>add_area</code> は <code>area</code>、<code>upsert_place</code> は <code>area</code>・<code>place</code>・<code>content</code>、<code>delete_place</code> は <code>area</code>・<code>place</code>、<code>raw</code> は <code>raw</code> を指定します。構造化編集では対象外のテキストを保持します。見出しの重複などにより対象が曖昧な場合は422で拒否します。古い版は409で拒否し、入力を自動で再送しません。外出中や保存結果が不明な場合も保存を保留します。アトリエアプリ用トークンでは利用できません。</p>
+<h2>独自UIの記憶・知識設定</h2>
+<p>所有者限定の <code>GET /api/v1/rooms/{room_id}/memory-context</code> で、ルームの送信コンテキスト設定値、選択肢、保存版を取得します。同じパスの <code>PUT</code> に <code>revision</code> と変更した項目だけを <code>changes</code> として渡します。旧画面も使うルーム設定へ保存し、版が変わった場合は409を返します。設定の読み書きだけでは検索や要約は始まりません。</p>
+<h2>独自UIのグループ会話</h2>
+<p>所有者限定の <code>POST /api/v1/rooms/{room_id}/chat/group</code> は、通常の正式送信項目に <code>group: {participants, director, rounds, hide_thoughts}</code> を追加します。送信IDと参加者・進行設定を結び付け、同じIDの再送では保存済み結果を照合します。参加ルームの履歴にテキストを保存し、生成途中からの自動再実行は行いません。</p>
+<h2>独自UIのモデル・プロバイダー</h2>
+<p>所有者認証の <code>GET /api/v1/desktop/provider-connections</code> は接続先の名前、URL、キー登録状態と、カスタム接続先の固定IDを返します。同じパスの <code>PUT</code> は <code>provider</code>（<code>openai</code>、<code>openrouter</code>、<code>custom</code>、<code>anthropic</code>）と <code>value</code> を受け取ります。カスタムは <code>name</code>・<code>url</code> と、編集時の <code>id</code> を指定します。カスタムの <code>value</code> は <code>null</code> で保持、空文字で解除です。保存時の接続試験はありません。</p>
+<p>所有者認証の <code>GET /api/v1/desktop/gemini-keys</code> は <code>keys</code> に登録名 <code>name</code>、登録状態 <code>registered</code>、有料指定 <code>paid</code> を返します。同じパスの <code>PUT</code> は <code>{name, value, replace}</code> で追加・差し替え、<code>PATCH</code> は <code>{name, paid}</code> で一件の有料指定を保存します。削除は <code>GET /api/v1/desktop/gemini-keys/deletion?name=...</code> で影響と <code>confirmation</code> を確認し、<code>DELETE /api/v1/desktop/gemini-keys</code> に <code>{name, confirmation}</code> を渡します。確認後に対象や影響が変わった場合は409です。キーの値は本体の設定ファイルで管理し、応答に含めません。</p>
+<p>所有者専用の <code>GET/PUT /api/v1/rooms/{room_id}/model-settings</code> を使います。 GETは共通設定、ルーム設定、適用中の会話設定、内部処理の選択値・実効値、選択肢と <code>revision</code> を返します。接続先は既存の登録名・参照で扱います。 PUTは <code>{scope,revision,changes}</code> の差分保存です。対象は会話の共通設定、ルーム個別、内部処理のいずれかで、ルームの <code>provider: "inherit"</code> は共通を使う設定です。古い改訂は409になります。 Embedding変更は <code>embedding_changed</code> で示します。索引再構築は旧本体の明示操作で実行します。</p>
+<p>所有者専用の <code>POST /api/v1/rooms/{room_id}/model-settings/conversation-models</code> は <code>{scope,revision,provider,connection}</code> で、登録済みの接続先からモデル一覧を取得します。<code>scope</code> は会話の <code>common</code>・<code>room</code>、内部処理・委任・自動レビューの <code>internal</code>、埋め込み用の <code>embedding</code> です。Google検索は <code>common</code> のGemini候補を使います。<code>internal</code> ではGemini、OpenAI互換、OpenAI公式、Anthropicが使えます。<code>embedding</code> は <code>google</code> または <code>openai</code> で <code>connection</code> はnullです。古い接続設定は409、取得できない場合は503です。成功時は <code>{models}</code> を返します。結果を接続ごとの候補としてAPIプロセス内に保持し、GETの <code>options.refreshed_conversation_models</code> でも取得できます。設定ファイルと選択中のモデルはPUTで保存したときに変更されます。</p>
+<h2>独自UIのアバターに触れた出来事</h2>
+<p>所有者認証付きの通常送信 <code>POST /api/v1/rooms/{room_id}/chat</code> に、<code>source: "desktop_ui"</code> と <code>recovery_context</code> を指定した場合だけ、任意の <code>avatar_touches</code> を添えられます。最大8件で、各項目は <code>part</code>（<code>cheek</code> / <code>hand</code>）、<code>gesture</code>（<code>poke</code> / <code>hold</code> / <code>stroke</code>）、<code>count</code>（1〜99）、<code>duration_ms</code>（0〜120000）です。任意の <code>seconds_ago</code>（0〜1800）は元の発言送信を基準とした、最後の接触からの経過秒です。同じ送信IDで再試行するときは送信時の値を保ちます。本文と添付、および補足を同じ送信IDで照合し、同じIDで内容を変更すると409を返します。</p>
+<p>出来事は今回のモデル入力の補足です。USER発言の保存本文は元のメッセージを使います。未開始の明示再開では保存済みの同じ補足を使います。未開始のまま継続を承認した場合に限り、受領状態の <code>avatar_touches_retryable: true</code> で端末が出来事を次の送信に回せることを示します。</p>
+<p>所有者専用の <code>POST /api/v1/rooms/{room_id}/avatar-touch-events</code> は、1まとまりのタッチを保存します。<code>event_id</code>（UUIDv4）、<code>part</code>、<code>gesture</code>、<code>count</code>、<code>duration_ms</code>、<code>started_at</code>、<code>ended_at</code>（タイムゾーン付きISO 8601）を指定します。同一ルームの同じID・内容には既存の受領を返し、同じIDで時刻や内容が異なる場合は409になります。タッチ保存そのものではモデルを呼び出しません。</p>
+<p>所有者専用の <code>GET /api/v1/rooms/{room_id}/avatar/touch-settings/{image_sha256}</code> は、ルームと画像のSHA-256でタッチ設定を読み、未保存なら <code>settings: null</code> を返します。同じURLの <code>PUT</code> は取得済みの <code>base_revision</code> と <code>settings</code> を受け取り、世代が違う場合は409になります。設定には <code>regions</code>、<code>wording</code>、<code>particles</code>、<code>two_finger</code> を含めます。範囲の中央と幅・高さは画像に対する百分率で、各範囲に有効状態、表示名、専用反応（<code>hand</code> / <code>cheek</code> / <code>none</code>）、任意の表現と助詞を持てます。専用反応の指定がない従来の「手」と「頬」はそれぞれ従来どおり反応します。タッチ設定の読取・保存でモデルは呼び出しません。</p>
+<p>所有者専用の <code>GET /api/v1/rooms/{room_id}/avatar/contact-options</code> はユーザー側の部位一覧を返します。同じURLの <code>PUT</code> は <code>base_revision</code> と <code>options</code>（<code>id</code>・<code>name</code>）を受け取ります。初期項目も削除でき、一覧には最低1件が必要です。追加部位にはUUIDv4を使います。一覧はルーム単位で共用します。2本指割り当ては従来どおり画像ごとの設定です。</p>
+<p>通常送信の <code>avatar_touches</code> とタッチ保存の両方で、任意の <code>contact</code>（<code>fingertip</code> / <code>lips</code> / <code>palm</code> または追加部位のUUIDv4）と、撫でに限り任意の <code>speed</code>（<code>slow</code> / <code>normal</code> / <code>fast</code>）を受け付けます。<code>contact_name</code> はタッチ時点の表示名で、追加部位では必須です。旧記録は省略した状態を保ち、再送は元の内容と照合します。</p>
+<p>追加した部位は <code>part: "custom"</code> とし、<code>region_id</code>（UUIDv4）と <code>region_name</code>（1〜24文字、改行・制御文字なし）を送ります。この2項目は組で指定します。標準の頬と手は従来の形式です。部位名はイベントごとに保存し、同じ範囲を改名・削除しても受領済みイベントは当時の表示名を保ちます。</p>
+<p><code>hold</code> は長押しです。<code>wording</code>（任意、1〜32文字）には、触れた時点で設定されていた会話向けの動作表現を保持します。<code>particle</code>（任意、<code>を</code> / <code>に</code> / <code>へ</code> / 空文字）は、触れた時点で選ばれた助詞です。未応答カードから再生成した場合も、元の送信のタッチ情報を使います。</p>
+<p>独自UIの通常会話で過去のタッチを尋ねたとき、受領時刻を基準に、サーバーの現地時間で当日かつ30分より前の同じルームの記録を最大16件、通常のモデル入力へ補足します。会話ログの表示本文は質問そのままです。</p>
+<p>所有者専用の <code>PUT /api/v1/rooms/{room_id}/model-settings</code> で <code>scope</code> を <code>internal</code> とし、現在の <code>revision</code> と <code>changes.decision.model</code> を渡します。<code>gemini-decision-2</code> と <code>gemini-decision-1</code> は握手・頬撫で・対象チャットの記憶検索に共通です。空文字列で解除できます。保存時には判定を実行しません。</p>
+<p>触れ合い連動と反映先が有効な場合、握手・頬撫での既存の判断に対象の感情名（カスタムを含む）と強さの目安を加えて Google に送ることがあります。追加の呼び出しはありません。推定の内容は公開状態の感情一覧や操作結果には含めません。</p>
+<p>所有者専用の <code>POST /api/v1/rooms/{room_id}/avatar/hand-offers</code> は <code>{operation_id, region_id: "hand"}</code> を受け取ります。操作IDはUUIDv4です。判断モデルに Gemini Decision 2 または Gemini Decision 1 を設定している場合に限り、明示操作ごとに一度だけ Google AI Studio の Decisions API を呼びます。選択肢は握り返す・見送るの二つです。未設定時は差し出した記録だけを保存します。</p>
+<p><code>GET /api/v1/rooms/{room_id}/avatar/hand-offers/{operation_id}</code> は同じイベントを照合します。結果は <code>pending</code>（判断中）、<code>returned</code>（握り返した）、<code>declined</code>（見送った）、<code>undetermined</code>（未確定）、<code>off</code>（未設定）です。応答の <code>events</code> には差し出しと、確認された場合だけ握り返しを含みます。識別子は <code>room_id</code> と <code>event_id</code> の組です。応答に使った本文・ペルソナ設定・APIキーは返しません。</p>
+<p>所有者専用の <code>POST /api/v1/rooms/{room_id}/avatar/cheek-strokes</code> は、頬撫での反応を割り当てた部位の一まとまり（<code>reaction: "cheek"</code>、<code>gesture: "stroke"</code>。従来の <code>part: "cheek"</code> も可）で受け取ります。同じ <code>event_id</code> と内容は同じ記録を参照し、判断モデルを再実行しません。<code>GET /api/v1/rooms/{room_id}/avatar/cheek-strokes/{event_id}</code> で結果を照合できます。結果は <code>pending</code>（判断中）、<code>reacted</code>（穏やかに反応）、<code>declined</code>（見送り）、<code>undetermined</code>（未確定）、<code>off</code>（判断なし）です。設定時は Gemini Decisions API に、部位・触れ方・速さ・長さ・回数、短く抜き出したペルソナ設定・直近の感情と会話最大2往復を渡します。応答や判断のための記憶検索・ツール実行は行いません。</p>
+<p>独自UIの所有者送信では、受付時刻の直近30分の手の記録を同じルームの送信受領へひもづけます。正式返答の保存で自動添付を済ませ、同じ発言からの再生成はひもづいた使用時点の内容を参照します。新しいAPIの入力やレスポンス項目はありません。</p>
+<p>独自UIの所有者向け <code>GET /api/v1/rooms/{room_id}/desktop-travel</code> は出発状態と完了済みの取込件数を返します。同じパスへのPOSTは <code>action: prepare|depart|return</code> に対応します。prepareは5分有効の <code>preview_id</code> を返し、departにその値を指定します。returnは選択ルームの単一ルームセッションに対して署名付き帰宅を行います。</p>
+<h3>独自UIのルーム作成と会話ログ取り込み</h3>
+<p>所有者認証で <code>POST /api/v1/desktop/rooms</code> にルーム名・表示名・説明・初期プロンプトを指定できます。<code>GET /api/v1/desktop/rooms/{room_id}</code> はプロフィールだけを返し、<code>PUT</code> は取得時の <code>revision</code> を照合します。フォルダIDは名前を変更したあとも変わりません。</p>
+<p><code>POST /api/v1/desktop/rooms/import/preview</code> はファイルとスレッド候補を確認します。<code>POST /api/v1/desktop/rooms/import</code> は選択したスレッドまたは指定の話者ヘッダーで新規ルームへ取り込みます。両方ともmultipartでファイルを受け取り、同名の取り込み先は409を返します。独自UIのAPIは送信全体256 MiBまでで、公式形式はファイル1件、汎用形式は最大16件です。ZIPから読み出す会話JSONも256 MiBまでです。<code>format</code> は <code>chatgpt</code>、<code>claude</code>、<code>generic</code> のいずれかで、ファイルは <code>files</code> として渡します。取り込み時は <code>room_name</code> と <code>user_display_name</code> を指定し、公式形式では <code>thread_ids</code> にプレビューのIDのJSON配列、汎用形式では <code>user_header</code> と <code>agent_header</code> に行頭の話者ヘッダーを渡します。</p>
+<p>独自UIのアラームは <code>POST /api/v1/desktop/alarms</code> で登録し、<code>PUT /api/v1/desktop/alarms/{alarm_id}</code> と同じパスの DELETE で変更・削除します。変更は本文、削除はクエリに一覧の <code>revision</code> を含めます。クローゼットの <code>PUT .../closet/outfit</code> と <code>PUT .../closet/user-scope</code> も読取時の版を指定します。いずれも所有者限定です。</p>
+<p>独自UIのアバター差し替えでは、所有者限定の <code>PUT .../avatar/expressions</code> へ <code>touch_transfer</code>（前の画像のSHA-256、タッチ設定の版、調整済みの範囲）を渡せます。差し替え先に設定があればその画像の設定を優先し、前の画像の設定も残します。</p>
+<p>独自UIの情景画像は所有者専用の <code>POST .../scenery/image-controls/prompt</code> と <code>POST .../scenery/image-controls/generate</code> に <code>location</code>・<code>style</code> を明示して処理します。押下時に既存のAI接続でプロンプト出力、または画像生成を行います。 <code>POST .../scenery/image-controls/custom</code> は <code>location</code>・<code>season</code>・<code>time_of_day</code>・<code>file</code> を multipart で受け、PNG・JPEG・WebPの静止画を既存の情景画像として登録します。表示は既存の <code>.../appearance/images/scenery</code> を使用します。</p>
+<p>所有者による <code>PUT /api/v1/rooms/{room_id}/autonomy/settings</code> は、従来の間隔設定に加え <code>quiet_hours_start</code> と <code>quiet_hours_end</code> を <code>HH:MM</code> で受け取ります。ルームの <code>autonomous_settings</code> に指定された項目を保存します。</p>
+<p>ウォッチリストの一覧には所属グループIDとグループ一覧を含めます。同じ所有者向けAPIの <code>POST /watchlist-groups</code> で作成し、<code>PUT /watchlist-groups/{group_id}/schedule</code> で巡回設定と所属URLを更新して件数を返します。<code>DELETE /watchlist-groups/{group_id}</code> は確認した所属件数を <code>expected_count</code> に指定します。所属の変更は <code>PUT /watchlist/{entry_id}/group</code> を使います。</p>
+<p>独自UIの所有者向け自律行動管理は <code>/api/v1/rooms/{room_id}/desktop-autonomy</code> 配下です。<code>/guidelines</code> はGET・PUT、<code>/watchlist</code> はGET・POST、<code>/watchlist/{entry_id}</code> はPUT・DELETE、<code>/watchlist-check</code> はPOSTです。書き置きには既存の <code>/api/v1/rooms/{room_id}/user-memo</code> のGET・PUTを使います。</p>
+<p>所有者向けペルソナ設定は <code>GET /api/v1/desktop/rooms/{room_id}/persona/{kind}</code> で本文と照合版を取得します。<code>kind</code> は <code>system_prompt</code> または <code>core_memory</code> です。同じ経路へのPUTでは <code>loaded_room_id</code>、<code>revision</code>、<code>body</code> を送ります。読込元と保存先または照合版が一致しない場合は409を返します。</p>
+<p>独自UIの知識ファイルは所有者向けの <code>/api/v1/rooms/{room_id}/desktop-knowledge</code> で一覧と索引状態を取得します。<code>/files</code> へのPOSTで複数登録（multipartの <code>files</code>）、DELETEでクエリ <code>name</code> のファイルを削除します。<code>/index</code> へのPOSTは索引更新を受け付けます。更新後の状態は一覧APIで確認できます。</p>
+<p>独自UIの手順記憶は所有者向けの <code>GET /api/v1/rooms/{room_id}/desktop-skills</code> で一覧と新規テンプレートを取得します。<code>/{scope}/{procedure_id}</code> で本文（GET）、作成（POST）、更新（PUT）、削除（DELETE）を扱います。更新と削除は <code>revision</code> と <code>loaded_room_id</code> で照合します。範囲は <code>private</code> または <code>shared</code> です。</p>
+<p>独自UIのリサーチ・テーマは所有者向けの <code>/api/v1/rooms/{room_id}/desktop-research-topics</code> で一覧（GET）と登録（POST）を扱います。<code>/{sub_id}</code> で編集（PUT）と削除（DELETE）、<code>/{sub_id}/enabled</code>（PUT）で停止・再開します。<code>/{sub_id}/preview</code>（GET）は保存済みの研究スレッドを表示し、<code>/{sub_id}/run</code>（POST）は既存の手動委任を開始します。</p>
+<p>所有者向けの <code>GET /api/v1/rooms/{room_id}/desktop-delegation</code> はルームの委任一覧を返します。<code>GET /{task_id}</code> で進捗・実行ログ・結果を確認でき、<code>POST /{task_id}/research-notes</code> で完了した調査の成果を同じルームへ取り込みます。</p>
+<p>所有者向け <code>GET /api/v1/rooms/{room_id}/desktop-delegation-settings</code> は委任の保存値・適用中の基本設定・作業範囲を返します。<code>PUT /common</code> と <code>PUT /room</code> でそれぞれ共通・ルーム設定を保存します。保存時に取得した <code>revision</code> を照合します。</p>
+<p>所有者向け <code>/api/v1/rooms/{room_id}/desktop-atelier</code> の <code>GET /works</code> は現行または屋根裏部屋の一覧を返します。<code>GET /works/{work_id}</code> は完全一致IDの開示済み作品のみ返します。<code>GET /apps</code> は選択ルームのアプリと配信状態、<code>GET /apps/{app_name}/qr</code> はスマホ用の接続先のQR画像を返します。</p>
+<p>同じ所有者向けアトリエAPIの <code>GET /files?folder=…</code> は選択ルームの作業フォルダー内の項目を返し、<code>GET /files/download?path=…</code> は相対パスを再照合して1件を添付として返します。</p>
+<p>所有者向けアトリエAPIの <code>GET /apps</code> は配信の保存値・稼働状態・HTTPS設定状態も返します。<code>PUT /serve</code> は <code>revision</code> を照合して保存し、配信の起動または停止結果を返します。<code>POST /serve/tailscale</code> は、稼働中の配信に対応するTailscale HTTPSを設定します。</p>
+<p>所有者向けアトリエAPIの <code>GET /permissions</code> は許可待ち・有効な許可を返します。<code>POST /permissions</code> は <code>app_id</code> と <code>scope</code> を指定し、<code>grant</code>・<code>deny</code>・<code>revoke</code> を行います。書き込みの許可には <code>write_confirmed</code>、外部発信の許可には <code>outward_confirmed</code> が必要です。</p>
+<p>所有者向けの <code>GET /api/v1/rooms/{room_id}/desktop-autonomy/project-read</code> で探索先・場面別の許可を取得します。<code>PUT</code> で取得時の <code>revision</code> と会話・自律行動の許可を保存します。</p>
       <nav class="guide-page-nav" aria-label="前後のページ">
         <a href="07a_lite_cloud_setup.html">前へ</a>
         <a href="index.html">目次へ</a>

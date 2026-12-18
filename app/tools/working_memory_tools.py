@@ -99,7 +99,7 @@ def get_working_memory_metadata(room_name: str) -> dict:
     """UIや内部処理から参照するWMメタデータを取得する。"""
     return _load_wm_metadata(room_name)
 
-def save_working_memory_metadata(room_name: str, metadata: dict) -> dict:
+def save_working_memory_metadata(room_name: str, metadata: dict, *, protect_versions: bool = False) -> dict:
     """UI編集されたWMメタデータをroot revision照合後に保存する。"""
     if not isinstance(metadata, dict):
         raise ValueError("Working Memory metadata はJSONオブジェクトである必要があります。")
@@ -119,6 +119,11 @@ def save_working_memory_metadata(room_name: str, metadata: dict) -> dict:
                 "最新の状態に更新して差分を確認してください。"
             )
         normalized = _normalize_wm_metadata(metadata)
+        if protect_versions:
+            for name, previous in current_normalized["slots"].items():
+                proposed = normalized["slots"].get(name)
+                if proposed is None or any(proposed[key] != previous[key] for key in ("content_version", "state_version")):
+                    raise ValueError("既存スロットのメタデータと管理用の版番号は保持してください。")
         normalized["revision"] = current_normalized["revision"] + 1
         normalized["updated_at"] = _now()
         saved.update(normalized)
@@ -603,7 +608,10 @@ def _backup_wm_file(room_name: str, slot_name: str, path: str) -> None:
     os.makedirs(backup_dir, exist_ok=True)
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_filename = f"{timestamp}_{slot_name}{constants.WORKING_MEMORY_EXTENSION}.bak"
-    shutil.copy2(path, os.path.join(backup_dir, backup_filename))
+    destination = os.path.join(backup_dir, backup_filename)
+    if os.path.islink(destination):
+        raise ValueError("ワーキングメモリのバックアップ先にリンクがあります。")
+    shutil.copy2(path, destination)
 
 _STANDARD_WM_SECTIONS = ["Current Intent", "Known Context", "Next Action", "Stop Condition"]
 _JSON_WM_KEY_TO_SECTION = {

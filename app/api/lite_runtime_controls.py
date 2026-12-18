@@ -19,12 +19,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import contextvars
+import hashlib
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 import time
 import uuid
-from typing import Any, Dict, Literal, Mapping, Optional
+from typing import Any, Dict, Literal, Optional
 
 
 MAX_REQUEST_ID_LENGTH = 200
@@ -122,6 +124,7 @@ class TemporaryLocationState:
     created_at: str = ""
     image_path: str = ""
     location_name: str = ""
+    revision: str = ""
 
     def as_dict(
         self,
@@ -133,6 +136,7 @@ class TemporaryLocationState:
         result: Dict[str, Any] = {
             "room_id": self.room_id,
             "active": self.active,
+            "revision": self.revision,
             "scenery_text": self.scenery_text,
             "location_name": self.location_name,
             "source_description": self.source_description,
@@ -170,6 +174,7 @@ class LiteRequestScope:
         self._controller = controller
         self.room_id = room_id
         self.request_id = request_id
+        self.food_recovery_context: Optional[str] = None
         self._closed = False
 
     @property
@@ -504,9 +509,18 @@ def _temporary_location_manager(manager: Any = None) -> Any:
     return TemporaryLocationManager()
 
 
-def _current_location_data(manager: Any, room_name: str) -> Mapping[str, Any]:
-    current = manager.get_current_data(room_name)
-    return current if isinstance(current, Mapping) else {}
+class TemporaryLocationRevisionConflict(ValueError):
+    """読み込んだあとで一時的現在地が更新された。"""
+
+
+def _location_revision(active: bool, current: dict) -> str:
+    raw = json.dumps([active, current], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _check_location_revision(expected: Optional[str], active: bool, current: dict) -> None:
+    if expected is not None and expected != _location_revision(active, current):
+        raise TemporaryLocationRevisionConflict("別の画面で一時的現在地が変更されました。")
 
 
 def _text_value(value: Any, *, max_length: int) -> str:
@@ -558,10 +572,11 @@ def get_temporary_location(room_name: str, *, manager: Any = None) -> TemporaryL
 
     room = _location_room_name(room_name)
     source = _temporary_location_manager(manager)
-    current = _current_location_data(source, room)
+    active, current = source.current_snapshot(room)
     return TemporaryLocationState(
         room_id=room,
-        active=bool(source.is_active(room)),
+        active=active,
+        revision=_location_revision(active, current),
         scenery_text=_text_value(current.get("scenery_text"), max_length=MAX_SCENERY_TEXT_LENGTH),
         source_description=_text_value(
             current.get("source_description"), max_length=MAX_SOURCE_DESCRIPTION_LENGTH
@@ -581,6 +596,7 @@ def apply_temporary_location_text(
     image_path: Optional[str] = None,
     clear_image: bool = False,
     location_name: Optional[str] = None,
+    base_revision: Optional[str] = None,
     manager: Any = None,
 ) -> TemporaryLocationState:
     """手動テキストを現在地へ適用する。
@@ -597,34 +613,34 @@ def apply_temporary_location_text(
     if clear_image and image_path is not None:
         raise ValueError("image_path and clear_image cannot be used together")
     source = _temporary_location_manager(manager)
-    current = _current_location_data(source, room)
-    preserved_source = _text_value(
-        current.get("source_description"), max_length=MAX_SOURCE_DESCRIPTION_LENGTH
-    )
-    next_source = (
-        preserved_source
-        if source_description is None
-        else _text_value(source_description, max_length=MAX_SOURCE_DESCRIPTION_LENGTH)
-    )
-    if clear_image:
-        next_image_path = ""
-    elif image_path is None:
-        next_image_path = str(current.get("image_path") or "").strip()
-    else:
-        next_image_path = _validated_room_image_path(room, image_path)
-    update = {"source_description": next_source, "image_path": next_image_path}
-    if location_name is not None:
-        update["location_name"] = _text_value(location_name, max_length=120)
-    source.update_current(room, text, **update)
-    if activate:
-        source.set_active(room, True)
-    return get_temporary_location(room, manager=source)
+    with source.current_transaction(room):
+        active, current = source.current_snapshot(room)
+        _check_location_revision(base_revision, active, current)
+        next_source = _text_value(
+            current.get("source_description") if source_description is None else source_description,
+            max_length=MAX_SOURCE_DESCRIPTION_LENGTH,
+        )
+        if clear_image:
+            next_image_path = ""
+        elif image_path is None:
+            next_image_path = str(current.get("image_path") or "").strip()
+        else:
+            next_image_path = _validated_room_image_path(room, image_path)
+        next_name = None if location_name is None else _text_value(location_name, max_length=120)
+        source.update_current(room, text, source_description=next_source, image_path=next_image_path,
+                              location_name=next_name, activate=activate)
+        return get_temporary_location(room, manager=source)
 
 
-def deactivate_temporary_location(room_name: str, *, manager: Any = None) -> TemporaryLocationState:
+def deactivate_temporary_location(
+    room_name: str, *, base_revision: Optional[str] = None, manager: Any = None,
+) -> TemporaryLocationState:
     """一時的現在地モードだけを解除し、保存済みの情景テキストは残す。"""
 
     room = _location_room_name(room_name)
     source = _temporary_location_manager(manager)
-    source.set_active(room, False)
-    return get_temporary_location(room, manager=source)
+    with source.current_transaction(room):
+        active, current = source.current_snapshot(room)
+        _check_location_revision(base_revision, active, current)
+        source.set_active(room, False)
+        return get_temporary_location(room, manager=source)

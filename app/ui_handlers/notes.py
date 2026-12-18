@@ -15,6 +15,7 @@ import gemini_api, config_manager, alarm_manager, room_manager, utils, constants
 import letterbox_manager
 import note_storage
 import file_lock_utils
+from api import record_notes
 from room_manager import get_room_files_paths, get_world_settings_path
 from file_lock_utils import safe_text_read, safe_text_write
 
@@ -121,39 +122,210 @@ def load_notepad_content(room_name: str) -> str:
     return ""
 
 
-def handle_save_notepad_click(room_name: str, content: str) -> str:
-    if content is None or str(content).strip() == "None":
-        gr.Warning("無効な内容(None)が検知されたため、データ保護のために保存を中止しました。")
-        return content
+def _notepad_snapshot(
+    room_name: str = "", content_hash: str = "", loaded: bool = False,
+) -> dict[str, object]:
+    """旧Gradio画面が保持する、取得済み共有メモ帳の最小CAS情報。"""
+    return {
+        "room_name": str(room_name or ""),
+        "content_hash": str(content_hash or ""),
+        "loaded": bool(loaded),
+    }
 
-    if not room_name: gr.Warning("ルームが選択されていません。"); return content
 
-    # ▼▼▼【ここに追加】▼▼▼
-    room_manager.create_backup(room_name, 'notepad')
+def _snapshot_from_response(response) -> dict[str, object]:
+    return _notepad_snapshot(
+        response.room_id,
+        response.content_hash,
+        loaded=bool(response.editable),
+    )
 
-    _, _, _, _, _, notepad_path, _ = room_manager.get_room_files_paths(room_name)
-    if not notepad_path: gr.Error(f"「{room_name}」のメモ帳パス取得失敗。"); return content
-    lines = [f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}] {line.strip()}" if line.strip() and not re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]", line.strip()) else line.strip() for line in content.strip().split('\n') if line.strip()]
+
+def _notepad_room_is_current(room_name: str, selected_room: str) -> bool:
+    return bool(room_name and selected_room and str(room_name) == str(selected_room))
+
+
+def _notepad_status(message: str, *, warning: bool = False) -> str:
+    if warning:
+        gr.Warning(message)
+    else:
+        gr.Info(message)
+    return message
+
+
+def _format_notepad_for_save(content: str) -> str:
+    """従来のGradioメモ帳が使ってきた行単位の時刻整形を維持する。"""
+    lines = [
+        (
+            f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}] {line.strip()}"
+            if line.strip()
+            and not re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]", line.strip())
+            else line.strip()
+        )
+        for line in str(content).strip().split("\n")
+        if line.strip()
+    ]
     final_content = "\n".join(lines)
+    return final_content + ("\n" if final_content else "")
+
+
+def load_notepad(room_name: str, content: str = "", selected_room: str = ""):
+    """strict readで共有メモ帳と末尾LFを含む本文hashを同時に取得する。"""
+    if not _notepad_room_is_current(room_name, selected_room):
+        return (
+            content,
+            _notepad_snapshot(room_name),
+            _notepad_status("ルーム切替中のため共有メモ帳の読み込みを保留しました。", warning=True),
+        )
     try:
-        safe_text_write(notepad_path, final_content + ('\n' if final_content else ''))
-        gr.Info(f"「{room_name}」のメモ帳を保存しました。"); return final_content
-    except Exception as e: gr.Error(f"メモ帳の保存エラー: {e}"); return content
+        response = record_notes.read_text_note(room_name, "notepad")
+    except Exception:
+        return (
+            content,
+            _notepad_snapshot(room_name),
+            _notepad_status("共有メモ帳を取得できませんでした。下書きを保持します。", warning=True),
+        )
+    message = (
+        f"「{room_name}」の共有メモ帳は空です（取得済み）。"
+        if response.content == ""
+        else f"「{room_name}」の共有メモ帳を読み込みました。"
+    )
+    if not response.editable:
+        message = "旧保存先の共有メモ帳は閲覧のみです。保存操作を保留しました。"
+        return response.content, _snapshot_from_response(response), _notepad_status(message, warning=True)
+    return response.content, _snapshot_from_response(response), _notepad_status(message)
 
 
-def handle_clear_notepad_click(room_name: str) -> str:
-    if not room_name: gr.Warning("ルームが選択されていません。"); return ""
-    _, _, _, _, _, notepad_path, _ = room_manager.get_room_files_paths(room_name)
-    if not notepad_path: gr.Error(f"「{room_name}」のメモ帳パス取得失敗。"); return ""
+def sync_notepad_snapshot(room_name: str, displayed_content: str, selected_room: str):
+    """司令塔後に、表示本文と正本本文が一致する場合だけsession hashを更新する。"""
+    unloaded = _notepad_snapshot(room_name)
+    if not _notepad_room_is_current(room_name, selected_room):
+        return unloaded, _notepad_status(
+            "ルーム切替中のため共有メモ帳の更新確認を保留しました。下書きを保持します。",
+            warning=True,
+        )
     try:
-        safe_text_write(notepad_path, "")
-        gr.Info(f"「{room_name}」のメモ帳を空にしました。"); return ""
-    except Exception as e: gr.Error(f"メモ帳クリアエラー: {e}"); return f"エラー: {e}"
+        response = record_notes.read_text_note(room_name, "notepad")
+    except Exception:
+        return unloaded, _notepad_status(
+            "共有メモ帳の更新確認に失敗しました。下書きを保持します。", warning=True
+        )
+    if response.content != (displayed_content or ""):
+        return unloaded, _notepad_status(
+            "共有メモ帳の表示内容と保存済み本文が一致しないため、競合確認を保留しました。編集内容を保持します。",
+            warning=True,
+        )
+    if not response.editable:
+        return unloaded, _notepad_status(
+            "旧保存先の共有メモ帳は閲覧のみです。保存操作を保留しました。", warning=True
+        )
+    message = (
+        f"「{room_name}」の共有メモ帳が空であることを確認しました。"
+        if response.content == ""
+        else f"「{room_name}」の共有メモ帳の保存状態を確認しました。"
+    )
+    return _snapshot_from_response(response), _notepad_status(message)
 
 
-def handle_reload_notepad(room_name: str) -> str:
-    if not room_name: gr.Warning("ルームが選択されていません。"); return ""
-    content = load_notepad_content(room_name); gr.Info(f"「{room_name}」のメモ帳を再読み込みしました。"); return content
+def handle_save_notepad_click(
+    room_name: str,
+    content: str,
+    snapshot: dict | None,
+    selected_room: str,
+):
+    """既取得hashを同一file lock内で照合して共有メモ帳を保存する。"""
+    held_snapshot = snapshot if isinstance(snapshot, dict) else _notepad_snapshot()
+    if content is None or str(content).strip() == "None":
+        return content, held_snapshot, _notepad_status(
+            "無効な内容(None)のため、共有メモ帳の保存を保留しました。下書きを保持します。",
+            warning=True,
+        )
+    if not _notepad_room_is_current(room_name, selected_room):
+        return content, held_snapshot, _notepad_status(
+            "表示中ルームと保存対象ルームが一致しないため、共有メモ帳の保存を保留しました。",
+            warning=True,
+        )
+    if (
+        held_snapshot.get("room_name") != room_name
+        or not held_snapshot.get("loaded")
+        or not isinstance(held_snapshot.get("content_hash"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", held_snapshot.get("content_hash", "")) is None
+    ):
+        return content, held_snapshot, _notepad_status(
+            "共有メモ帳の取得済み更新確認情報がないため、保存を保留しました。先に「最新の状態に更新」を押してください。",
+            warning=True,
+        )
+    formatted_content = _format_notepad_for_save(content)
+    try:
+        response = record_notes.save_notepad(
+            room_name,
+            formatted_content,
+            held_snapshot["content_hash"],
+        )
+    except record_notes.RecordNotesError as exc:
+        is_conflict = exc.code == "notepad_conflict"
+        return content, held_snapshot, _notepad_status(
+            "共有メモ帳の更新が競合しました。編集内容を保持したまま保存を保留しました。"
+            if is_conflict
+            else "共有メモ帳の保存を保留しました。下書きを保持します。",
+            warning=True,
+        )
+    except Exception:
+        return content, held_snapshot, _notepad_status(
+            "共有メモ帳の保存に失敗しました。下書きを保持します。", warning=True
+        )
+    return formatted_content.rstrip("\n"), _snapshot_from_response(response), _notepad_status(
+        f"「{room_name}」の共有メモ帳を保存しました。"
+    )
+
+
+def handle_clear_notepad_click(
+    room_name: str,
+    content: str,
+    snapshot: dict | None,
+    selected_room: str,
+):
+    """取得済みhashを照合して、共有メモ帳だけを全削除する。"""
+    held_snapshot = snapshot if isinstance(snapshot, dict) else _notepad_snapshot()
+    if not _notepad_room_is_current(room_name, selected_room):
+        return content, held_snapshot, _notepad_status(
+            "表示中ルームと削除対象ルームが一致しないため、共有メモ帳の全削除を保留しました。",
+            warning=True,
+        )
+    if (
+        held_snapshot.get("room_name") != room_name
+        or not held_snapshot.get("loaded")
+        or not isinstance(held_snapshot.get("content_hash"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", held_snapshot.get("content_hash", "")) is None
+    ):
+        return content, held_snapshot, _notepad_status(
+            "共有メモ帳の取得済み更新確認情報がないため、全削除を保留しました。先に「最新の状態に更新」を押してください。",
+            warning=True,
+        )
+    try:
+        response = record_notes.save_notepad(
+            room_name, "", held_snapshot["content_hash"]
+        )
+    except record_notes.RecordNotesError as exc:
+        is_conflict = exc.code == "notepad_conflict"
+        return content, held_snapshot, _notepad_status(
+            "共有メモ帳の更新が競合しました。編集内容を保持したまま全削除を保留しました。"
+            if is_conflict
+            else "共有メモ帳の全削除を保留しました。下書きを保持します。",
+            warning=True,
+        )
+    except Exception:
+        return content, held_snapshot, _notepad_status(
+            "共有メモ帳の全削除に失敗しました。下書きを保持します。", warning=True
+        )
+    return response.content, _snapshot_from_response(response), _notepad_status(
+        f"「{room_name}」の共有メモ帳を全削除しました。"
+    )
+
+
+def handle_reload_notepad(room_name: str, content: str = "", selected_room: str = ""):
+    """旧呼び出し名を維持したstrict read再読込。"""
+    return load_notepad(room_name, content, selected_room)
 
 
 def _get_room_note_path(room_name: str, default_filename: str, filename: str = None) -> str:
@@ -1609,22 +1781,9 @@ def handle_research_subscription_preview(room_name, sub_id):
         return ""
     try:
         from research_subscription_manager import ResearchSubscriptionManager
-        from research_thread_manager import ResearchThreadManager
-        sub = ResearchSubscriptionManager(room_name).get_subscription(sub_id)
-        if not sub:
-            return ""
-        thread_id = sub.get("thread_id") or ""
-        if not thread_id:
-            return "（このテーマにはまだ研究スレッドがありません）"
-        body = ResearchThreadManager(room_name).read_thread(thread_id)
-        body = (body or "").strip()
-        if not body:
-            return "（まだ何も記録されていません）"
-        # 末尾＝最近の追記を優先して表示
-        max_chars = 2000
-        if len(body) > max_chars:
-            body = "（前略）\n" + body[-max_chars:]
-        return body
+        return ResearchSubscriptionManager(room_name).preview(sub_id)
+    except FileNotFoundError:
+        return ""
     except Exception as e:
         return f"（プレビュー取得エラー: {e}）"
 

@@ -32,11 +32,12 @@ PURPOSE_QUESTION_DEFAULT_PRIORITY = 0.8
 class PurposeProfileManager:
     """Manages characters/<room>/memory/purpose_profile.json."""
 
-    def __init__(self, room_name: str):
+    def __init__(self, room_name: str, *, create_directory: bool = True):
         self.room_name = room_name
         self.room_dir = Path(constants.ROOMS_DIR) / room_name
         self.memory_dir = self.room_dir / "memory"
-        self.memory_dir.mkdir(parents=True, exist_ok=True)
+        if create_directory:
+            self.memory_dir.mkdir(parents=True, exist_ok=True)
         self.profile_path = self.memory_dir / constants.PURPOSE_PROFILE_FILENAME
 
     def default_profile(self) -> Dict[str, Any]:
@@ -88,12 +89,12 @@ class PurposeProfileManager:
         }
         return profile
 
-    def save_profile_from_ui(self, profile: Dict[str, Any]) -> Dict[str, Any]:
+    def save_profile_from_ui(self, profile: Dict[str, Any], *, expected_profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Save the whole profile from trusted UI/admin editing."""
         if not isinstance(profile, dict):
             raise ValueError("Purpose Profile はJSONオブジェクトである必要があります。")
         normalized = self._normalize_profile(profile)
-        self._save(normalized)
+        self._save(normalized, expected_profile=expected_profile)
         return normalized
 
     def update_active_purpose(
@@ -166,8 +167,8 @@ class PurposeProfileManager:
         self._save(profile)
         return profile
 
-    def approve_change(self, proposal_id: str) -> Dict[str, Any]:
-        profile = self.ensure_profile()
+    def approve_change(self, proposal_id: str, *, expected_profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        profile = self.ensure_profile() if expected_profile is None else self._profile_with_defaults(expected_profile)
         proposals = profile.get("proposed_changes", [])
         target = None
         for item in proposals:
@@ -194,12 +195,12 @@ class PurposeProfileManager:
         target["status"] = "approved"
         target["approved_at"] = self._now()
         profile["updated_at"] = self._now()
-        self._save(profile)
+        self._save(profile, expected_profile=expected_profile)
         return profile
 
-    def discard_change(self, proposal_id: str, reason: str = "") -> Dict[str, Any]:
+    def discard_change(self, proposal_id: str, reason: str = "", *, expected_profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Mark a pending Purpose Profile proposal as discarded."""
-        profile = self.ensure_profile()
+        profile = self.ensure_profile() if expected_profile is None else self._profile_with_defaults(expected_profile)
         proposals = profile.get("proposed_changes", [])
         target = None
         for item in proposals:
@@ -216,7 +217,7 @@ class PurposeProfileManager:
         if reason.strip():
             target["discard_reason"] = reason.strip()
         profile["updated_at"] = self._now()
-        self._save(profile)
+        self._save(profile, expected_profile=expected_profile)
         return profile
 
     def sync_from_goal_closure(self, goal_id: str, goal_text: str = "", status: str = "completed") -> Dict[str, Any]:
@@ -302,7 +303,7 @@ class PurposeProfileManager:
         safe_json_update(str(self.profile_path), update, default=self.default_profile())
         return result
 
-    def sync_from_question_closure(self, question_text: str, action: str = "resolved") -> Dict[str, Any]:
+    def sync_from_question_closure(self, question_text: str, action: str = "resolved", *, exact: bool = False) -> Dict[str, Any]:
         """
         Motivation/open question が resolved/removed になった時に PP の類似 open_questions を除去する。
 
@@ -326,7 +327,8 @@ class PurposeProfileManager:
                 item_key = self._normalize_text_for_dedup(self._item_text(item, ["question", "topic"]))
             else:
                 item_key = self._normalize_text_for_dedup(str(item))
-            if item_key and self._find_similar_index(target_key, [item_key]) is not None:
+            matches = item_key == target_key if exact else self._find_similar_index(target_key, [item_key]) is not None
+            if item_key and matches:
                 changed = True
                 removed_questions.append(item)
                 continue

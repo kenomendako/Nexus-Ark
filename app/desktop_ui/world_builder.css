@@ -1,0 +1,179 @@
+.world-builder-view {
+  min-width:0;
+  min-height:0;
+  height:100%;
+  overflow:auto;
+  padding:18px clamp(10px, 2vw, 32px) 34px;
+}
+.world-builder-header {
+  display:flex;
+  align-items:flex-start;
+  gap:16px;
+  margin:0 auto 8px;
+  max-width:1080px;
+}
+.world-builder-back {
+  flex-shrink:0;
+  padding:7px 0;
+  color:var(--olive);
+  font-size:12px;
+}
+.world-builder-heading { min-width:0; }
+.world-builder-eyebrow {
+  margin:0 0 2px;
+  color:var(--muted);
+  font-size:10px;
+  letter-spacing:.08em;
+}
+.world-builder-heading h2 {
+  margin:0;
+  font:25px/1.4 var(--serif);
+}
+.world-builder-status {
+  max-width:1080px;
+  min-height:1.6em;
+  margin:0 auto 15px;
+  color:var(--muted);
+  font-size:11px;
+}
+.world-builder-status[data-state="error"] { color:var(--danger,#9b5d58); }
+.world-builder-toolbar {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:7px;
+  max-width:1080px;
+  margin:0 auto 15px;
+  padding-bottom:12px;
+  border-bottom:1px solid var(--line);
+}
+.world-builder-toolbar .secondary-button {
+  margin-right:auto;
+}
+.world-builder-mode-button {
+  border:1px solid var(--line);
+  border-radius:7px;
+  padding:7px 12px;
+  color:var(--muted);
+  font-size:11px;
+}
+.world-builder-mode-button[aria-pressed="true"] {
+  border-color:var(--olive);
+  background:var(--olive-soft);
+  color:var(--ink);
+}
+.world-builder-panel,
+.world-builder-conflict {
+  max-width:1080px;
+  margin:0 auto;
+}
+.world-builder-panel[hidden] { display:none; }
+.world-builder-card {
+  margin:0 0 15px;
+  padding:17px 20px;
+  background:var(--panel-surface,var(--panel));
+  border:1px solid var(--line);
+  border-radius:10px;
+}
+.world-builder-card h3,
+.world-builder-conflict h3 {
+  margin:0 0 12px;
+  font-size:14px;
+  font-weight:600;
+}
+.world-builder-picker-grid {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:14px;
+}
+.world-builder-field {
+  display:grid;
+  gap:6px;
+  color:var(--muted);
+  font-size:11px;
+}
+.world-builder-field select,
+.world-builder-add-row input,
+.world-builder-card textarea,
+.world-builder-conflict textarea {
+  width:100%;
+  min-width:0;
+  border:1px solid var(--line);
+  border-radius:6px;
+  background:var(--bg);
+  color:var(--ink);
+  padding:9px 11px;
+}
+.world-builder-field select,
+.world-builder-add-row input { min-height:38px; }
+.world-builder-add-row {
+  display:flex;
+  gap:8px;
+  align-items:center;
+  margin-top:13px;
+}
+.world-builder-add-row input { flex:1; }
+.world-builder-card textarea,
+.world-builder-conflict textarea {
+  display:block;
+  min-height:160px;
+  resize:vertical;
+  line-height:1.7;
+}
+.world-builder-raw-panel .world-builder-card textarea { min-height:420px; }
+.world-builder-hint {
+  margin:0 0 11px;
+  color:var(--muted);
+  font-size:11px;
+}
+.world-builder-actions {
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:flex-end;
+  gap:8px;
+  margin-top:13px;
+}
+.world-builder-action-status {
+  margin:8px 0 0;
+  color:var(--muted);
+  font-size:11px;
+  text-align:right;
+  min-height:0;
+}
+.world-builder-action-status:empty { display:none; }
+.world-builder-action-status[data-state="error"] { color:var(--danger,#9b5d58); }
+.world-builder-conflict {
+  margin-top:15px;
+  padding:17px 20px;
+  background:var(--warning-bg,#fff8ec);
+  border:1px solid var(--warning-line,#e5cfaa);
+  border-radius:10px;
+}
+.world-builder-conflict-version {
+  margin:0 0 10px;
+  color:var(--warning-ink,#8a704c);
+  font-size:11px;
+  overflow-wrap:anywhere;
+}
+.world-builder-conflict textarea {
+  min-height:180px;
+  background:var(--panel);
+}
+@media(max-width:700px) {
+  .world-builder-view { padding:12px 10px 28px; }
+  .world-builder-header { gap:9px; }
+  .world-builder-heading h2 { font-size:22px; }
+  .world-builder-toolbar { align-items:stretch; }
+  .world-builder-toolbar .secondary-button { width:100%; margin-right:0; }
+  .world-builder-mode-button { flex:1; }
+  .world-builder-card,
+  .world-builder-conflict { padding:14px; }
+  .world-builder-picker-grid { grid-template-columns:minmax(0,1fr); gap:10px; }
+  .world-builder-add-row { align-items:stretch; flex-direction:column; }
+  .world-builder-add-row button { width:100%; }
+  .world-builder-actions { justify-content:stretch; }
+  .world-builder-actions button { flex:1; }
+  .world-builder-action-status { text-align:left; }
+  .world-builder-card textarea { min-height:200px; }
+  .world-builder-raw-panel .world-builder-card textarea { min-height:350px; }
+}

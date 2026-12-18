@@ -1,0 +1,152 @@
+#room-management-view {
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: clamp(10px, 2vw, 24px) clamp(10px, 3vw, 36px) 28px;
+}
+.room-management-shell {
+  max-width: 860px;
+  margin-inline: auto;
+}
+.room-management-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-bottom: 14px;
+}
+.room-management-heading h2 {
+  margin: 0;
+  font: 25px/1.4 var(--serif);
+}
+.room-management-heading .text-button { color: var(--olive); }
+.room-management-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 16px;
+}
+.room-management-tabs button {
+  min-height: 44px;
+  padding: 0 15px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-size: 13px;
+}
+.room-management-tabs [aria-current] {
+  border-color: var(--olive);
+  color: var(--olive);
+  font-weight: 600;
+}
+.room-management-form {
+  display: grid;
+  gap: 14px;
+  padding: clamp(12px, 3vw, 22px);
+  background: var(--panel-surface,var(--panel));
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.room-management-fields {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 14px;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.room-management-wide { grid-column: 1 / -1; }
+.room-management-form label {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink);
+}
+.room-management-form :is(input:not([type="checkbox"]),select,textarea) {
+  width: 100%;
+  min-width: 0;
+  min-height: 43px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 8px 10px;
+  font: inherit;
+  color: var(--ink);
+}
+.room-management-form textarea { resize: vertical; }
+.room-management-form input[type="file"] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.room-management-form #room-manage-select { max-width: 450px; }
+.room-management-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.room-management-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+.room-management-actions button { min-height: 43px; }
+.room-management-actions button[type="submit"] {
+  padding: 8px 14px;
+  background: var(--accent-button-bg,var(--olive-soft));
+  color: var(--accent-button-ink,var(--olive));
+  border-radius: 7px;
+  font-weight: 600;
+}
+.room-management-actions button:disabled { opacity: .55; cursor: default; }
+.room-management-form #room-manage-reload { justify-self:start; color:var(--olive); }
+.room-import-thread-fields {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-width: 0;
+  padding: 10px;
+  margin: 10px 0 0;
+}
+.room-import-thread-fields legend { font-size: 13px; }
+.room-import-threads {
+  display: grid;
+  gap: 2px;
+  max-height: 32dvh;
+  overflow: auto;
+}
+.room-import-threads label {
+  grid-template-columns: auto minmax(0,1fr);
+  align-items: center;
+  min-height: 40px;
+  padding-inline: 4px;
+  overflow-wrap: anywhere;
+}
+.room-import-threads input { margin: 0; }
+#room-import-excerpts {
+  max-height: 30dvh;
+  overflow: auto;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#room-import-excerpts p { white-space: pre-wrap; }
+.room-management-feedback {
+  margin-top: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#room-management-status { margin: 0 0 6px; }
+#room-management-status[data-error="true"] { font-weight: 600; }
+@media (max-width: 600px) {
+  .room-management-fields { grid-template-columns: minmax(0,1fr); }
+  .room-management-heading h2 { font-size: 21px; }
+  .room-management-form :is(input:not([type="checkbox"]),select,textarea) { font-size: 16px; }
+}
+
+.persona-text-editors { display: grid; gap: 16px; }
+.persona-text-editors form { min-inline-size: 0; padding: 14px; border: 1px solid var(--line); border-radius: 10px; }
+.persona-text-editors label { display: grid; gap: 6px; }
+.persona-text-editors textarea { inline-size: 100%; resize: vertical; }
+.persona-text-editors [data-comparison] { border-block-start: 1px solid var(--line); padding-block-start: 12px; }

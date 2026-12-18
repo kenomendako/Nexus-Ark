@@ -13,8 +13,8 @@ import traceback
 from file_lock_utils import safe_text_write
 import os
 import constants
+from api.chat_history_search import conversation_search_paths, read_conversation_search_log
 import utils # <-- 追加が必要な場合
-import glob
 from pathlib import Path
 import random 
 import config_manager
@@ -63,7 +63,6 @@ def recall_memories(query: str, room_name: str, api_key: str) -> str:
     if not api_key:
         return "【エラー】APIキーが必要です。"
 
-    print(f"--- 統合記憶検索(RAG)開始: クエリ='{query}', ルーム='{room_name}' ---")
     
     try:
         import rag_manager
@@ -143,12 +142,10 @@ def search_past_conversations(query: str, room_name: str, api_key: str, exclude_
     
     print(f"  - [Search Debug] 除外数決定: {final_exclude_count} (引数: {exclude_recent_messages}, 設定: {config_exclude_count})")
 
-    print(f"--- 過去ログ検索実行 (ルーム: {room_name}, クエリ: '{query}') ---")
     try:
         base_path = Path(constants.ROOMS_DIR) / room_name
-        search_paths = [str(base_path / "log.txt")]
-        search_paths.extend(glob.glob(str(base_path / "log_archives" / "*.txt")))
-        search_paths.extend(glob.glob(str(base_path / "log_import_source" / "*.txt")))
+        current, copies = conversation_search_paths(base_path)
+        search_paths = current + copies
 
         found_blocks = []
         date_patterns = [
@@ -156,13 +153,11 @@ def search_past_conversations(query: str, room_name: str, api_key: str, exclude_
             re.compile(r'###\s*(\d{4}-\d{2}-\d{2})')
         ]
         
-        for file_path_str in search_paths:
-            file_path = Path(file_path_str)
+        for file_path in search_paths:
             if not file_path.exists() or file_path.stat().st_size == 0:
                 continue
             
-            with open(file_path, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
+            lines = read_conversation_search_log(base_path, file_path).splitlines(keepends=True)
 
             header_indices = [i for i, line in enumerate(lines) if re.match(r"^(## (?:USER|AGENT|SYSTEM):.*)$", line.strip())]
             if not header_indices:
@@ -170,7 +165,7 @@ def search_past_conversations(query: str, room_name: str, api_key: str, exclude_
 
             search_end_line = len(lines)
             
-            if file_path.name == "log.txt" and final_exclude_count > 0:
+            if current and file_path == current[-1] and final_exclude_count > 0:
                 msg_count = len(header_indices)
                 if msg_count <= final_exclude_count:
                     print(f"  - [Search Debug] log.txt をスキップ (Msg数 {msg_count} <= 除外数 {final_exclude_count})")
@@ -293,26 +288,25 @@ def read_memory_context(search_text: str, room_name: str, context_lines: int = 3
     
     try:
         base_path = Path(constants.ROOMS_DIR) / room_name
-        search_paths = [str(base_path / "log.txt")]
-        search_paths.extend(glob.glob(str(base_path / "log_archives" / "*.txt")))
-        search_paths.extend(glob.glob(str(base_path / "log_import_source" / "*.txt")))
+        current, copies = conversation_search_paths(base_path)
+        conversation_paths = current + copies
+        search_paths = conversation_paths.copy()
         
         # 日記ファイルも検索対象に追加
         memory_dir = base_path / "memory"
         if memory_dir.exists():
-            search_paths.extend(glob.glob(str(memory_dir / "memory*.txt")))
+            search_paths.extend(sorted(memory_dir.glob("memory*.txt")))
         
         found_context = None
         found_source = None
         
-        for file_path_str in search_paths:
-            file_path = Path(file_path_str)
+        for file_path in search_paths:
             if not file_path.exists() or file_path.stat().st_size == 0:
                 continue
             
             try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
+                content = (read_conversation_search_log(base_path, file_path) if file_path in conversation_paths
+                           else file_path.read_text(encoding="utf-8"))
                 
                 # 検索テキストが含まれているかチェック
                 if search_text not in content:
@@ -399,7 +393,6 @@ def search_memory(query: str, room_name: str, api_key: str, intent: str = None) 
     if not api_key:
         return "【エラー】APIキーが必要です。"
 
-    print(f"--- 記憶検索(RAG)開始: クエリ='{query}', ルーム='{room_name}', Intent='{intent or 'auto'}' ---")
     
     try:
         import rag_manager
@@ -488,7 +481,7 @@ def plan_diary_append(modification_request: str, room_name: str) -> str:
     """
     return f"システムへの日記追記計画を受け付けました。内容:「{modification_request}」"
 
-def _apply_identity_memory_edits(instructions, room_name):
+def _apply_identity_memory_edits(instructions, room_name, *, expected_content=None):
     """【内部専用】永続記憶(memory_identity.txt)に差分を適用する（行番号ベース）。"""
     if not room_name: return "【エラー】ルーム名が指定されていません。"
     if not isinstance(instructions, list): return "【エラー】編集指示がリスト形式ではありません。"
@@ -498,51 +491,58 @@ def _apply_identity_memory_edits(instructions, room_name):
         return f"【エラー】ルーム'{room_name}'の永続記憶ファイルが見つかりません。"
 
     try:
-        with open(memory_identity_path, 'r', encoding='utf-8') as f:
-            lines = f.read().split('\n')
+        from file_lock_utils import _atomic_text_write, locked_file
 
-        line_plan = {}
-        insertions = {}
-        applied_count = 0
-        total_lines = len(lines)
+        with locked_file(memory_identity_path):
+            with open(memory_identity_path, 'r', encoding='utf-8') as f:
+                current = f.read()
+            if expected_content is not None and current != expected_content:
+                return "【エラー】永続記憶が更新されました。再確認してください。"
+            lines = current.split('\n')
 
-        for inst in instructions:
-            op = inst.get("operation", "").lower()
-            line_num = inst.get("line")
-            raw_content = inst.get("content", "")
-            
-            if line_num is None: continue
-            target_index = line_num - 1
-            if not (0 <= target_index < total_lines): continue
-            
-            if op == "delete": 
-                line_plan[target_index] = {"operation": "delete"}
-                applied_count += 1
-            elif op == "replace": 
-                line_plan[target_index] = {"operation": "replace", "content": raw_content}
-                applied_count += 1
-            elif op == "insert_after":
-                if target_index not in insertions: insertions[target_index] = []
-                insertions[target_index].append(raw_content)
-                applied_count += 1
+            line_plan = {}
+            insertions = {}
+            applied_count = 0
+            total_lines = len(lines)
 
-        new_lines = []
-        for i, line_content in enumerate(lines):
-            new_lines.append(line_content)
-            plan = line_plan.get(i)
-            if plan:
-                if plan["operation"] == "replace":
-                    new_lines[-1] = plan["content"]
-                elif plan["operation"] == "delete":
-                    new_lines.pop()
-            
-            if i in insertions:
-                for content in insertions[i]:
-                    for c_line in str(content).split('\n'):
-                        new_lines.append(c_line)
+            for inst in instructions:
+                op = inst.get("operation", "").lower()
+                line_num = inst.get("line")
+                raw_content = inst.get("content", "")
 
-        with open(memory_identity_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(new_lines))
+                if line_num is None: continue
+                target_index = line_num - 1
+                if not (0 <= target_index < total_lines): continue
+
+                if op == "delete":
+                    line_plan[target_index] = {"operation": "delete"}
+                    applied_count += 1
+                elif op == "replace":
+                    line_plan[target_index] = {"operation": "replace", "content": raw_content}
+                    applied_count += 1
+                elif op == "insert_after":
+                    if target_index not in insertions: insertions[target_index] = []
+                    insertions[target_index].append(raw_content)
+                    applied_count += 1
+
+            new_lines = []
+            for i, line_content in enumerate(lines):
+                new_lines.append(line_content)
+                plan = line_plan.get(i)
+                if plan:
+                    if plan["operation"] == "replace":
+                        new_lines[-1] = plan["content"]
+                    elif plan["operation"] == "delete":
+                        new_lines.pop()
+
+                if i in insertions:
+                    for content in insertions[i]:
+                        for c_line in str(content).split('\n'):
+                            new_lines.append(c_line)
+
+            if not applied_count:
+                return "【エラー】有効な編集指示がありません。"
+            _atomic_text_write(memory_identity_path, "\n".join(new_lines), durable=True)
 
         return f"成功: {applied_count}件の指示に基づき、永続記憶(memory_identity.txt)を更新しました。"
     except Exception as e:
@@ -550,18 +550,30 @@ def _apply_identity_memory_edits(instructions, room_name):
         return f"【エラー】永続記憶の編集中に例外が発生しました: {e}"
 
 def _apply_diary_append(instructions, room_name):
-    """【内部専用】日記(memory_diary.txt)の末尾に日付付きで追記する。"""
-    if not room_name: return "【エラー】ルーム名が指定されていません。"
-    _, _, _, _, memory_diary_path, _, _ = get_room_files_paths(room_name)
-    
-    try:
-        if not os.path.exists(memory_diary_path):
-            # 存在しない場合は新規作成
-            with open(memory_diary_path, 'w', encoding='utf-8') as f:
-                f.write("## 日記 (Diary)\n\n")
+    """日記の追記と独自UIの日記編集を同じファイルロックで直列化する。"""
+    from file_lock_utils import get_file_lock
 
-        with open(memory_diary_path, 'r', encoding='utf-8') as f:
-            content = f.read()
+    if not room_name:
+        return "【エラー】ルーム名が指定されていません。"
+    _, _, _, _, path, _, _ = get_room_files_paths(room_name)
+    if not path:
+        return "【エラー】日記の保存先を確認できません。"
+    try:
+        with get_file_lock(path):
+            return _apply_diary_append_locked(instructions, path)
+    except Exception as exc:
+        return f"【エラー】日記の保存先をロックできませんでした: {exc}"
+
+
+def _apply_diary_append_locked(instructions, memory_diary_path):
+    """【内部専用】日記(memory_diary.txt)の末尾に日付付きで追記する。"""
+    from file_lock_utils import _atomic_text_write
+
+    try:
+        content = "## 日記 (Diary)\n\n"
+        if os.path.exists(memory_diary_path):
+            with open(memory_diary_path, 'r', encoding='utf-8') as f:
+                content = f.read()
 
         now = datetime.datetime.now()
         date_header = f"### {now.strftime('%Y-%m-%d')}"
@@ -599,8 +611,7 @@ def _apply_diary_append(instructions, room_name):
             # 文末に追記
             content = content.strip() + "\n" + append_content
 
-        with open(memory_diary_path, "w", encoding="utf-8") as f:
-            f.write(content.strip() + "\n")
+        _atomic_text_write(memory_diary_path, content.strip() + "\n", durable=True)
 
         return f"成功: 日記への追記（{date_header}）を完了しました。"
     except Exception as e:
@@ -879,126 +890,16 @@ def summarize_and_update_core_memory(room_name: str, api_key: str) -> str:
 
 @tool
 def archive_old_diary_entries(room_name: str, api_key: str, archive_until_date: str) -> str:
-    """
-    指定された日付までの日記エントリをmemory_main.txtから抽出し、
-    要約してアーカイブセクションに追記した後、
-    元のエントリを別のファイルに移動してmemory_main.txtから削除する。
-    """
-    # 1. 入力検証
+    """指定日以前の日記を要約し、原文を別ファイルに保存する。"""
+    from pathlib import Path
+    from diary_storage import archive
+
     if not all([room_name, api_key, archive_until_date]):
         return "【エラー】ルーム名、APIキー、アーカイブ対象の日付がすべて必要です。"
-
-    print(f"--- 日記アーカイブ処理開始 (ルーム: {room_name}, 日付: {archive_until_date}以前) ---")
-
-    # 2. 安全装置：バックアップの実行
-    backup_path = room_manager.create_backup(room_name, 'memory')
-    if not backup_path:
-        return "【致命的エラー】処理を開始する前に、記憶ファイルのバックアップに失敗しました。"
-
     try:
-        _, _, _, _, memory_diary_path, _, _ = get_room_files_paths(room_name)
-        with open(memory_diary_path, 'r', encoding='utf-8') as f:
-            memory_content = f.read()
-
-        # 3. 日記セクションのみを抽出
-        diary_match = re.search(r'(##\s*(?:日記|Diary).*?)(?=^##\s+|$)', memory_content, re.DOTALL | re.IGNORECASE)
-        if not diary_match:
-            return "【情報】アーカイブ対象の日記セクションが見つかりませんでした。"
-
-        diary_section_full = diary_match.group(1)
-        diary_content = '\n'.join(diary_section_full.split('\n')[1:]).strip()
-
-        date_pattern = r'^(?:###|\*\*)?\s*(\d{4}-\d{2}-\d{2})'
-        entries = re.split(f'({date_pattern}.*)', diary_content, flags=re.MULTILINE)
-
-        # 5. アーカイブ対象と保存対象を分割
-        archive_target_text = ""
-        keep_target_text = ""
-        target_date_found = False
-
-        # 最初の見出しより前のテキストは常に保存対象
-        keep_target_text += entries[0]
-
-        # 日付を持つエントリをループ処理
-        for i in range(1, len(entries), 2):
-            header = entries[i]
-            content = entries[i+1]
-
-            date_match = re.search(date_pattern, header)
-            entry_date_str = date_match.group(1) if date_match else ""
-
-            # ▼▼▼ ここのロジックを変更 ▼▼▼
-            # 選択された日付に到達した"後"のループから、保存対象に切り替える
-            if target_date_found:
-                keep_target_text += header + content
-            else:
-                archive_target_text += header + content
-
-            if entry_date_str == archive_until_date:
-                target_date_found = True
-            # ▲▲▲ 変更ここまで ▲▲▲
-
-        if not target_date_found:
-            return f"【エラー】指定された日付の見出し「{archive_until_date}」が日記内に見つかりませんでした。"
-
-        if not archive_target_text.strip():
-            return "【情報】指定された日付までの、アーカイブ対象となる日記エントリがありませんでした。"
-
-        # 6. AIによる【圧縮率の高い】要約
-        print("  - 古い日記の【索引向け】要約をAIに依頼します...")
-        from llm_factory import LLMFactory
-        summarizer_llm = LLMFactory.create_chat_model(
-            api_key=api_key,
-            generation_config={},
-            internal_role="summarization"
-        )
-
-        # ▼▼▼ 既存の summarize_prompt の定義ブロック全体を、以下のコードで置き換えてください ▼▼▼
-        summarize_prompt = f"""あなたは、膨大な記録から本質を見抜き、簡潔な索引を作成する専門の図書館司書です。
-以下の過去の日記の内容を読み、後から誰もが「ああ、こんなことがあったな」と物語の概要を思い出せるような索引を作成してください。
-
-【過去の日記】
----
-{archive_target_text}
----
-
-【あなたのタスク】
-上記の内容を、非常に簡潔に、3〜5行程度の箇条書きで要約してください。
-これは普段は見ない記録の索引なので、詳細な感情やエピソードは省略し、何が起こったかの骨子だけを、物語のあらすじのように記録してください。
-あなたの思考や挨拶は不要です。索引として完成された箇条書きのテキストのみを出力してください。
-"""
-# ▲▲▲ 置き換えここまで ▲▲▲
-
-        raw_res = summarizer_llm.invoke(summarize_prompt).content
-        summary_text = utils.extract_text_from_llm_content(raw_res).strip()
-
-        # 7. アーカイブファイルへの保存
-        archive_dir = os.path.join(constants.ROOMS_DIR, room_name, "memory")
-        archive_files = [f for f in os.listdir(archive_dir) if f.startswith("memory_archived_") and f.endswith(".txt")]
-        next_archive_num = len(archive_files) + 1
-        archive_file_path = os.path.join(archive_dir, f"memory_archived_{next_archive_num:03d}.txt")
-        with open(archive_file_path, 'w', encoding='utf-8') as f:
-            f.write(archive_target_text.strip())
-        print(f"  - 古い日記をアーカイブしました: {archive_file_path}")
-
-        # 8. memory_main.txt の更新
-        new_diary_section = diary_match.group(1).split('\n')[0] + '\n' + keep_target_text.strip()
-        memory_content = memory_content.replace(diary_section_full, new_diary_section)
-
-        summary_section_header = "## アーカイブ要約 (Archive Summary)"
-        if summary_section_header in memory_content:
-            new_summary_entry = f"\n- {datetime.datetime.now().strftime('%Y-%m-%d')} アーカイブ ({archive_until_date}まで): {summary_text}"
-            memory_content = memory_content.replace(summary_section_header, summary_section_header + new_summary_entry, 1)
-        else:
-            memory_content += f"\n\n{summary_section_header}\n- {datetime.datetime.now().strftime('%Y-%m-%d')} アーカイブ ({archive_until_date}まで): {summary_text}"
-
-        with open(memory_diary_path, 'w', encoding='utf-8') as f:
-            f.write(memory_content)
-        print("  - memory_diary.txtを更新しました。")
-
-        return f"成功: {archive_until_date}までの日記を要約し、{os.path.basename(archive_file_path)}にアーカイブしました。"
-
-    except Exception as e:
-        print(f"--- 日記アーカイブ処理中に予期せぬエラー ---")
-        traceback.print_exc()
-        return f"【致命的エラー】アーカイブ処理中に予期せぬエラーが発生しました: {e}"
+        _, _, _, _, diary_path, _, _ = get_room_files_paths(room_name)
+        count, filename = archive(Path(diary_path), archive_until_date, api_key,
+            backup=lambda: room_manager.create_backup(room_name, "diary"))
+        return f"成功: {count}件の日記を要約し、{filename}にアーカイブしました。"
+    except Exception:
+        return "【エラー】日記をアーカイブできませんでした。日付、接続設定、保存先を確認してください。"

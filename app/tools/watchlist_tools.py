@@ -224,7 +224,7 @@ def check_watchlist(room_name: str, url_filter: str = None) -> str:
                 continue
             
             # 差分チェック
-            has_changes, diff_summary = manager.check_and_update(entry["id"], content)
+            has_changes, diff_summary = manager.check_and_update(entry["id"], content, expected_url=entry["url"])
             
             if has_changes:
                 changes_found += 1

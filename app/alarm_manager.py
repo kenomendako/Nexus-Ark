@@ -28,6 +28,7 @@ from typing import Any, List, Dict
 from pathlib import Path
 
 from file_lock_utils import safe_json_read, safe_json_write, safe_json_update
+from rag_status import classify_index_message
 
 import sys
 
@@ -92,11 +93,19 @@ def _record_maintenance_job_result(
     success: bool,
     message: str = "",
     now: datetime.datetime | None = None,
+    status: str | None = None,
 ) -> None:
-    """睡眠時メンテナンスのジョブ結果を運用キャッシュへ保存し、連続失敗を通知する。"""
+    """睡眠時メンテナンスのジョブ結果を保存する。
+
+    ``held``／``partial`` は成功・失敗とは別の観測状態として残し、前回成功時刻と
+    連続失敗回数を更新しない。古い呼出し元は従来どおり ``success`` boolだけで動く。
+    """
     now = now or datetime.datetime.now()
     now_str = now.isoformat(timespec="seconds")
     notice_message = ""
+    effective_status = status if status in {"success", "failure", "held", "partial"} else (
+        "success" if success else "failure"
+    )
 
     def update(data):
         nonlocal notice_message
@@ -107,12 +116,16 @@ def _record_maintenance_job_result(
         jobs = room_state.setdefault("jobs", {})
         job_state = jobs.setdefault(job_key, {})
         job_state["label"] = job_label
-        job_state["last_status"] = "success" if success else "failure"
+        job_state["last_status"] = effective_status
         job_state["last_message"] = str(message or "")[:1000]
 
-        if success:
+        if effective_status == "success":
             job_state["consecutive_failures"] = 0
             job_state["last_success_at"] = now_str
+            return data
+
+        if effective_status in {"held", "partial"}:
+            # 状態は可視化するが、未実行・部分完了を成功／失敗の統計へ混ぜない。
             return data
 
         previous_failures = int(job_state.get("consecutive_failures", 0) or 0)
@@ -753,12 +766,14 @@ def save_timers(timers_list: List[dict]):
     # print(f"DEBUG: Timer saved. Count={len(timers_list)}")
 
 def check_duplicate_alarm(alarm_data: dict) -> Dict[str, Any] | None:
+    return find_duplicate_alarm(alarm_data, load_alarms())
+
+
+def find_duplicate_alarm(alarm_data: dict, existing_alarms) -> Dict[str, Any] | None:
     """
     同一ルーム、同一時刻において、実質的にスケジュールが重なるアラームが既に存在するかチェックする。
     例：毎週月曜のアラームがあるときに、単発で「明日の月曜」を設定しようとした場合も重複とみなす。
     """
-    global alarms_data_global
-    load_alarms()
     
     target_time = alarm_data.get("time")
     target_character = alarm_data.get("character")
@@ -773,7 +788,7 @@ def check_duplicate_alarm(alarm_data: dict) -> Dict[str, Any] | None:
         except:
             pass
     
-    for alarm in alarms_data_global.get("alarms", []):
+    for alarm in existing_alarms:
         if (alarm.get("time") == target_time and 
             alarm.get("character") == target_character):
             
@@ -816,35 +831,8 @@ def add_alarm_entry(alarm_data: dict):
             data = {"alarms": [], "timers": []}
         data.setdefault("alarms", [])
         data.setdefault("timers", [])
-        target_time = alarm_data.get("time")
-        target_character = alarm_data.get("character")
-        target_date = alarm_data.get("date")
-        target_days = set(alarm_data.get("days", []))
-        target_date_day = None
-        if target_date:
-            try:
-                target_date_day = datetime.datetime.strptime(target_date, "%Y-%m-%d").strftime("%a").lower()
-            except Exception:
-                pass
-
-        for alarm in data.get("alarms", []):
-            if alarm.get("time") != target_time or alarm.get("character") != target_character:
-                continue
-            existing_date = alarm.get("date")
-            existing_days = set(alarm.get("days", []))
-            if target_date and existing_date and target_date == existing_date:
-                return data
-            if not target_date and not existing_date and target_days.intersection(existing_days):
-                return data
-            if target_date and not existing_date and target_date_day in existing_days:
-                return data
-            if not target_date and existing_date:
-                try:
-                    existing_date_day = datetime.datetime.strptime(existing_date, "%Y-%m-%d").strftime("%a").lower()
-                    if existing_date_day in target_days:
-                        return data
-                except Exception:
-                    pass
+        if find_duplicate_alarm(alarm_data, data["alarms"]) is not None:
+            return data
         if any(alarm.get("id") == alarm_data.get("id") for alarm in data.get("alarms", [])):
             return data
         data["alarms"].append(alarm_data)
@@ -1352,26 +1340,8 @@ def trigger_autonomous_action(
     log_f, _, _, _, _, _, _ = room_manager.get_room_files_paths(room_name)
     if not log_f: return
 
-    # --- 書き置き機能: ユーザーからのメモを読み込む ---
-    user_memo = ""
-    memo_path = os.path.join(constants.ROOMS_DIR, room_name, "user_memo.txt")
-    if os.path.exists(memo_path):
-        from file_lock_utils import safe_text_read
-        user_memo = safe_text_read(memo_path).strip()
-
-    # プロンプトの構築
     now_str = datetime.datetime.now().strftime('%H:%M')
-    
-    # 書き置きがあればプロンプトの先頭に追加
-    memo_section = ""
-    if user_memo:
-        memo_section = (
-            f"（🗒️ ユーザーからの書き置き）\n"
-            f"{user_memo}\n\n"
-            f"**この書き置きを確認し、内容に応じて適切に反応してください。**\n\n"
-        )
-        print(f"  📝 書き置きを検出: {user_memo[:50]}...")
-    
+
     # 通知禁止時間帯の情報を取得
     effective_settings = config_manager.get_effective_settings(room_name)
     auto_settings = effective_settings.get("autonomous_settings", {})
@@ -1499,7 +1469,6 @@ def trigger_autonomous_action(
         f"{motivation_section}"
         f"{guidelines_section}"
         f"{attention_section}"
-        f"{memo_section}"
         f"（システム通知：現在時刻は {now_str} です。相手からの応答がしばらくありません。）\n\n"
         f"あなたは今、完全に自由な時間を過ごしています。\n"
         f"以下のOODAループに従って、自律行動を行ってください。\n\n"
@@ -1561,19 +1530,6 @@ def trigger_autonomous_action(
         except Exception as e:
             print(f"  - MotivationManager更新エラー: {e}")
     
-    # --- 書き置きを読み取ったらログに記録してクリア ---
-    if user_memo:
-        # チャット履歴に書き置き内容を記録（引用タグで囲む）
-        memo_log_content = f"📝 **書き置き**\n\n> {user_memo.replace(chr(10), chr(10) + '> ')}"
-        utils.save_message_to_log(log_f, "## USER:書き置き", memo_log_content)
-        print(f"  📝 書き置きをログに記録しました")
-        
-        # 読込後にLiteや本体から更新された新しい手紙は消さない。
-        if _clear_consumed_user_memo(memo_path, user_memo):
-            print("  ✅ 読み込んだ書き置きをクリアしました")
-        else:
-            print("  📝 新しい書き置きがあるため保持しました")
-
     # 共通処理（情景生成など）
     # --- [Lazy Scenery] ---
     season_en, time_of_day_en = utils._get_current_time_context(room_name)
@@ -1611,6 +1567,15 @@ def trigger_autonomous_action(
         "autonomous_trigger_source": wake_trigger,
         "autonomous_timeline_id": autonomous_timeline_id,
     }
+
+    memo_path = os.path.join(constants.ROOMS_DIR, room_name, "user_memo.txt")
+    user_memo = _consume_user_memo(memo_path, log_f)
+    if user_memo:
+        agent_args["user_prompt_parts"][-1]["text"] = (
+            f"（🗒️ ユーザーからの書き置き）\n{user_memo}\n\n"
+            f"**この書き置きを確認し、内容に応じて適切に反応してください。**\n\n"
+            f"{system_instruction}"
+        )
 
     # AI実行
     final_response_text = ""
@@ -2024,16 +1989,45 @@ def _run_sleep_maintenance(
                     try:
                         rm = rag_manager.RAGManager(room_folder, api_key_val)
                         result = None
+                        last_batch_num = None
+                        last_total_batches = None
                         for batch_num, total_batches, status in rm.update_current_log_index_with_progress():
-                            if batch_num == total_batches:
-                                result = status
+                            # 最後に観測した本文を必ず保持する。0/0の保留や、途中で
+                            # generatorが終了した場合も「結果なし」の成功へ流さない。
+                            result = status
+                            last_batch_num = batch_num
+                            last_total_batches = total_batches
                     finally:
                         timeout_timer.cancel()
                     if index_timed_out.is_set():
                         _record_maintenance_job_result(room_folder, "current_log_index", "現行ログ索引更新", False, "10分タイムアウト")
-                    elif result:
-                        print(f"  ✅ {room_folder}: {result}")
-                        _record_maintenance_job_result(room_folder, "current_log_index", "現行ログ索引更新", True, result)
+                    else:
+                        if result:
+                            result_status = classify_index_message(result)
+                            if (
+                                result_status == "success"
+                                and last_batch_num is not None
+                                and last_total_batches is not None
+                                and last_batch_num != last_total_batches
+                            ):
+                                result_status = "partial"
+                        else:
+                            result = "現行ログ索引: 結果を取得できませんでした"
+                            result_status = "failure"
+                        if result_status == "success":
+                            print(f"  ✅ {room_folder}: {result}")
+                        elif result_status in {"held", "partial"}:
+                            print(f"  ⚠️ {room_folder}: {result_status} / {result}")
+                        else:
+                            print(f"  ❌ {room_folder}: {result}")
+                        _record_maintenance_job_result(
+                            room_folder,
+                            "current_log_index",
+                            "現行ログ索引更新",
+                            result_status == "success",
+                            result,
+                            status=result_status,
+                        )
                 except Exception as e:
                     print(f"  ❌ {room_folder}: 現行ログ索引更新エラー - {e}")
                     _record_maintenance_job_result(room_folder, "current_log_index", "現行ログ索引更新", False, str(e))
@@ -2100,9 +2094,10 @@ def submit_sleep_maintenance(
             skip_quiet_action,
         )
         _sleep_maintenance_futures[room_folder] = future
-        future.add_done_callback(lambda done_future, room=room_folder: _clear_sleep_maintenance_future(room, done_future))
-        print(f"  🌙 {room_folder}: 睡眠時記憶整理をバックグラウンドに投入しました。")
-        return True
+    # 完了済みFutureのコールバックは呼出し元で同期実行される。
+    future.add_done_callback(lambda done_future, room=room_folder: _clear_sleep_maintenance_future(room, done_future))
+    print(f"  🌙 {room_folder}: 睡眠時記憶整理をバックグラウンドに投入しました。")
+    return True
 
 
 def _has_real_dream_today(insights: list, today_date: datetime.date) -> bool:
@@ -2361,7 +2356,7 @@ def check_watchlist_scheduled():
                         continue
                     
                     # 差分チェック
-                    has_changes, diff_summary = manager.check_and_update(entry["id"], content)
+                    has_changes, diff_summary = manager.check_and_update(entry["id"], content, expected_url=entry["url"])
                     
                     if has_changes:
                         # 【修正】軽量モデルでコンテンツを要約し、詳細情報として保存
@@ -2662,6 +2657,19 @@ def stop_alarm_scheduler_thread():
         alarm_thread_stop_event.set()
         start_alarm_scheduler_thread.scheduler_thread.join()
         print("アラームスケジューラスレッドの停止を要求しました.")
+
+
+def _consume_user_memo(memo_path: str, log_path: str) -> str:
+    """同じ保存内容を二つの自律行動へ渡さない。次の保存には触れない。"""
+    from file_lock_utils import locked_file
+
+    with locked_file(memo_path) as path:
+        text = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+        if text:
+            quoted = text.replace("\n", "\n> ")
+            utils.save_message_to_log(log_path, "## USER:書き置き", f"📝 **書き置き**\n\n> {quoted}")
+            _clear_consumed_user_memo(memo_path, text)
+        return text
 
 
 def _clear_consumed_user_memo(memo_path: str, consumed_text: str) -> bool:

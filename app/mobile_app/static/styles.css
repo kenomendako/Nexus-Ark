@@ -2855,6 +2855,8 @@ body[data-active-page="chat"] .topbar .icon-button { min-width: 36px; min-height
 .message-markdown pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; background: var(--surface); }
 .message-markdown code { font-family: monospace; }
 .message-markdown .markdown-list-line { padding-left: 8px; }
+.chat-image-caption { margin-block: 6px; }
+.chat-image-caption p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 body[data-lite-mode="travel"] .home-feature { display: none; }
 .home-feature textarea { width: 100%; box-sizing: border-box; }
 
@@ -3153,3 +3155,61 @@ body[data-active-page="settings"] #management-details {
 .travel-budget-dialog .field { margin-block: .6rem; }
 
 .travel-budget-dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
+
+
+.message-attachment {
+  display: grid;
+  gap: 5px;
+  max-width: min(100%, 360px);
+  margin-top: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--field) 70%, transparent);
+}
+
+.message-attachment-label {
+  overflow-wrap: anywhere;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.message-attachment-media audio,
+.message-attachment-media video {
+  display: block;
+  max-width: 100%;
+}
+
+.message-attachment-media video {
+  max-height: 260px;
+}
+
+.message-attachment-media pre {
+  max-height: 220px;
+  margin: 4px 0 0;
+  padding: 6px;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-size: 0.76rem;
+}
+
+.message-attachment-actions {
+  display: flex;
+  gap: 10px;
+  font-size: 0.8rem;
+}
+
+.message-attachment-status {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.message-attachment-fetch {
+  justify-self: start;
+  min-height: 32px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--field);
+  color: var(--primary);
+}

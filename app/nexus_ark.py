@@ -269,24 +269,36 @@ def _consume_restart_marker() -> bool:
     return False
 
 
-def _open_local_browser_later(port: int) -> None:
-    """0.0.0.0ではなく、ブラウザで開けるローカルURLを遅延起動する。"""
+def _should_open_local_browser() -> bool:
+    """Gradioのポート再試行前に一度だけ再起動マーカーを消費する。"""
     if os.environ.get("NEXUS_ARK_NO_BROWSER") == "1":
         print("--- [Open] NEXUS_ARK_NO_BROWSER=1 のためブラウザ自動起動をスキップします ---")
-        return
-
+        return False
     if _consume_restart_marker():
         print("--- [Open] 更新後の再起動のため新規タブは開きません（更新前のタブが自動リロードされます） ---")
-        return
+        return False
+    return True
 
+
+def _open_local_browser_later(port: int, desktop_port: int | None, cancelled) -> None:
     def _open() -> None:
         try:
             import time
             import webbrowser
             time.sleep(6.0)
-            webbrowser.open(f"http://127.0.0.1:{port}", new=2)
-        except Exception as e:
-            print(f"--- [Browser Warning] ブラウザの自動起動に失敗しました: {e} ---")
+            if cancelled.is_set():
+                return
+            url = f"http://127.0.0.1:{port}"
+            if desktop_port is not None:
+                from api import server
+                if server.desktop_gateway_ready(desktop_port):
+                    code = server.issue_desktop_launch_code()
+                    url = f"http://127.0.0.1:{desktop_port}/desktop/#launch={code}"
+                else:
+                    print("--- [Open] 独自UIを起動できないため旧画面を開きます ---")
+            webbrowser.open(url, new=2)
+        except Exception:
+            print("--- [Browser Warning] ブラウザの自動起動に失敗しました ---")
 
     try:
         import threading
@@ -435,6 +447,20 @@ except Exception as _sync_err:
 try:
     config_manager.load_config()
 
+    launch_mode = config_manager.desktop_launch_mode(
+        config_manager.CONFIG_GLOBAL, os.getenv("NEXUS_ARK_DEFAULT_UI", "")
+    )
+    if launch_mode == "desktop":
+        try:
+            config_manager.prepare_desktop_gateway()
+        except Exception:
+            print("--- [Open] 所有者認証を準備できないため旧画面を開きます ---")
+            launch_mode = "gradio"
+
+    api_gateway_settings = config_manager.CONFIG_GLOBAL.get("api_gateway_settings", {}) or {}
+    api_host = config_manager.gateway_launch_host(api_gateway_settings, launch_mode == "desktop")
+    api_gateway_port = int(os.getenv("NEXUS_ARK_API_PORT") or api_gateway_settings.get("port") or 8000)
+
     # --- [初回起動シーケンス] ---
     # characters/_shared のような管理用データだけがある新規配布環境でも、
     # 実ルームがなければサンプルペルソナを展開する。
@@ -445,7 +471,9 @@ try:
         if os.path.isdir(sample_persona_path):
             try:
                 os.makedirs(constants.ROOMS_DIR, exist_ok=True)
+                from sample_avatar import expand_installed_blinks
                 shutil.copytree(sample_persona_path, target_path)
+                expand_installed_blinks(target_path)
                 print(f"--- サンプルペルソナ「オリヴェ」を {target_path} にコピーしました ---")
                 # 初回起動時、configのデフォルトルームをオリヴェに設定
                 config_manager.save_config_if_changed("last_room", "Olivie")
@@ -740,6 +768,7 @@ try:
 
         # --- Stateの定義 ---
         world_data_state = gr.State({})
+        world_place_binding = gr.State({})
         current_room_name = gr.State(effective_initial_room)
         current_model_name = gr.State(config_manager.initial_model_global)
         current_api_key_name_state = gr.State(config_manager.initial_api_key_name_global)
@@ -787,6 +816,10 @@ try:
         # --- グローバル・左サイドバー (設定) ---
         with gr.Sidebar(label="設定", width=320, open=True, elem_id="left_sidebar"):
             with gr.Column(elem_classes=["sidebar-container"]):
+                gr.HTML(
+                    value=ui_handlers.build_desktop_launch_guide(api_host, api_gateway_port, launch_mode == "desktop"),
+                    elem_id="desktop_launch_guide",
+                )
                 # [Fix] 初期化時にchoicesとvalueを設定してエラーを防ぐ
                 room_dropdown = gr.Dropdown(
                     label="ルームを選択",
@@ -3541,6 +3574,8 @@ try:
                             reload_notepad_button = gr.Button("🔄 最新の状態に更新", variant="secondary")
                             gr.Markdown("<small>※ 編集中の未保存内容は失われます。</small>")
                             notepad_editor = gr.Textbox(label="メモ帳の内容", interactive=True, elem_id="notepad_editor_code", lines=15, autoscroll=True)
+                            notepad_snapshot_state = gr.State({"room_name": "", "content_hash": "", "loaded": False})
+                            notepad_status = gr.Markdown("未取得", elem_id="notepad_status")
                             with gr.Row():
                                 save_notepad_button = gr.Button("保存", variant="secondary")
                                 clear_notepad_button = gr.Button("全削除", variant="stop")
@@ -4835,7 +4870,7 @@ try:
                                 "🔸 ここは**このルームだけ**の委任設定です（全ルーム共通は下の『⚙️ 委任の全ルーム共通設定』）。\n\n"
                                 "ペルソナが、時間のかかる作業を**作業エージェント（サブエージェント）に任せる**機能です。**アトリエ・プロジェクト共通**の設定です。\n"
                                 "- **「委任を有効にする」は両方の大元スイッチ**: アトリエ・プロジェクトどちらの委任も、これがONで初めて動きます（高度なコマンド操作まで任せたい時もONにします）。\n"
-                                "- **直接読むのは別機能**: ペルソナがプロジェクトフォルダを `list_project_files` / `read_project_file` で直接読むのは、この設定と無関係に常時できます。\n"
+                                "- **直接読むのは別機能**: ペルソナがプロジェクトフォルダを `list_project_files` / `read_project_file` で直接読むのは、独自UIの「プロジェクトの読み取り」で場面ごとに許可できます。\n"
                                 "- **2つの権限の範囲**: 「アトリエでできること」（🎨ペルソナのアトリエ → 🛠の項）＝アトリエ内の作業エージェント ／ 「プロジェクトでできること」（下の権限ティア）＝プロジェクトフォルダの作業エージェント。\n"
                                 "- **例「アトリエではコマンド実行まで・プロジェクトは読むだけ」**: 委任を有効に**ON** ＋ アトリエの権限＝**高度な操作** ＋ 下の権限＝**読み取り**。"
                             )
@@ -8092,6 +8127,11 @@ try:
             fn=lambda: "共通設定: 設定ファイルから最新状態を読み込みました",
             outputs=[common_settings_status],
             show_progress="hidden",
+        ).then(
+            fn=ui_handlers.sync_notepad_snapshot,
+            inputs=[current_room_name, notepad_editor, room_dropdown],
+            outputs=[notepad_snapshot_state, notepad_status],
+            show_progress="hidden",
         )
 
         world_builder_outputs = [world_data_state, area_selector, world_settings_raw_editor, place_selector]
@@ -8145,6 +8185,11 @@ try:
             ),
             inputs=[current_room_name],
             outputs=[is_switching_room, room_transition_status, room_settings_save_status],
+            show_progress="hidden",
+        ).then(
+            fn=ui_handlers.sync_notepad_snapshot,
+            inputs=[current_room_name, notepad_editor, room_dropdown],
+            outputs=[notepad_snapshot_state, notepad_status],
             show_progress="hidden",
         )
 
@@ -8282,6 +8327,13 @@ try:
             inputs=[current_room_name],
             outputs=initial_fast_load_outputs,
             show_progress="hidden"
+        ).then(
+            # fastロード直後にstrict readを行い、補助設定の遅延に依存せず
+            # UI sessionへ本文hashを渡す。
+            fn=ui_handlers.load_notepad,
+            inputs=[current_room_name, notepad_editor, room_dropdown],
+            outputs=[notepad_editor, notepad_snapshot_state, notepad_status],
+            show_progress="hidden",
         ).then(
             # 初期fast出力の設定契約を増やさず、一時状態だけ正本から軽量同期する。
             fn=ui_handlers.get_temp_location_ui_state,
@@ -8635,6 +8687,11 @@ try:
             ),
             outputs=[is_switching_room, room_transition_status],
             show_progress="hidden"
+        ).then(
+            fn=ui_handlers.sync_notepad_snapshot,
+            inputs=[current_room_name, notepad_editor, room_dropdown],
+            outputs=[notepad_snapshot_state, notepad_status],
+            show_progress="hidden",
         )
 
         chat_reload_button.click(
@@ -8814,6 +8871,11 @@ try:
             fn=ui_handlers.handle_delete_room,
             inputs=[room_delete_confirmed_state, manage_folder_name_display, api_key_dropdown, current_room_name, full_refresh_output_count],
             outputs=unified_full_room_refresh_outputs
+        ).then(
+            fn=ui_handlers.sync_notepad_snapshot,
+            inputs=[current_room_name, notepad_editor, room_dropdown],
+            outputs=[notepad_snapshot_state, notepad_status],
+            show_progress="hidden",
         )
 
         # --- Screenshot Helper Event Handlers ---
@@ -9745,9 +9807,21 @@ try:
         # RAW編集
         save_diary_raw_button.click(fn=ui_handlers.handle_save_diary_raw, inputs=[current_room_name, diary_raw_editor], outputs=[diary_raw_editor])
         reload_diary_raw_button.click(fn=ui_handlers.handle_reload_diary_raw, inputs=[current_room_name], outputs=[diary_raw_editor])
-        save_notepad_button.click(fn=ui_handlers.handle_save_notepad_click, inputs=[current_room_name, notepad_editor], outputs=[notepad_editor])
-        reload_notepad_button.click(fn=ui_handlers.handle_reload_notepad, inputs=[current_room_name], outputs=[notepad_editor])
-        clear_notepad_button.click(fn=ui_handlers.handle_clear_notepad_click, inputs=[current_room_name], outputs=[notepad_editor])
+        save_notepad_button.click(
+            fn=ui_handlers.handle_save_notepad_click,
+            inputs=[current_room_name, notepad_editor, notepad_snapshot_state, room_dropdown],
+            outputs=[notepad_editor, notepad_snapshot_state, notepad_status],
+        )
+        reload_notepad_button.click(
+            fn=ui_handlers.load_notepad,
+            inputs=[current_room_name, notepad_editor, room_dropdown],
+            outputs=[notepad_editor, notepad_snapshot_state, notepad_status],
+        )
+        clear_notepad_button.click(
+            fn=ui_handlers.handle_clear_notepad_click,
+            inputs=[current_room_name, notepad_editor, notepad_snapshot_state, room_dropdown],
+            outputs=[notepad_editor, notepad_snapshot_state, notepad_status],
+        )
         # --- 創作ノート: 過去分を含む年月閲覧と、独立したファイル全文編集 ---
         refresh_creative_notes_button.click(
             fn=ui_handlers.handle_note_history_load,
@@ -10108,6 +10182,11 @@ try:
             inputs=None,
             outputs=initial_load_outputs,
             show_progress="hidden"
+        ).then(
+            fn=ui_handlers.sync_notepad_snapshot,
+            inputs=[current_room_name, notepad_editor, room_dropdown],
+            outputs=[notepad_snapshot_state, notepad_status],
+            show_progress="hidden",
         )
 
         # Gemini APIキー削除
@@ -10125,6 +10204,11 @@ try:
             inputs=None,
             outputs=initial_load_outputs,
             show_progress="hidden"
+        ).then(
+            fn=ui_handlers.sync_notepad_snapshot,
+            inputs=[current_room_name, notepad_editor, room_dropdown],
+            outputs=[notepad_snapshot_state, notepad_status],
+            show_progress="hidden",
         )
 
 
@@ -10704,7 +10788,7 @@ try:
             # ボタンクリック後に content_editor を直接初期化（連鎖イベントの二重発火を回避）
             fn=ui_handlers.handle_wb_place_select,
             inputs=[world_data_state, area_selector, place_selector],
-            outputs=[content_editor, save_button_row, delete_place_button],
+            outputs=[content_editor, save_button_row, delete_place_button, world_place_binding],
             show_progress="hidden"
         )
         area_selector.input(
@@ -10716,24 +10800,24 @@ try:
             # .input はプログラム更新で発火しないため、エリア選択の後続読込を明示する。
             fn=ui_handlers.handle_wb_place_select,
             inputs=[world_data_state, area_selector, place_selector],
-            outputs=[content_editor, save_button_row, delete_place_button],
+            outputs=[content_editor, save_button_row, delete_place_button, world_place_binding],
             show_progress="hidden",
         )
         place_selector.input(
             fn=ui_handlers.handle_wb_place_select,
             inputs=[world_data_state, area_selector, place_selector],
-            outputs=[content_editor, save_button_row, delete_place_button],
+            outputs=[content_editor, save_button_row, delete_place_button, world_place_binding],
             show_progress="hidden"  # 連鎖更新時のローディング表示を抑制
         )
         save_button.click(
             fn=ui_handlers.handle_wb_save,
-            inputs=[current_room_name, world_data_state, area_selector, place_selector, content_editor],
-            outputs=[world_data_state, world_settings_raw_editor, location_dropdown]
+            inputs=[current_room_name, world_data_state, area_selector, place_selector, content_editor, world_place_binding],
+            outputs=[world_data_state, world_settings_raw_editor, location_dropdown, world_place_binding]
         )
         delete_place_button.click(
             fn=ui_handlers.handle_wb_delete_place,
             inputs=[current_room_name, world_data_state, area_selector, place_selector],
-            outputs=[world_data_state, area_selector, place_selector, content_editor, save_button_row, delete_place_button, world_settings_raw_editor, location_dropdown]
+            outputs=[world_data_state, area_selector, place_selector, content_editor, save_button_row, delete_place_button, world_settings_raw_editor, location_dropdown, world_place_binding]
         )
         add_area_button.click(
             fn=lambda: ("area", gr.update(visible=True), "#### 新しいエリアの作成"),
@@ -10747,7 +10831,8 @@ try:
         confirm_add_button.click(
             fn=ui_handlers.handle_wb_confirm_add,
             inputs=[current_room_name, world_data_state, area_selector, new_item_type, new_item_name],
-            outputs=[world_data_state, area_selector, place_selector, new_item_form, new_item_name, world_settings_raw_editor, location_dropdown]
+            outputs=[world_data_state, area_selector, place_selector, new_item_form, new_item_name, world_settings_raw_editor, location_dropdown,
+                     content_editor, save_button_row, delete_place_button, world_place_binding]
         )
         cancel_add_button.click(
             fn=lambda: (gr.update(visible=False), ""),
@@ -10804,12 +10889,12 @@ try:
             area_selector,
             place_selector,
             world_settings_raw_editor,
-            location_dropdown
+            location_dropdown, content_editor, save_button_row, delete_place_button, world_place_binding
         ]
 
         save_raw_button.click(
             fn=ui_handlers.handle_save_world_settings_raw,
-            inputs=[current_room_name, world_settings_raw_editor],
+            inputs=[current_room_name, world_settings_raw_editor, world_data_state],
             outputs=world_builder_raw_outputs
         )
         reload_raw_button.click(
@@ -15097,8 +15182,7 @@ try:
         except (TypeError, ValueError):
             print("--- [Port Warning] line_bot_port設定が無効なため、7862を使用します ---")
             line_bot_port = 7862
-        api_gateway_settings = config_manager.CONFIG_GLOBAL.get("api_gateway_settings", {}) or {}
-        api_gateway_port = int(os.getenv("NEXUS_ARK_API_PORT") or api_gateway_settings.get("port", 8000))
+        local_only = launch_mode == "desktop" and not api_gateway_settings.get("enabled")
         atelier_serve_settings = config_manager.CONFIG_GLOBAL.get("atelier_serve_settings", {}) or {}
         atelier_serve_port = int(os.getenv("NEXUS_ARK_ATELIER_SERVE_PORT") or atelier_serve_settings.get("port", 8765))
         try:
@@ -15124,7 +15208,7 @@ try:
         print(f"\n  【PCからアクセスする場合】")
         print(f"  http://127.0.0.1:{display_port}")
         print(f"  http://localhost:{display_port}")
-        print(f"\nOPEN_URL=http://127.0.0.1:{display_port}")
+        print(f"  独自UI: http://127.0.0.1:{api_gateway_port}/desktop/" if api_host else "  独自UI: 停止中")
         if gradio_port is None:
             print("  ※実際のポート番号は、起動直後にGradioが表示するURLを確認してください。")
         elif not allow_port_fallback:
@@ -15139,8 +15223,7 @@ try:
             print("   `ipconfig` (Windows) または `ifconfig` (Mac/Linux) と入力して確認できます)")
         else:
             print(f"\n  ※外部接続は無効です。共通設定で有効化できます。")
-        if api_gateway_settings.get("enabled") or os.getenv("NEXUS_ARK_API_ENABLED") == "1":
-            api_host = os.getenv("NEXUS_ARK_API_HOST") or api_gateway_settings.get("host", "0.0.0.0")
+        if api_host:
             print(f"\n  【REST API】")
             print(f"  http://{api_host}:{api_gateway_port}/api/v1")
         if atelier_serve_settings.get("enabled") or os.getenv("NEXUS_ARK_ATELIER_SERVE_ENABLED") == "1":
@@ -15185,15 +15268,18 @@ try:
             print(f"  [Roblox Webhook Error] 起動に失敗しました: {e}")
 
         # --- REST API Gateway ---
-        if api_gateway_settings.get("enabled") or os.getenv("NEXUS_ARK_API_ENABLED") == "1":
+        desktop_port = None
+        if api_host:
             try:
                 from api.server import start_server as start_api_gateway_server
-                api_host = os.getenv("NEXUS_ARK_API_HOST") or api_gateway_settings.get("host", "0.0.0.0")
                 start_api_gateway_server(port=api_gateway_port, host=api_host, daemon=True)
+                if launch_mode == "desktop":
+                    desktop_port = api_gateway_port
                 print(f"  [API Gateway] ポート {api_gateway_port} で待機中。")
 
                 # 起動時にTailscale HTTPSを自動設定する
-                if api_gateway_settings.get("auto_start_tailscale_serve") or os.getenv("NEXUS_ARK_START_TAILSCALE_SERVE") == "1":
+                if not local_only and (api_gateway_settings.get("auto_start_tailscale_serve")
+                                       or os.getenv("NEXUS_ARK_START_TAILSCALE_SERVE") == "1"):
                     import shutil
                     if shutil.which("tailscale"):
                         print("  [API Gateway] Tailscale HTTPS Serve の自動設定を非同期で開始します...")
@@ -15286,20 +15372,28 @@ try:
             if allow_port_fallback
             else [base_port]
         )
+        import threading
+        from api.desktop_system_extras import set_legacy_gradio_port
+        open_browser = _should_open_local_browser()
         for host in launch_hosts:
             for port in port_candidates:
                 launch_kwargs["server_name"] = host
                 launch_kwargs["server_port"] = port
+                cancelled = threading.Event()
                 try:
                     print(f"--- [Launch] Gradio を http://{host}:{port} で起動します ---")
-                    print(f"--- [Open] ブラウザでは http://127.0.0.1:{port} を開いてください ---")
-                    print(f"OPEN_URL=http://127.0.0.1:{port}")
+                    set_legacy_gradio_port(port)
+                    print(f"  旧画面（Gradio）: http://127.0.0.1:{port}")
+                    print(f"OPEN_URL=http://127.0.0.1:{desktop_port}/desktop/" if desktop_port
+                          else f"OPEN_URL=http://127.0.0.1:{port}")
                     _start_update_trial_ready_monitor(port)
-                    _open_local_browser_later(port)
+                    if open_browser:
+                        _open_local_browser_later(port, desktop_port, cancelled)
                     queued_demo.launch(**launch_kwargs)
                     launched = True
                     break
                 except OSError as err:
+                    cancelled.set()
                     launch_error = err
                     if "Cannot find empty port" in str(err):
                         if allow_port_fallback:

@@ -2,12 +2,12 @@
  "signatures": [
   {
    "keyid": "eb0c396d6f011da52a28cd5366f90b087f6afc1c758c7e493201c8ffc43a60d4",
-   "sig": "32843daf1e715bc8fe8784d79708fb5578cdf077a97fa215a8337f656dd18ea7c68211067ae94d6b4b4293953bc44c7602ee5c7bbdace21e9737f1e20e25910b"
+   "sig": "e29aa7307475f3a8870611b15d34c412d7333bcb1e964c0f2f800d3bcad7c106b7cf28b5da5b46fbc5709ce3ee1e312ac4adf07f5559cda0c0cc60d57e6e9004"
   }
  ],
  "signed": {
   "_type": "targets",
-  "expires": "2027-10-21T16:25:26Z",
+  "expires": "2027-12-17T10:16:42Z",
   "spec_version": "1.0.31",
   "targets": {
    "LiteRuntime-win-x64-node-22.23.2+wrangler-4.118.0.tar.gz": {
@@ -29,6 +29,25 @@
     },
     "length": 92250393
    },
+   "LiteRuntime-win-x64-node-22.23.4+wrangler-4.149.0-compat-0.6.99.99.tar.gz": {
+    "custom": {
+     "binding": {
+      "artifact_digest": "8e0c479c8082d2fb2689df93a6ad31534b72f91945a70b5cce2e943451878ba0",
+      "id": "lite-wrangler",
+      "manifest_digest": "19b45af52f727f1f9e88d644a3885a33e30ec5dfa7e158eccc2a8ff419e58b93",
+      "node_version": "22.23.4",
+      "present": true,
+      "target_name": "LiteRuntime-win-x64-node-22.23.4+wrangler-4.149.0-compat-0.6.99.99.tar.gz",
+      "version": "node-22.23.4_wrangler-4.149.0",
+      "wrangler_version": "4.149.0"
+     },
+     "component": "lite-runtime"
+    },
+    "hashes": {
+     "sha256": "08e1fe94e8f7e40a08a8d316c044d21efc1b708074d7163ffcb6b655b47848e4"
+    },
+    "length": 91020746
+   },
    "LiteRuntime-win-x64-node-22.23.4+wrangler-4.149.0.tar.gz": {
     "custom": {
      "binding": {
@@ -49,6 +68,6 @@
     "length": 91020785
    }
   },
-  "version": 2
+  "version": 3
  }
 }

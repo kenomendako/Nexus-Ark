@@ -86,7 +86,7 @@ class ToolRegistry:
         self.MENU_EXCLUDED_CATEGORIES = {
             "custom": "幻覚呼び出しループ対策のフォールバック専用カテゴリ",
             "autonomy": "自律行動の足場ツール群。自律時は AUTONOMY_CORE 経由で既に配られており、メニュー掲載は冗長",
-            "developer": "プロジェクト読み取りツール。会話でユーザーに頼まれたときのみ使用し、大規模な読み込みは委任（agent_delegation）を推奨するため自律メニューには載せない",
+            "developer": "プロジェクト読み取りツール。通常の能力カタログと実行時の場面別許可を使う",
             "roblox": "Roblox操作。自律行動での自発使用はリスクが利益を上回るため会話経由のみ",
         }
         self.AUTONOMY_REQUIRED_TOOL_NAMES = {

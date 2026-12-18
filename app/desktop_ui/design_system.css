@@ -1,0 +1,1259 @@
+/*
+ * Nexus Ark 独自UI — 共通デザイン基盤（Phase 1）
+ * 案A（静かな書斎・ボタニカル）配色・枠線 ＋ すっきりゴシック見出し（--title-font）
+ * appearance.js によるカスタム配色・透明度・ライト/ダーク切替と完全互換。
+ */
+
+:root {
+  --title-font: var(--sans);
+  --line-strong: color-mix(in srgb, var(--ink) 24%, var(--bg));
+  --surface-hover: color-mix(in srgb, var(--ink) 6%, var(--panel));
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 11px;
+  --radius-pill: 999px;
+  --card-shadow: 0 1px 3px rgba(45, 52, 34, 0.06);
+  --focus-ring: 0 0 0 3px var(--olive-soft);
+  --danger: #a8423b;
+  --danger-hover: #8f352f;
+  --danger-soft: #f9e6e4;
+  --danger-line: #e2b4af;
+  --danger-ink: #ffffff;
+  --warning-bg: #fff8ec;
+  --warning-line: #e5cfaa;
+  --warning-ink: #7d623c;
+  --status-ok: #4a8f5e;
+  --status-warn: #b88435;
+}
+
+body[data-theme="dark"] {
+  --line-strong: color-mix(in srgb, var(--ink) 28%, var(--bg));
+  --surface-hover: color-mix(in srgb, var(--ink) 9%, var(--panel));
+  --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --danger: #e27871;
+  --danger-hover: #ed8b84;
+  --danger-soft: #3a2322;
+  --danger-line: #6b3b38;
+  --danger-ink: #1a1111;
+  --warning-bg: #322a1e;
+  --warning-line: #6b5839;
+  --warning-ink: #e5c78e;
+  --status-ok: #72ba84;
+  --status-warn: #d8a75a;
+}
+
+/* ==========================================================================
+   1. 見出し・タイポグラフィ（すっきりゴシック統一・--title-fontで切替可）
+   ========================================================================== */
+.page-heading h1,
+.settings-detail-header h2,
+.world-builder-heading h2,
+.room-management-heading h2,
+.dialog-heading h2,
+.user-guide-header h2,
+.drawer-heading h2,
+.animation-header h2,
+.item-management .settings-detail > h2 {
+  font-family: var(--title-font);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.settings-detail-header h2,
+.world-builder-heading h2,
+.room-management-heading h2 {
+  font-size: 21px;
+  line-height: 1.4;
+}
+
+.management-card h3,
+.settings-card h3,
+.world-builder-card h3 {
+  font-family: var(--title-font);
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+/* ==========================================================================
+   2. 統一ボタン体系（Primary / Secondary / Soft / Danger / Text-Ghost）
+   ========================================================================== */
+:is(.primary-button, .secondary-button, .soft-button, .danger-button):not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
+}
+
+/* Primary: 最も重要な保存・実行・送信操作 */
+.primary-button {
+  background: var(--primary-btn-bg, var(--olive));
+  color: var(--primary-btn-ink, #fcfcf7);
+  border: 1px solid var(--primary-btn-bg, var(--olive));
+  font-weight: 600;
+}
+body[data-theme="dark"] .primary-button {
+  color: var(--primary-btn-ink, #171d14);
+}
+.primary-button:hover:not(:disabled) {
+  filter: brightness(0.93);
+}
+
+/* Secondary: 標準の副操作（更新・編集・キャンセル・切替など） */
+.secondary-button {
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+}
+.secondary-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--olive);
+  filter: none;
+}
+.secondary-button[aria-pressed="true"] {
+  background: var(--nav-active-bg, #dbe6d1);
+  color: var(--nav-active-ink, var(--ink));
+  border-color: var(--olive);
+  font-weight: 600;
+}
+
+/* Soft: 補助強調操作（今すぐ実行・AI生成・プレビューなど） */
+.soft-button {
+  background: var(--olive-soft);
+  color: var(--olive);
+  border: 1px solid color-mix(in srgb, var(--olive) 26%, transparent);
+}
+.soft-button:hover:not(:disabled) {
+  border-color: var(--olive);
+  filter: brightness(0.97);
+}
+
+/* Danger: 削除・停止・取り消し・解除など慎重な操作 */
+.danger-button {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid var(--danger-line);
+}
+.danger-button:hover:not(:disabled) {
+  background: var(--danger);
+  color: var(--danger-ink);
+  border-color: var(--danger);
+  filter: none;
+}
+
+/* Text / Ghost: 戻る・読み直す・軽い補助リンク操作 */
+.text-button:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--olive);
+  text-decoration: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+/* PC幅ではモバイル用の「カテゴリへ戻る」ボタンを非表示に保つ */
+@media (min-width: 821px) {
+  .text-button.management-back,
+  .text-button#settings-categories-back,
+  .text-button#model-settings-back,
+  .text-button#api-keys-back,
+  .text-button#memory-context-back,
+  .text-button#conversation-voice-back,
+  #system-settings-detail .text-button.settings-category-back,
+  .text-button#item-management-categories {
+    display: none;
+  }
+}
+.text-button:hover:not(:disabled) {
+  background: var(--olive-soft);
+  text-decoration: none;
+  filter: none;
+}
+
+:is(.primary-button, .secondary-button, .soft-button, .danger-button, .text-button):disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  filter: none;
+}
+
+:is(.primary-button, .secondary-button, .soft-button, .danger-button, .text-button, .icon-button):focus-visible {
+  outline: 2px solid var(--olive);
+  outline-offset: 2px;
+}
+
+/* セーフティネット：万一クラス付け忘れのボタンがカード・フォーム・ダイアログ内に現れても「ただの文字」にしない */
+:is(
+  .management-card,
+  .settings-card,
+  .settings-editor,
+  .room-control-dialog, .location-panel,
+  .room-management-form,
+  .world-builder-card,
+  .item-management .settings-detail,
+  #recovery-confirmation
+) button:not([class]):not([hidden]):not([role="menuitem"]):not([data-tab]):not([data-page]):not([data-scope]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+:is(
+  .management-card,
+  .settings-card,
+  .settings-editor,
+  .room-control-dialog, .location-panel,
+  .room-management-form,
+  .world-builder-card,
+  .item-management .settings-detail,
+  #recovery-confirmation
+) button:not([class]):not([role="menuitem"]):not([data-tab]):not([data-page]):not([data-scope]):hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--olive);
+  filter: none;
+}
+:is(
+  .management-card,
+  .settings-card,
+  .settings-editor,
+  .room-control-dialog, .location-panel,
+  .room-management-form,
+  .world-builder-card,
+  .item-management .settings-detail,
+  #recovery-confirmation
+) button[type="submit"]:not([class]) {
+  background: var(--primary-btn-bg, var(--olive));
+  color: var(--primary-btn-ink, #fcfcf7);
+  border-color: var(--primary-btn-bg, var(--olive));
+  font-weight: 600;
+}
+body[data-theme="dark"] :is(
+  .management-card,
+  .settings-card,
+  .settings-editor,
+  .room-control-dialog, .location-panel,
+  .room-management-form,
+  .world-builder-card,
+  .item-management .settings-detail,
+  #recovery-confirmation
+) button[type="submit"]:not([class]) {
+  color: var(--primary-btn-ink, #171d14);
+}
+
+/* 送信ボタンの色変数フォールバック修正（--accent-ink未定義バグ解消） */
+.send-button {
+  color: var(--primary-btn-ink, #fffef5);
+}
+body[data-theme="dark"] .send-button {
+  color: var(--primary-btn-ink, #171d14);
+}
+
+/* ==========================================================================
+   3. フォーム入力欄・セレクト・テキストエリアの統一
+   ========================================================================== */
+:is(
+  .management-card,
+  .settings-card,
+  .settings-editor,
+  .room-control-dialog, .location-panel,
+  .item-management .settings-detail,
+  #user-guide
+) :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+  textarea,
+  select
+) {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--ink);
+  padding: 7px 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+:is(
+  .management-card,
+  .settings-card,
+  .settings-editor,
+  .room-control-dialog, .location-panel,
+  .item-management .settings-detail,
+  .world-builder-card,
+  .room-management-form,
+  #user-guide
+) :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+  textarea,
+  select
+):focus {
+  outline: none;
+  border-color: var(--olive);
+  box-shadow: var(--focus-ring);
+}
+@media (max-width: 820px) {
+  :is(.management-card, .settings-card, .room-control-dialog, .location-panel, .item-management .settings-detail) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]), textarea, select) {
+    font-size: 16px;
+  }
+}
+
+/* カードの繊細なシャドウと枠線 */
+.management-card,
+.settings-editor,
+.settings-card,
+.world-builder-card,
+.room-management-form {
+  border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
+}
+.management-card {
+  padding: 14px 16px;
+}
+
+/* アクション行の余白統一 */
+:is(.management-actions, .room-control-actions, .desktop-action-row):not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 8px;
+}
+
+/* ==========================================================================
+   4. セグメントタブ統一（ウォッチリスト・委任・アトリエ・設定スコープ等）
+   ========================================================================== */
+:is(.desktop-tabs, .autonomy-extra .watchlist-tabs, .desktop-atelier [data-tabs], .desktop-delegation [data-scope-tabs]) {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px;
+  margin-block: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
+}
+:is(.desktop-tabs, .autonomy-extra .watchlist-tabs, .desktop-atelier [data-tabs], .desktop-delegation [data-scope-tabs]) > button {
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+:is(.desktop-tabs, .autonomy-extra .watchlist-tabs, .desktop-atelier [data-tabs], .desktop-delegation [data-scope-tabs]) > button:hover:not([aria-pressed="true"]) {
+  color: var(--ink);
+  background: var(--surface-hover);
+  filter: none;
+}
+:is(.desktop-tabs, .autonomy-extra .watchlist-tabs, .desktop-atelier [data-tabs], .desktop-delegation [data-scope-tabs]) > button[aria-pressed="true"] {
+  background: var(--nav-active-bg, #dbe6d1);
+  color: var(--nav-active-ink, var(--ink));
+  font-weight: 600;
+}
+
+/* アトリエ一覧・委任タスク一覧のリストボタンを見やすいカード行に */
+.desktop-delegation [data-tasks] button,
+.desktop-atelier [data-items] button.desktop-list-item,
+.desktop-atelier [data-items] li > button:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  color: var(--ink);
+  text-align: start;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.desktop-delegation [data-tasks] button:hover,
+.desktop-atelier [data-items] button.desktop-list-item:hover,
+.desktop-atelier [data-items] li > button:first-child:hover {
+  background: var(--surface-hover);
+  border-color: var(--olive);
+  filter: none;
+}
+.desktop-delegation [data-tasks] button[aria-pressed="true"] {
+  background: var(--nav-active-bg, #dbe6d1);
+  color: var(--nav-active-ink, var(--ink));
+  border-color: var(--olive);
+  font-weight: 600;
+}
+
+/* アトリエのパンくず */
+.desktop-atelier [data-folders] button {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--olive);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.desktop-atelier [data-folders] button:hover {
+  background: var(--olive-soft);
+  filter: none;
+}
+
+/* ==========================================================================
+   5. 管理画面メニューの見出しグループ化＆ネスト解消
+   ========================================================================== */
+.settings-nav-group {
+  margin: 12px 10px 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+  letter-spacing: 0.03em;
+}
+.settings-nav-group:first-child {
+  margin-top: 2px;
+  padding-top: 2px;
+  border-top: 0;
+}
+.settings-categories > button {
+  padding: 9px 12px;
+  margin-bottom: 2px;
+  font-size: 13px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.settings-categories > button:hover:not([aria-current]):not(:disabled) {
+  background: var(--surface-hover);
+  filter: none;
+}
+
+/* 管理画面内でアイテム・クローゼットを開いたときの横タブ化を美しく */
+@media (min-width: 821px) {
+  .management-detail > #item-management-view > .settings-categories {
+    display: inline-flex;
+    flex-wrap: wrap;
+    width: max-content;
+    max-width: 100%;
+    padding: 3px;
+    margin-bottom: 14px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--sidebar);
+  }
+  .management-detail > #item-management-view > .settings-categories > button {
+    padding: 6px 14px;
+    margin: 0;
+    border-radius: var(--radius-sm);
+    font-size: 12.5px;
+  }
+}
+
+/* 管理画面内でワールド・ビルダーを開いたときの余白整理 */
+.management-detail > #world-builder-view {
+  padding: 4px 4px 24px;
+  height: auto;
+  overflow: visible;
+}
+
+/* ==========================================================================
+   6. 記録画面の新2ペイン構成（左：グループ別リスト / 右：本文・編集・検索）
+   ========================================================================== */
+#records-view {
+  display: grid;
+  grid-template-columns: 205px minmax(0, 1fr);
+  gap: 18px;
+  min-height: 0;
+  overflow: hidden;
+  flex: 1;
+}
+#records-view[hidden] {
+  display: none;
+}
+.records-nav {
+  overflow: auto;
+  padding: 8px 6px 18px 0;
+  border-right: 1px solid var(--line);
+  scrollbar-width: thin;
+}
+.records-nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 11px;
+  margin-bottom: 2px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  text-align: left;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.records-nav-item:hover:not([aria-current]) {
+  background: var(--surface-hover);
+  filter: none;
+}
+.records-nav-item[aria-current="page"] {
+  background: var(--nav-active-bg, #dbe6d1);
+  color: var(--nav-active-ink, var(--ink));
+  font-weight: 600;
+}
+.records-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+#records-view .records-toolbar {
+  padding: 6px 4px 8px;
+  margin-block-end: 6px;
+  border-bottom: 1px solid var(--line);
+}
+#records-view .record-controls {
+  gap: 6px;
+}
+#records-view .record-controls #record-kind-select {
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 13px;
+  font-weight: 550;
+  border-radius: var(--radius-md);
+}
+#records-view .records-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+#records-view .record-detail {
+  border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
+}
+@media (max-width: 820px) {
+  #records-view {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .records-nav {
+    display: none;
+  }
+}
+
+/* ==========================================================================
+   7. ヘッダー接続インジケーターのスッキリ化（接続済み時は小さな緑点ピル）
+   ========================================================================== */
+.g2-connection summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--panel);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.g2-connection summary::-webkit-details-marker {
+  display: none;
+}
+.g2-connection summary:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+.g2-connection summary::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-warn);
+  flex: none;
+}
+.g2-connection[data-state="connected"] summary::before {
+  background: var(--status-ok);
+}
+.g2-connection[data-state="connected"] summary > span:first-child {
+  display: none;
+}
+.g2-connection #connection-status {
+  margin-left: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.g2-connection[data-state="connected"] #connection-status {
+  color: var(--ink);
+}
+.g2-connection .connection-fields button {
+  text-decoration: none;
+  width: 100%;
+}
+@media (max-width: 820px) {
+  .main-header {
+    max-width: 100%;
+    gap: 4px;
+  }
+  .page-heading {
+    overflow: hidden;
+  }
+  .header-actions {
+    gap: 2px;
+  }
+  .main-header .text-button {
+    padding: 3px 5px;
+    font-size: 11px;
+    min-height: 28px;
+  }
+  .g2-connection summary {
+    padding: 3px 5px;
+    gap: 4px;
+  }
+  .g2-connection #connection-status {
+    max-width: 40px;
+  }
+}
+
+/* ==========================================================================
+   8. 会話入力「＋」メニューの役割別グループ見出し
+   ========================================================================== */
+.composer-tool-list {
+  min-width: 0;
+  padding: 8px;
+  gap: 4px;
+  border-radius: var(--radius-lg);
+}
+.composer-tool-group {
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--muted);
+  padding: 6px 8px 2px;
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.composer-tool-group:first-child {
+  margin-top: 0;
+  padding-top: 2px;
+  border-top: 0;
+}
+
+/* ==========================================================================
+   9. ルーム管理・ペルソナ設定・ガイド等の細かい整え
+   ========================================================================== */
+.room-management-tabs {
+  gap: 4px;
+}
+.room-management-tabs button:hover:not([aria-current]) {
+  color: var(--ink);
+  background: var(--surface-hover);
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  filter: none;
+}
+.room-management-actions button[type="submit"] {
+  background: var(--primary-btn-bg, var(--olive));
+  color: var(--primary-btn-ink, #fcfcf7);
+  border: 1px solid var(--primary-btn-bg, var(--olive));
+  border-radius: var(--radius-md);
+  padding: 8px 16px;
+}
+body[data-theme="dark"] .room-management-actions button[type="submit"] {
+  color: var(--primary-btn-ink, #171d14);
+}
+.world-builder-back {
+  padding: 5px 10px;
+  border-radius: var(--radius-md);
+}
+.world-builder-back:hover {
+  background: var(--olive-soft);
+  filter: none;
+}
+#guide-results button {
+  margin-bottom: 0;
+  border-radius: var(--radius-sm);
+}
+
+/* ==========================================================================
+   10. Phase 2: 思考ログ翻訳・音声バー・会話履歴検索
+   ========================================================================== */
+@media (max-width: 820px) {
+  .desktop-only-header-btn {
+    display: none;
+  }
+}
+
+.chat-thoughts {
+  margin: 4px 0 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.chat-thoughts > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink);
+  user-select: none;
+}
+.chat-thoughts-body {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+  color: var(--ink);
+}
+.chat-thoughts-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.chat-thoughts-translation {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.chat-thoughts-status {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.chat-thoughts-status:empty {
+  display: none;
+}
+
+.playback-controls:not([hidden]),
+.voice-recording-bar:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--olive-soft);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.voice-recording-bar:not([hidden]) {
+  background: var(--panel);
+  border-color: var(--olive);
+}
+
+.chat-search-bar:not([hidden]) {
+  display: grid;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.chat-search-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.chat-search-form input[type="search"] {
+  flex: 1 1 200px;
+  min-width: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--ink);
+  padding: 6px 10px;
+  font-size: 13px;
+}
+#chat-search-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+#chat-search-status:empty {
+  display: none;
+}
+.chat-search-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  max-height: 210px;
+  overflow: auto;
+}
+.chat-search-results li {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  font-size: 12.5px;
+}
+.chat-search-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.chat-search-excerpt {
+  margin: 0;
+  color: var(--ink);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.conversation-voice-local-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-top: 6px;
+}
+
+#conversation-voice-detail label:has(input[type="checkbox"]) {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+#conversation-voice-detail input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+#conversation-voice-detail #tts-local-params:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-top: 6px;
+}
+#conversation-voice-detail .tts-model-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  max-width: 440px;
+}
+#conversation-voice-detail #tts-models-status {
+  font-size: 12px;
+  color: var(--muted);
+}
+#conversation-voice-detail #tts-models-status:empty {
+  display: none;
+}
+
+/* ==========================================================================
+   11. Phase 2B: トークン数表示・過去添付再利用・ユーザー用画像生成
+   ========================================================================== */
+.chat-token-usage:not([hidden]) {
+  margin-top: 3px;
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.attachment-reattach-button {
+  position: relative;
+  z-index: 2;
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--ink);
+}
+.chat-attachment:not(.chat-file-attachment) .attachment-reattach-button {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  box-shadow: var(--shadow-sm);
+}
+
+#past-attachments-dialog,
+#user-image-gen-dialog {
+  width: min(580px, calc(100vw - 24px));
+  max-height: calc(100dvh - 28px);
+}
+.conversation-extras-dialog {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.conversation-extras-dialog :is(input, select, textarea, .settings-field, .settings-card) {
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.conversation-extras-dialog textarea {
+  width: 100%;
+  resize: vertical;
+}
+.conversation-extras-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.conversation-extras-header h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.conversation-extras-status {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.conversation-extras-status:empty {
+  display: none;
+}
+
+.past-attachment-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.past-attachment-item {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+.past-attachment-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--muted);
+}
+.past-attachment-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.past-attachment-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.past-attachment-info strong,
+.past-attachment-info small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.past-attachment-info strong {
+  font-size: 13px;
+}
+.past-attachment-info small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.user-image-gen-body {
+  display: grid;
+  gap: 10px;
+}
+.user-image-gen-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+}
+.user-image-helper-body {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.user-image-refs {
+  display: grid;
+  gap: 6px;
+}
+.user-image-scene-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.user-image-scene-check input {
+  width: auto;
+  margin: 0;
+}
+.user-image-ref-list:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.user-image-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--sidebar);
+  font-size: 12px;
+}
+.user-image-result:not([hidden]) {
+  display: grid;
+  gap: 8px;
+}
+.user-image-result img {
+  max-width: 100%;
+  max-height: 280px;
+  object-fit: contain;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--sidebar);
+}
+
+/* Phase 3A-1: タイマー・ルーム削除・ウォッチリストAI・リサーチ上限の補助スタイル */
+.timer-editor {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+.timer-editor label {
+  display: grid;
+  gap: 4px;
+}
+.alarm-tabs {
+  margin-bottom: 10px;
+}
+.timer-remaining {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--olive);
+}
+.alarm-disabled-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--sidebar);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.room-delete-danger {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--danger, #b42318) 38%, var(--line));
+  border-radius: var(--radius-md);
+}
+.room-delete-danger summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--danger, #b42318);
+}
+.watchlist-notify-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.watchlist-ai-candidates {
+  display: grid;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+.watchlist-ai-candidates label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  word-break: break-all;
+}
+.research-cap-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
+}
+.research-cap-bar label {
+  display: grid;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.research-cap-bar input[type="number"] {
+  width: 84px;
+}
+
+/* Phase 3A-2: プレイブック・ロール・委任詳細・アトリエ補助スタイル */
+.catalog-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+  margin: 8px 0 12px;
+  list-style: none;
+}
+.desktop-delegation-catalog [data-pane] form fieldset,
+.delegation-advanced,
+.desktop-atelier [data-workspace-form] fieldset {
+  display: grid;
+  gap: 8px;
+}
+.desktop-delegation-catalog [data-pane] form fieldset label,
+.desktop-atelier [data-workspace-form] fieldset label {
+  display: grid;
+  gap: 4px;
+}
+.desktop-atelier [data-workspace-form] fieldset label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.atelier-icon-details {
+  margin-top: 8px;
+}
+.atelier-icon-form {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+}
+.model-extras-root,
+.provider-extras-root {
+  display: grid;
+  gap: 16px;
+  margin-top: 16px;
+}
+.model-extras-root fieldset label:has(input[type="checkbox"]),
+.provider-extras-root fieldset label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.service-key-group h4,
+.api-usage-metrics + h4 {
+  margin: 12px 0 6px;
+  font-size: 0.95rem;
+}
+.api-usage-breakdown {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 0.92rem;
+}
+.integrations-settings-root,
+.system-extras-root {
+  display: grid;
+  gap: 16px;
+  margin-top: 16px;
+}
+.integrations-settings-root fieldset label:has(input[type="checkbox"]),
+.system-extras-root fieldset label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.model-extras-root fieldset label input[type="checkbox"],
+.provider-extras-root fieldset label input[type="checkbox"],
+.integrations-settings-root fieldset label input[type="checkbox"],
+.system-extras-root fieldset label input[type="checkbox"] {
+  width: auto;
+  flex: 0 0 auto;
+}
+/* チェック欄と説明を一つのタップ領域にし、長文も文頭に揃えて折り返す。 */
+:is(.room-write-fields, #settings-view, #management-view) label:has(> input:is([type="checkbox"], [type="radio"]):first-child) {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding-block: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+:is(.room-write-fields, #settings-view, #management-view) label > input:is([type="checkbox"], [type="radio"]):first-child {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: max(0px, calc(.75em - 9px)) 0 0;
+  accent-color: var(--olive);
+}
+.system-repair-report {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, rgba(0, 0, 0, 0.03));
+  white-space: pre-wrap;
+  font-size: 0.88rem;
+}
+#messages {
+  line-height: var(--chat-line-height, 1.6);
+}
+
+.header-actions > :is(.icon-button,.text-button),#update-history {
+  background:color-mix(in srgb,var(--panel) 86%,transparent);
+  border:1px solid var(--line);
+  border-radius:var(--radius-sm);
+  color:var(--ink);
+}
+.header-actions > :is(.icon-button,.text-button):is(:hover,:focus-visible,[aria-expanded=true]),
+#update-history:is(:hover,:focus-visible,[aria-busy=true]) {
+  background:color-mix(in srgb,var(--olive) 18%,var(--panel));
+  border-color:var(--olive);
+}
+
+.visual-panel-tabs {border-radius:999px;background:var(--line);}
+.visual-panel-tabs [role=tab] {color:var(--muted);border-radius:inherit;}
+.visual-panel-tabs [aria-selected=true] {background:var(--panel);color:var(--ink);box-shadow:0 1px 4px #0002;}
+.visual-panel-tabs [role=tab]:focus-visible {outline:2px solid currentColor;outline-offset:-2px;}

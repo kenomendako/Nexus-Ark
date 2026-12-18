@@ -1,15 +1,13 @@
 # claude_importer.py
 
 import ijson
-import json
 import os
 import traceback
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Any, List, Tuple
 
 import zipfile
 import tempfile
 import room_manager
-import constants
 
 def resolve_conversations_file_path(file_path: str) -> str:
     """
@@ -71,7 +69,7 @@ def get_claude_thread_list(file_path: str) -> List[Tuple[str, str]]:
     # 名前でソートして返す
     return sorted(threads, key=lambda x: x[0])
 
-def import_from_claude_export(file_path: str, conversation_uuids: Any, room_name: str, user_display_name: str) -> Optional[str]:
+def import_from_claude_export(file_path: str, conversation_uuids: Any, room_name: str, user_display_name: str, *, desktop: bool = False) -> Optional[str]:
     """
     Claudeのエクスポートファイルから指定された会話をインポートし、新しいルームを作成する。
     conversation_uuids: インポートする会話のUUID（単一文字列 または 文字列のリスト）
@@ -125,14 +123,7 @@ def import_from_claude_export(file_path: str, conversation_uuids: Any, room_name
             print(f"[Claude Importer] ERROR: No messages found in any of the specified conversations.")
             return None
 
-        # 3. ルームの骨格を作成
-        safe_folder_name = room_manager.generate_safe_folder_name(room_name)
-        if not room_manager.ensure_room_files(safe_folder_name):
-            print(f"[Claude Importer] ERROR: Failed to create room files for '{safe_folder_name}'.")
-            return None
-        print(f"--- [Claude Importer] Created room skeleton: {safe_folder_name} ---")
-        
-        # 4. ログ形式への変換
+        # 3. ログ形式への変換
         log_entries = []
         for message in all_messages:
             sender = message.get("sender")
@@ -145,42 +136,18 @@ def import_from_claude_export(file_path: str, conversation_uuids: Any, room_name
             # 今回はシンプルに結合する
             
             if sender == "human":
-                log_entries.append(f"## USER:user\n{text_content}")
+                log_entries.append(("user", text_content))
             elif sender == "assistant":
-                log_entries.append(f"## AGENT:{safe_folder_name}\n{text_content}")
+                log_entries.append(("agent", text_content))
 
-        # 5. ファイルへの書き込み
-        log_file_path = os.path.join(constants.ROOMS_DIR, safe_folder_name, "log.txt")
-        full_log_content = "\n\n".join(log_entries)
-        if full_log_content:
-            full_log_content += "\n\n"
-        with open(log_file_path, "w", encoding="utf-8") as f:
-            f.write(full_log_content)
-        print(f"--- [Claude Importer] Wrote {len(log_entries)} entries to log.txt ---")
-
-        # SystemPrompt.txt は空のままにする
-
-        # 6. room_config.json の更新
-        config_path = os.path.join(constants.ROOMS_DIR, safe_folder_name, "room_config.json")
-        with open(config_path, "r+", encoding="utf-8") as f:
-            config = json.load(f)
-            config["room_name"] = room_name
-            config["user_display_name"] = user_display_name if user_display_name else "ユーザー"
-            
-            desc_text = f"Claudeからインポートされた会話ログです。\nOriginal Name: {original_name}"
-            if len(target_ids) > 1:
-                desc_text += f" (+{len(target_ids)-1} threads)"
-            config["description"] = desc_text
-            
-            f.seek(0)
-            json.dump(config, f, indent=2, ensure_ascii=False)
-            f.truncate()
-        print(f"--- [Claude Importer] Updated room_config.json ---")
-
-        print(f"--- [Claude Importer] Successfully imported {len(target_ids)} conversations to room: {safe_folder_name} ---")
-        return safe_folder_name
+        description = f"Claudeからインポートされた会話ログです。\nOriginal Name: {original_name}"
+        if len(target_ids) > 1:
+            description += f" (+{len(target_ids)-1} threads)"
+        return room_manager.save_imported_room(room_name, user_display_name, description, log_entries, desktop=desktop)
 
     except Exception as e:
+        if desktop:
+            raise
         print(f"[Claude Importer] An unexpected error occurred during import: {e}")
         traceback.print_exc()
         return None

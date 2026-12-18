@@ -4,6 +4,7 @@ import asyncio
 import base64
 import datetime
 import hashlib
+import functools
 import json
 import logging
 import math
@@ -14,11 +15,12 @@ import tempfile
 import uuid
 from pathlib import Path
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 import filetype
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+import chat_latency
 import config_manager
 import constants
 import gemini_api
@@ -33,6 +35,7 @@ from agent.scenery_image_context import (
     get_scenery_image_context,
 )
 from api import capabilities as api_capabilities
+from api.chat_execution_log import parse_content as _parse_receipt_content
 from file_lock_utils import safe_json_read, safe_json_write, safe_text_read
 from api.schemas import (
     ApiCapabilitiesResponse,
@@ -48,6 +51,7 @@ from api.schemas import (
     ChatRegenerateRequest,
     ChatRequest,
     ChatResponse,
+    format_avatar_touch_context,
     EventNotificationSettingsRequest,
     EventNotificationSettingsResponse,
     EventRequest,
@@ -90,6 +94,23 @@ from tts_text_policy import prepare_tts_text_plan
 
 logger = logging.getLogger(__name__)
 _room_locks: Dict[str, threading.RLock] = {}
+_LAST_ROOM_TOKEN_USAGE: Dict[str, Dict[str, Any]] = {}
+_TOKEN_USAGE_LOCK = threading.Lock()
+
+
+def record_room_token_usage(room_id: str, usage: Dict[str, Any]) -> None:
+    if not room_id or not isinstance(usage, dict) or not usage:
+        return
+    entry = dict(usage)
+    if not entry.get("timestamp"):
+        entry["timestamp"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    with _TOKEN_USAGE_LOCK:
+        _LAST_ROOM_TOKEN_USAGE[room_id] = entry
+
+
+def get_room_last_token_usage(room_id: str) -> Dict[str, Any]:
+    with _TOKEN_USAGE_LOCK:
+        return dict(_LAST_ROOM_TOKEN_USAGE.get(room_id) or {})
 _ALLOWED_UPLOAD_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _ALLOWED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".mp4", ".webm", ".ogg"}
 _ALLOWED_TTS_EXTENSIONS = {".wav", ".mp3", ".m4a", ".mp4", ".ogg", ".pcm"}
@@ -595,6 +616,8 @@ def list_rooms() -> List[RoomSummary]:
                 display_name=config.get("room_name") or display_name or folder_name,
                 description=config.get("description", ""),
                 current_location=utils.get_current_location(folder_name) or "",
+                user_display_name=config.get("user_display_name") if isinstance(config.get("user_display_name"), str) else "",
+                agent_display_name=config.get("agent_display_name") if isinstance(config.get("agent_display_name"), str) else "",
             )
         )
     return rooms
@@ -741,7 +764,7 @@ def _persistent_emotion_status_from_catalog(entry: Dict[str, Any]) -> Persistent
     )
 
 
-def _read_persistent_emotion_status(room_id: str) -> tuple[bool, List[PersistentEmotionStatus]]:
+def _read_persistent_emotion_status(room_id: str, body_settings: dict) -> tuple[bool, List[PersistentEmotionStatus], Optional[dict]]:
     """感情カタログを自動修復なしで読み、公開項目だけに整形する。"""
     try:
         from motivation_manager import MotivationManager
@@ -749,42 +772,36 @@ def _read_persistent_emotion_status(room_id: str) -> tuple[bool, List[Persistent
         state_path = Path(constants.ROOMS_DIR) / room_id / "memory" / "internal_state.json"
         if state_path.exists():
             if not state_path.is_file() or state_path.stat().st_size == 0:
-                return False, []
+                return False, [], None
             state = safe_json_read(str(state_path), default={})
             if not isinstance(state, dict):
-                return False, []
+                return False, [], None
             drives = state.get("drives")
             if "drives" in state and not isinstance(drives, dict):
-                return False, []
+                return False, [], None
             if isinstance(drives, dict):
                 relatedness = drives.get("relatedness")
                 if "relatedness" in drives and not isinstance(relatedness, dict):
-                    return False, []
+                    return False, [], None
 
         catalog = MotivationManager(room_id, initialize=False).get_emotion_catalog()
         if not isinstance(catalog, list) or any(not isinstance(row, dict) for row in catalog):
-            return False, []
-        return True, [_persistent_emotion_status_from_catalog(row) for row in catalog]
+            return False, [], None
+        current = [_persistent_emotion_status_from_catalog(row) for row in catalog]
+        output = None
+        if body_settings["heartbeat_enabled"]:
+            from api.avatar_touch_feedback import effective_rows
+            from emotion_body_response import calculate_body_response
+            rows = [{**row, "presentation_status": view.presentation_status} for row, view in zip(catalog, current)]
+            response = calculate_body_response(effective_rows(room_id, rows, body_settings, "heartbeat_enabled"))
+            output = {key: response[key] for key in ("bpm_delta", "beat_multiplier")}
+        return True, current, output
     except Exception as exc:
         logger.warning("Failed to read persistent emotions for %s: %s", room_id, exc)
-        return False, []
+        return False, [], None
 
 
-def get_room_status(room_id: str) -> RoomStatus:
-    _require_room(room_id)
-    config = _read_room_config_for_status(room_id)
-    try:
-        snapshot, relatedness_level = _read_motivation_status_snapshot(room_id)
-    except Exception as exc:
-        logger.warning("Failed to read motivation snapshot for %s: %s", room_id, exc)
-        snapshot, relatedness_level = {}, 0.0
-
-    try:
-        active_goals_count = _read_active_plan_status(room_id)
-    except Exception as exc:
-        logger.warning("Failed to read action plan for %s: %s", room_id, exc)
-        active_goals_count = 0
-
+def _daily_arousal(room_id: str):
     today = datetime.datetime.now().strftime("%Y-%m-%d")
     arousal_sample_count: Optional[int] = None
     arousal_date: Optional[str] = None
@@ -806,7 +823,30 @@ def get_room_status(room_id: str) -> RoomStatus:
     except Exception as exc:
         logger.warning("Failed to read arousal summary for %s: %s", room_id, exc)
 
-    persistent_emotions_available, persistent_emotions = _read_persistent_emotion_status(room_id)
+    return arousal, arousal_sample_count, arousal_date
+
+
+def get_room_status(room_id: str) -> RoomStatus:
+    _require_room(room_id)
+    config = _read_room_config_for_status(room_id)
+    try:
+        snapshot, relatedness_level = _read_motivation_status_snapshot(room_id)
+    except Exception as exc:
+        logger.warning("Failed to read motivation snapshot for %s: %s", room_id, exc)
+        snapshot, relatedness_level = {}, 0.0
+
+    try:
+        active_goals_count = _read_active_plan_status(room_id)
+    except Exception as exc:
+        logger.warning("Failed to read action plan for %s: %s", room_id, exc)
+        active_goals_count = 0
+
+    arousal, arousal_sample_count, arousal_date = _daily_arousal(room_id)
+
+    from emotion_definition_manager import EmotionDefinitionManager
+    persistent_emotions_available, persistent_emotions, body_response = _read_persistent_emotion_status(
+        room_id, EmotionDefinitionManager.body_settings(config)
+    )
 
     profile_image_path = None
     candidate = Path(constants.ROOMS_DIR) / room_id / constants.PROFILE_IMAGE_FILENAME
@@ -829,6 +869,7 @@ def get_room_status(room_id: str) -> RoomStatus:
         arousal=float(arousal),
         persistent_emotions_available=persistent_emotions_available,
         persistent_emotions=persistent_emotions,
+        body_response=body_response,
         arousal_sample_count=arousal_sample_count,
         arousal_date=arousal_date,
         active_goals_count=active_goals_count,
@@ -857,6 +898,10 @@ _LOG_METADATA_PATTERN = re.compile(
 
 
 def _message_metadata_for_client(content: str, role: str) -> tuple[Optional[datetime.datetime], Optional[str]]:
+    receipt = _parse_receipt_content(content or "")
+    if receipt:
+        from api.chat_execution_log import GROUP_METADATA
+        content = receipt["metadata"].removesuffix(GROUP_METADATA)
     match = _LOG_METADATA_PATTERN.search(content or "")
     if not match:
         return None, None
@@ -879,10 +924,15 @@ def _message_id_for_client(raw_role: str, responder: str, content: str) -> str:
 
 
 def _message_content_for_client(content: str, role: str) -> str:
+    receipt = _parse_receipt_content(content or "")
+    if receipt:
+        from api.chat_execution_log import is_group_entry
+        body = receipt["body"]
+        return utils.clean_persona_text(body, infer_untagged_thoughts=False) if role == "agent" and is_group_entry(receipt) else body
     text = utils.remove_ai_timestamp(content or "")
     text = re.sub(r"\[(?:Generated Image|ファイル添付|VIEW_IMAGE):\s*[^\]]+?\]", "", text, flags=re.DOTALL)
     if role == "agent":
-        text = utils.clean_persona_text(text)
+        text = utils.clean_persona_text(text, infer_untagged_thoughts=False)
     else:
         text = re.sub(r"\n\n\d{4}-\d{2}-\d{2}\s+\([^)]+\)\s+\d{2}:\d{2}:\d{2}\s+\|.*$", "", text).strip()
     return text.strip()
@@ -893,7 +943,8 @@ def _message_thoughts_for_client(content: str, role: str, *, include_thoughts: b
     if not include_thoughts or role != "agent":
         return ""
 
-    text = utils.remove_ai_timestamp(content or "")
+    receipt = _parse_receipt_content(content or "")
+    text = utils.remove_ai_timestamp(receipt["body"] if receipt else content or "")
     text = re.sub(r"\[(?:Generated Image|ファイル添付|VIEW_IMAGE):\s*[^\]]+?\]", "", text, flags=re.DOTALL)
     thoughts = utils.extract_thoughts_from_text(text)
     if not thoughts:
@@ -904,11 +955,23 @@ def _message_thoughts_for_client(content: str, role: str, *, include_thoughts: b
 
 
 def _client_message_id_for_client(content: str) -> Optional[str]:
+    receipt = _parse_receipt_content(content or "")
+    if receipt:
+        if receipt.get("mutation", {}).get("origin") == "legacy":
+            return None
+        return receipt["request_id"]
     match = re.search(r"\|\s*client_message_id=([A-Za-z0-9_.:-]+)", content or "")
     return match.group(1) if match else None
 
 
 def _message_attachments_for_client(content: str) -> List[str]:
+    receipt = _parse_receipt_content(content or "")
+    if receipt:
+        # Strict receipts carry a room-relative immutable identity.  The room
+        # asset route resolves this relative path under the authenticated room;
+        # no arbitrary filesystem path is exposed to the browser.
+        return [item["path"] for item in receipt.get("attachments", [])
+                if isinstance(item, dict) and isinstance(item.get("path"), str)]
     paths: List[str] = []
     for match in re.finditer(r"\[(?:Generated Image|ファイル添付|VIEW_IMAGE):\s*([^\]]+?)\]", content or ""):
         path = match.group(1).strip()
@@ -930,7 +993,7 @@ def _find_chat_response_by_client_message_id(room_id: str, log_file: str, client
     if not client_message_id:
         return None
     try:
-        messages = utils.load_chat_log(log_file)
+        messages = utils.load_chat_log(log_file, include_deleted=True)
     except Exception as e:
         logger.warning("Failed to read chat log for duplicate client_message_id check (%s): %s", room_id, e)
         return None
@@ -939,7 +1002,17 @@ def _find_chat_response_by_client_message_id(room_id: str, log_file: str, client
     for index, msg in enumerate(messages):
         if str(msg.get("role", "")).upper() != "USER":
             continue
-        if _client_message_id_for_client(str(msg.get("content", ""))) == client_message_id:
+        content = str(msg.get("_receipt_content", msg.get("content", "")))
+        recorded_id = _client_message_id_for_client(content)
+        if not recorded_id and msg.get("_deleted"):
+            from api.chat_message_mutations import _legacy_api_metadata
+
+            receipt = _parse_receipt_content(content)
+            if receipt and receipt.get("mutation", {}).get("origin") == "legacy":
+                source = _legacy_api_metadata(receipt["metadata"])
+                if source and source["id"] == receipt["request_id"]:
+                    recorded_id = source["id"]
+        if recorded_id == client_message_id:
             user_index = index
 
     if user_index < 0:
@@ -948,13 +1021,13 @@ def _find_chat_response_by_client_message_id(room_id: str, log_file: str, client
     response_text = ""
     response_attachments: List[str] = []
     model_name = None
-    for msg in messages[user_index + 1:]:
+    for msg in ([] if messages[user_index].get("_deleted") else messages[user_index + 1:]):
         role = str(msg.get("role", "")).upper()
         if role == "USER":
             break
-        if role != "AGENT":
+        if role != "AGENT" or msg.get("_deleted"):
             continue
-        content = str(msg.get("content", ""))
+        content = str(msg.get("_receipt_content", msg.get("content", "")))
         response_text = _message_content_for_client(content, "agent")
         response_attachments = _message_attachments_for_client(content)
         model_match = re.search(r"\|\s*([A-Za-z0-9_.:/-]+)\s*$", content)
@@ -1008,10 +1081,12 @@ def get_recent_chat_history(
     client_messages: List[ChatHistoryMessage] = []
     pending_tool_attachments: List[str] = []
     for msg in raw_messages:
+        if msg.get("_deleted"):
+            continue
         raw_role = str(msg.get("role", "")).upper()
         responder = str(msg.get("responder", ""))
         role = _message_role_for_client(raw_role, responder)
-        raw_content = str(msg.get("content", ""))
+        raw_content = str(msg.get("_receipt_content", msg.get("content", "")))
         is_tool_result = role == "system" and (responder == "tool_result" or responder.startswith("tool_result:"))
         raw_marker = re.search(r"\[/?RAW_RESULT\b", raw_content)
         display_content = raw_content
@@ -1059,7 +1134,7 @@ def get_recent_chat_history(
                 message_id=_message_id_for_client(raw_role, responder, raw_content),
                 timestamp=_message_metadata_for_client(raw_content, role)[0],
                 model=_message_metadata_for_client(raw_content, role)[1],
-                client_message_id=_client_message_id_for_client(raw_content) if role == "user" else None,
+                client_message_id=_client_message_id_for_client(raw_content) if role == "user" or _parse_receipt_content(raw_content) else None,
                 attachments=attachments,
             )
         )
@@ -1077,6 +1152,27 @@ def get_recent_chat_history(
         )
 
     return ChatHistoryResponse(room_id=room_id, messages=client_messages[-limit:])
+
+
+def get_chat_history_page(
+    room_id: str,
+    *,
+    limit: int = 50,
+    before_cursor: Optional[str] = None,
+    after_cursor: Optional[str] = None,
+    include_thoughts: bool = False,
+):
+    """追加読込用履歴ページ。既存の最新履歴APIとは別契約で提供する。"""
+
+    from api.chat_history_pagination import get_history_page
+
+    return get_history_page(
+        room_id,
+        limit=limit,
+        before_cursor=before_cursor,
+        after_cursor=after_cursor,
+        include_thoughts=include_thoughts,
+    )
 
 
 def _build_agent_args_with_scenery_context(
@@ -1102,6 +1198,7 @@ def _build_agent_args_with_scenery_context(
         "debug_mode": False,
         "history_log_path": log_file,
         "user_prompt_parts": [*scenery_context.parts, request.message],
+        "project_read_owner_conversation": request._owner_project_read,
         "soul_vessel_room": room_id,
         "active_participants": [],
         "active_attachments": request.attachments,
@@ -1165,7 +1262,11 @@ def _visible_tool_result_for_client(msg: Any) -> Optional[tuple[str, str]]:
     return header, formatted.strip()
 
 
-def _extract_final_ai_response(results: List[Any]) -> tuple[str, Optional[str], List[str], List[tuple[str, str]]]:
+_MODEL_VIEW_TOOLS = frozenset({"examine_item", "consume_item", "consume_item_from_location", "view_past_image"})
+_MODEL_VIEW_MARKER = re.compile(r"\[VIEW_IMAGE:\s*([^\]\r\n]+?)\]")
+
+
+def _extract_final_ai_response(results: List[Any], *, desktop_item_context: bool = False) -> tuple[str, Optional[str], List[str], List[tuple[str, str]]]:
     final_text = ""
     captured_model_name = None
     attachments: List[str] = []
@@ -1183,7 +1284,13 @@ def _extract_final_ai_response(results: List[Any]) -> tuple[str, Optional[str], 
         current_turn_messages = messages[last_human_index + 1:] if last_human_index >= 0 else messages
         for msg in current_turn_messages:
             try:
-                for path in _message_attachments_for_client(utils.get_content_as_string(msg)):
+                body = utils.get_content_as_string(msg)
+                if (desktop_item_context and isinstance(msg, ToolMessage)
+                        and getattr(msg, "name", "") in _MODEL_VIEW_TOOLS):
+                    # このタグはagentに既存画像を見せるためにツールが返したもの。
+                    # 生成画像や明示添付のマーカーは通常の判定を通す。
+                    body = _MODEL_VIEW_MARKER.sub("", body)
+                for path in _message_attachments_for_client(body):
                     if path not in attachments:
                         attachments.append(path)
             except Exception:
@@ -1194,7 +1301,7 @@ def _extract_final_ai_response(results: List[Any]) -> tuple[str, Optional[str], 
                 # checkpointで繰り返される同じcallは1件にし、別callは同文でも残す。
                 visible_tool_results[header] = content
         ai_messages = [
-            msg for msg in messages
+            msg for msg in current_turn_messages
             if isinstance(msg, AIMessage) and utils.get_content_as_string(msg).strip()
         ]
         if ai_messages:
@@ -1202,7 +1309,7 @@ def _extract_final_ai_response(results: List[Any]) -> tuple[str, Optional[str], 
     return final_text, captured_model_name, attachments, list(visible_tool_results.items())
 
 
-def _reflect_response_metadata(room_id: str, response_text: str) -> None:
+def _reflect_response_metadata(room_id: str, response_text: str, *, strict: bool = False) -> None:
     persona_emotion_pattern = r'<persona_emotion\s+category=["\'](\w+)["\']\s+intensity=["\']([0-9.]+)["\']\s*/>'
     emotion_match = re.search(persona_emotion_pattern, response_text, re.IGNORECASE)
     if emotion_match:
@@ -1214,6 +1321,8 @@ def _reflect_response_metadata(room_id: str, response_text: str) -> None:
             mm._save_state()
         except Exception as e:
             logger.warning("Failed to reflect persona emotion for %s: %s", room_id, e)
+            if strict:
+                raise
 
     memory_trace_pattern = r'<memory_trace\s+id=["\']([^"\']+)["\']\s+resonance=["\']([0-9.]+)["\']\s*/>'
     trace_matches = re.findall(memory_trace_pattern, response_text, re.IGNORECASE)
@@ -1223,17 +1332,158 @@ def _reflect_response_metadata(room_id: str, response_text: str) -> None:
 
             manager = EpisodicMemoryManager(room_id)
             for episode_id, resonance_str in trace_matches:
-                manager.update_arousal(episode_id, float(resonance_str))
+                updated = manager.update_arousal(episode_id, float(resonance_str))
+                if strict and updated is False:
+                    raise RuntimeError("記憶の共鳴更新を確認できません。")
         except Exception as e:
             logger.warning("Failed to update memory arousal for %s: %s", room_id, e)
+            if strict:
+                raise
 
 
-def _run_chat(room_id: str, request: ChatRequest, *, skip_tool_execution: bool = False) -> ChatResponse:
+def _generate_chat_result(
+    room_id: str, request: ChatRequest, log_file: str, *,
+    skip_tool_execution: bool = False, avatar_recall_context: str | None = None,
+    group_context: tuple[str, list[str], str] | None = None,
+) -> dict:
+    """全frontの既存agent経路で生成し、保存と状態更新の前に結果を返す。"""
+    before = None
+    try:
+        from motivation_manager import MotivationManager
+        before = MotivationManager(room_id).get_state_snapshot()
+    except Exception:
+        pass
+    args, scenery = _build_agent_args_with_scenery_context(room_id, request, log_file, skip_tool_execution=skip_tool_execution)
+    if group_context:
+        host, participants, prompt = group_context
+        if room_id != host:
+            args.pop("project_read_owner_conversation", None)
+        args.update(room_to_respond=room_id, soul_vessel_room=host, active_participants=participants,
+                    user_prompt_parts=[prompt], force_user_prompt_parts=True,
+                    shared_location_name=utils.get_current_location(host))
+        scenery = None
+    if request.avatar_touches:
+        # 通常の入力にだけ添える補足。受領済みのUSER本文や履歴の表示には使わない。
+        context = format_avatar_touch_context(request.avatar_touches)
+        args["user_prompt_parts"] = [*args.get("user_prompt_parts", [request.message]), context]
+    if avatar_recall_context:
+        args["user_prompt_parts"] = [*args.get("user_prompt_parts", [request.message]), avatar_recall_context]
+    results = list(gemini_api.invoke_nexus_agent_stream(args))
+    for item in reversed(results):
+        if isinstance(item, tuple) and len(item) == 2 and item[0] == "values" and isinstance(item[1], dict):
+            usage = item[1].get("actual_token_usage")
+            if isinstance(usage, dict) and usage:
+                record_room_token_usage(room_id, usage)
+                break
+    full, model, attachments, tools = _extract_final_ai_response(
+        results, desktop_item_context=bool(request.recovery_context and request.source == "desktop_ui"),
+    )
+    return {"results": results, "scenery": scenery, "before": before, "full": full,
+            "cleaned": utils.remove_ai_timestamp(full).strip(),
+            "model": model or config_manager.get_current_global_model(), "attachments": attachments, "tools": tools}
+
+
+@chat_latency.timed("state")
+def _apply_chat_response_metadata(room_id: str, result: dict, *, strict: bool = False) -> None:
+    if _scenery_response_succeeded(result["results"], result["full"], result["attachments"]):
+        commit_scenery_image_context(room_id, result["scenery"])
+    if result["cleaned"]:
+        if strict:
+            _reflect_response_metadata(room_id, result["cleaned"], strict=True)
+        else:
+            _reflect_response_metadata(room_id, result["cleaned"])
+
+
+def _update_chat_motivation(room_id: str, result: dict, *, strict: bool = False) -> float:
+    arousal = 0.5
+    try:
+        from arousal_calculator import calculate_arousal
+        from motivation_manager import MotivationManager
+        import session_arousal_manager
+        mm = MotivationManager(room_id)
+        mm.update_last_interaction()
+        if result["before"] and result["cleaned"]:
+            arousal = float(calculate_arousal(result["before"], mm.get_state_snapshot()))
+            session_arousal_manager.add_arousal_score(room_id, arousal, time_str=datetime.datetime.now().strftime("%H:%M:%S"))
+    except Exception as exc:
+        logger.warning("Post chat metadata update failed for %s: %s", room_id, exc)
+        if strict:
+            raise
+    return arousal
+
+
+def get_chat_recovery_context(room_id: str) -> dict:
+    from api.chat_execution_service import recovery_context
+    return recovery_context(room_id)
+
+
+def get_chat_request_state(room_id: str, request_id: str, recovery_context: str) -> dict:
+    from api.chat_execution_service import request_state
+    return request_state(room_id, request_id, recovery_context)
+
+
+def resume_chat_request_projection(room_id: str, request_id: str, request, *, principal: str = "owner") -> dict:
+    from api.chat_execution_service import resume_projection
+    return resume_projection(room_id, request_id, request, principal=principal)
+
+
+
+def get_chat_recovery_summary(room_id, recovery_context, *, include_reply_card=False):
+    from api.chat_execution_service import recovery_summary
+    return recovery_summary(room_id, recovery_context, include_reply_card=include_reply_card)
+
+
+async def restart_chat_request_generation(room_id, request_id, request, *, principal="owner"):
+    from api.chat_execution_service import restart_generation
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, functools.partial(restart_generation, room_id, request_id, request, principal=principal))
+
+
+def continue_chat_after_request(room_id, request_id, request, *, principal="owner"):
+    from api.chat_execution_service import continue_after_request
+    return continue_after_request(room_id, request_id, request, principal=principal)
+
+
+def get_chat_message_edit_token(room_id: str, row: Mapping[str, Any], message: Any) -> str | None:
+    """履歴ページの可視発言へ編集・削除用CAS tokenを付与する。"""
+    from api.chat_message_mutations import get_edit_token
+    return get_edit_token(room_id, row, message)
+
+
+def edit_chat_message(room_id: str, entry_id: str, request, *, principal: str = "owner") -> dict:
+    from api.chat_message_mutations import edit_message
+    return edit_message(room_id, entry_id, request, principal=principal)
+
+
+def delete_chat_message(room_id: str, entry_id: str, request, *, principal: str = "owner") -> dict:
+    from api.chat_message_mutations import delete_message
+    return delete_message(room_id, entry_id, request, principal=principal)
+
+
+def regenerate_chat_message(room_id: str, entry_id: str, request, *, principal: str = "owner") -> dict:
+    from api.chat_message_regeneration import regenerate
+    return regenerate(room_id, entry_id, request, principal=principal)
+
+
+def read_chat_message_regeneration(room_id: str, entry_id: str, edit_token: str, action_id: str, *, principal: str = "owner") -> dict:
+    from api.chat_message_regeneration import read_result
+    return read_result(room_id, entry_id, edit_token, action_id, principal=principal)
+
+
+def read_chat_message_mutation(room_id: str, entry_id: str, edit_token: str, action_id: str, *, principal: str = "owner") -> dict:
+    from api.chat_message_mutations import read_mutation_result
+    return read_mutation_result(room_id, entry_id, edit_token, action_id, principal=principal)
+
+
+def _run_chat(room_id: str, request: ChatRequest, *, skip_tool_execution: bool = False, principal: str = "owner") -> ChatResponse:
     from api.lite_runtime_controls import lite_request_scope
 
     _require_room(room_id)
-    with _get_room_lock(room_id):
+    with chat_latency.turn(), chat_latency.timed_lock(_get_room_lock(room_id)):
         with lite_request_scope(room_id, request.client_message_id):
+            if request.recovery_context is not None:
+                from api.chat_execution_service import run_chat
+                return run_chat(room_id, request, principal=principal, skip_tool_execution=skip_tool_execution)
             return _run_chat_impl(room_id, request, skip_tool_execution=skip_tool_execution)
 
 
@@ -1268,33 +1518,19 @@ def _run_chat_impl(room_id: str, request: ChatRequest, *, skip_tool_execution: b
                 attachment_markers.append(f"[VIEW_IMAGE: {attachment_path}]")
         attachment_block = ("\n" + "\n".join(attachment_markers)) if attachment_markers else ""
         full_user_log_entry = f"{request.message}{attachment_block}\n\n{timestamp_text} | API:{source} | user_id={request.user_id}{client_id_suffix}"
-        utils.save_message_to_log(log_file, "## USER:user", full_user_log_entry)
+        with chat_latency.span("save_user"):
+            utils.save_message_to_log(log_file, "## USER:user", full_user_log_entry)
 
-        internal_state_before = None
-        try:
-            from motivation_manager import MotivationManager
-
-            internal_state_before = MotivationManager(room_id).get_state_snapshot()
-        except Exception:
-            internal_state_before = None
-
-        agent_args, scenery_context = _build_agent_args_with_scenery_context(
-            room_id,
-            request,
-            log_file,
-            skip_tool_execution=skip_tool_execution,
-        )
-        results = list(gemini_api.invoke_nexus_agent_stream(agent_args))
-        full_response, model_name, response_attachments, visible_tool_results = _extract_final_ai_response(results)
-        effective_model_name = model_name or config_manager.get_current_global_model()
+        generated = _generate_chat_result(room_id, request, log_file, skip_tool_execution=skip_tool_execution)
+        full_response = generated["full"]
+        effective_model_name = generated["model"]
+        response_attachments = generated["attachments"]
+        visible_tool_results = generated["tools"]
         for header, tool_result in visible_tool_results:
             utils.save_message_to_log(log_file, header, tool_result)
         cleaned_response = utils.remove_ai_timestamp(full_response).strip()
         if cleaned_response or response_attachments:
-            if _scenery_response_succeeded(results, full_response, response_attachments):
-                commit_scenery_image_context(room_id, scenery_context)
-            if cleaned_response:
-                _reflect_response_metadata(room_id, cleaned_response)
+            _apply_chat_response_metadata(room_id, generated)
             ai_timestamp = datetime.datetime.now().strftime("%Y-%m-%d (%a) %H:%M:%S")
             response_attachment_block = "\n".join(
                 f"[VIEW_IMAGE: {path}]" for path in response_attachments
@@ -1303,22 +1539,10 @@ def _run_chat_impl(room_id: str, request: ChatRequest, *, skip_tool_execution: b
             if response_attachment_block:
                 response_body = f"{response_body}\n{response_attachment_block}"
             content_to_log = f"{response_body}\n\n{ai_timestamp} | {utils.sanitize_model_name(effective_model_name)}"
-            utils.save_message_to_log(log_file, f"## AGENT:{room_id}", content_to_log)
+            with chat_latency.span("save_reply"):
+                utils.save_message_to_log(log_file, f"## AGENT:{room_id}", content_to_log)
 
-        arousal = 0.5
-        try:
-            from arousal_calculator import calculate_arousal
-            from motivation_manager import MotivationManager
-            import session_arousal_manager
-
-            mm = MotivationManager(room_id)
-            mm.update_last_interaction()
-            if internal_state_before and cleaned_response:
-                internal_state_after = mm.get_state_snapshot()
-                arousal = float(calculate_arousal(internal_state_before, internal_state_after))
-                session_arousal_manager.add_arousal_score(room_id, arousal, time_str=datetime.datetime.now().strftime("%H:%M:%S"))
-        except Exception as e:
-            logger.warning("Post chat metadata update failed for %s: %s", room_id, e)
+        arousal = _update_chat_motivation(room_id, generated)
 
     reply = utils.clean_persona_text(cleaned_response or full_response or "")
     if reply and source == "mobile_lite":
@@ -1341,9 +1565,9 @@ def _run_chat_impl(room_id: str, request: ChatRequest, *, skip_tool_execution: b
     )
 
 
-async def chat(room_id: str, request: ChatRequest) -> ChatResponse:
+async def chat(room_id: str, request: ChatRequest, *, principal: str = "owner") -> ChatResponse:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, _run_chat, room_id, request)
+    return await loop.run_in_executor(None, functools.partial(_run_chat, room_id, request, principal=principal))
 
 
 def _run_regenerate(room_id: str, request: ChatRegenerateRequest) -> ChatResponse:
@@ -1354,6 +1578,9 @@ def _run_regenerate(room_id: str, request: ChatRegenerateRequest) -> ChatRespons
     log_file, _, _, _, _, _, _ = room_manager.get_room_files_paths(room_id)
     if not log_file:
         raise ValueError(f"Room log path is not available: {room_id}")
+
+    from chat_log_compat import assert_room_rewrite_allowed
+    assert_room_rewrite_allowed(Path(constants.ROOMS_DIR) / room_id)
 
     with _get_room_lock(room_id):
         messages = utils.load_chat_log(log_file)
@@ -1407,32 +1634,147 @@ async def regenerate_chat(room_id: str, request: ChatRegenerateRequest) -> ChatR
     return await loop.run_in_executor(None, _run_regenerate, room_id, request)
 
 
-async def save_upload(room_id: str, filename: str, content_type: str, data: bytes) -> UploadResponse:
+async def save_static_chat_upload(room_id: str, filename: str, data: bytes) -> UploadResponse:
+    """静止画送信用の事前検証。同じbytesのアップロード再試行は同じ素材へ戻す。"""
+    from api.appearance_images import _inspect_image
+    from file_lock_utils import get_file_lock, _fsync_parent_directory
+
+    _require_room(room_id)
+    if not data or len(data) > _MAX_UPLOAD_BYTES:
+        raise ValueError("静止画は空でない8MiB以下の画像にしてください。")
+    try:
+        verified = _inspect_image(data, Path(filename))
+    except Exception as exc:
+        raise ValueError("PNG・JPEG・WebPの静止画だけ送信できます。") from exc
+    root = (Path(constants.ROOMS_DIR) / room_id).resolve()
+    folder = root / "attachments" / "api_uploads"
+    if not folder.resolve().is_relative_to(root):
+        raise ValueError("添付の保存先がルーム外を指しています。")
+    folder.mkdir(parents=True, exist_ok=True)
+    if not folder.resolve().is_relative_to(root):
+        raise ValueError("添付の保存先がルーム外を指しています。")
+    suffix = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[verified.media_type]
+    path = folder / ("static_" + hashlib.sha256(data).hexdigest() + suffix)
+    with get_file_lock(str(path)):
+        if path.is_symlink():
+            raise ValueError("添付の保存先を確認できません。")
+        if path.exists():
+            if path.read_bytes() != data:
+                raise ValueError("既存画像の内容が保存時から変更されています。")
+        else:
+            fd, temporary = tempfile.mkstemp(dir=folder, prefix=".chat-image-")
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, path)
+                _fsync_parent_directory(path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+    return UploadResponse(attachment_id=str(path), filename=Path(filename).name,
+                          mime_type=verified.media_type, size=len(data))
+
+
+def _save_upload_sync(room_id: str, filename: str, content_type: str, data: bytes, *, chat_attachment: bool = False) -> UploadResponse:
+    """Store a room attachment synchronously using the legacy multimedia allowlist."""
+    from api.chat_attachment_limits import MAX_USER_ATTACHMENT_BYTES
+    from api.chat_execution_service import attachment_media_type, _verify_attachment_bytes
+    from file_lock_utils import get_file_lock, _fsync_parent_directory
+
     _require_room(room_id)
     if not data:
         raise ValueError("file is empty")
-    if len(data) > _MAX_UPLOAD_BYTES:
-        raise ValueError("file is too large")
+    if len(data) > (MAX_USER_ATTACHMENT_BYTES if chat_attachment else _MAX_UPLOAD_BYTES):
+        raise ValueError("添付は1ファイル20MiBまでです。" if chat_attachment else "file is too large")
 
     original_name = Path(filename or "upload").name
-    suffix = Path(original_name).suffix.lower()
-    if suffix not in _ALLOWED_UPLOAD_EXTENSIONS:
-        raise ValueError("only image uploads are supported")
-    if content_type and not content_type.startswith("image/"):
-        raise ValueError("only image uploads are supported")
-
+    if not chat_attachment:
+        # 既存Lite/アイテム経路の画像アップロード契約を保つ。
+        suffix = Path(original_name).suffix.lower()
+        if suffix not in _ALLOWED_UPLOAD_EXTENSIONS:
+            raise ValueError("only image uploads are supported")
+        if content_type and not content_type.startswith("image/"):
+            raise ValueError("only image uploads are supported")
+        upload_dir = Path(constants.ROOMS_DIR) / room_id / "attachments" / "api_uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(original_name).stem).strip("._") or "image"
+        saved_path = upload_dir / f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}_{safe_name}{suffix}"
+        saved_path.write_bytes(data)
+        return UploadResponse(attachment_id=str(saved_path), filename=original_name,
+                              mime_type=content_type or "application/octet-stream", size=len(data))
+    media_type = attachment_media_type(original_name)
     upload_dir = Path(constants.ROOMS_DIR) / room_id / "attachments" / "api_uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(original_name).stem).strip("._") or "image"
-    saved_path = upload_dir / f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}_{safe_name}{suffix}"
-    saved_path.write_bytes(data)
+    root = (Path(constants.ROOMS_DIR) / room_id).resolve()
+    if not upload_dir.resolve().is_relative_to(root):
+        raise ValueError("添付の保存先がルーム外を指しています。")
+    chat_dir = upload_dir / "chat_attachments"
+    if not chat_dir.resolve(strict=False).is_relative_to(root):
+        raise ValueError("添付の保存先がルーム外を指しています。")
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    raw_stem = Path(original_name).stem
+    unsafe_name_chars = ["/", chr(92), "<", ">", ":", chr(34), "|", "?", "*"]
+    safe_name = "".join("_" if (char in unsafe_name_chars or not char.isprintable()) else char
+                       for char in raw_stem).strip(" .") or "attachment"
+    if safe_name.upper() in {"CON", "PRN", "AUX", "NUL"}:
+        safe_name = "_" + safe_name
+    suffix = Path(original_name).suffix.lower() or ".bin"
+    digest = hashlib.sha256(data).hexdigest()
+    digest_dir = chat_dir / digest
+    if not digest_dir.resolve(strict=False).is_relative_to(root):
+        raise ValueError("添付の保存先がルーム外を指しています。")
+    digest_dir.mkdir(parents=True, exist_ok=True)
+    saved_path = digest_dir / f"{safe_name}{suffix}"
+    temporary_path = None
+    # 送信応答を失った再試行でも同一bytesは同じ実体へ戻す。digest単位で
+    # 探索と作成を同じlockに入れ、並行タブの二重保存を防ぐ。
+    with get_file_lock(str(digest_dir / ".directory")):
+        existing = next(
+            (candidate for candidate in digest_dir.iterdir()
+             if candidate.is_file() and not candidate.name.startswith(".")),
+            None,
+        )
+        if existing is not None:
+            try:
+                existing_type = attachment_media_type(existing)
+            except ValueError:
+                existing_type = ""
+            if existing_type != media_type:
+                raise ValueError("同じ内容の添付を別形式として再利用できません。")
+            return UploadResponse(attachment_id=str(existing), filename=original_name,
+                                  mime_type=media_type, size=len(data))
+        fd, temporary = tempfile.mkstemp(dir=digest_dir, prefix=".chat-attachment-")
+        temporary_path = Path(temporary)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # 実体検証は一時ファイルを対象にしてから公開名へ移す。
+            _verify_attachment_bytes(temporary_path, media_type)
+            if saved_path.is_symlink():
+                raise ValueError("添付の保存先を確認できません。")
+            os.replace(temporary_path, saved_path)
+            _fsync_parent_directory(saved_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     return UploadResponse(
         attachment_id=str(saved_path),
         filename=original_name,
-        mime_type=content_type or "application/octet-stream",
+        mime_type=media_type,
         size=len(data),
     )
+
+
+async def save_upload(room_id: str, filename: str, content_type: str, data: bytes, *, chat_attachment: bool = False) -> UploadResponse:
+    """Store a room attachment using the legacy multimedia allowlist.
+
+    The returned ID is an absolute server-side path for compatibility with the
+    existing desktop adapter. Receipts/history expose only the room-relative path.
+    """
+    return _save_upload_sync(room_id, filename, content_type, data, chat_attachment=chat_attachment)
 
 
 def _cleanup_cached_audio(audio_dir: Path, suffix: str) -> None:
@@ -1540,7 +1882,11 @@ def _resolve_tts_settings(room_id: str) -> Dict[str, Any]:
     provider = config_manager.tts_provider_key_from_display(effective_settings.get("tts_provider", "gemini"))
     model = (effective_settings.get("tts_model") or "").strip()
     provider_models = config_manager.get_tts_model_choices(provider)
-    if provider_models and model not in provider_models:
+    if (
+        provider not in {"gemini", "openai_compatible", "aivisspeech", "voicevox", "coeiroink"}
+        and provider_models
+        and model not in provider_models
+    ):
         model = provider_models[0]
     voice_source = effective_settings.get("tts_voice") or effective_settings.get("voice_id", "iapetus")
     if provider != "gemini" and voice_source in config_manager.SUPPORTED_VOICES:
@@ -1570,7 +1916,10 @@ def _resolve_tts_settings(room_id: str) -> Dict[str, Any]:
         model = model or "gpt-4o-mini-tts"
         response_format = response_format or "mp3"
     elif provider == "openai_compatible":
-        openai_setting = config_manager.get_active_openai_setting()
+        profile_name = (effective_settings.get("tts_profile_name") or "").strip()
+        openai_setting = (
+            config_manager.get_openai_setting_by_name(profile_name) if profile_name else None
+        ) or config_manager.get_active_openai_setting()
         if openai_setting:
             api_key = openai_setting.get("api_key")
             base_url = openai_setting.get("base_url") or None
@@ -1587,7 +1936,7 @@ def _resolve_tts_settings(room_id: str) -> Dict[str, Any]:
         model = model or (config_manager.get_tts_model_choices(provider)[0] if config_manager.get_tts_model_choices(provider) else "")
         response_format = "wav"
 
-    return {
+    resolved = {
         "provider": provider,
         "model": model,
         "voice_id": voice_id,
@@ -1598,6 +1947,12 @@ def _resolve_tts_settings(room_id: str) -> Dict[str, Any]:
         "response_format": response_format,
         "extra_body": extra_body,
     }
+    if provider in {"aivisspeech", "voicevox", "coeiroink"}:
+        resolved["speedScale"] = float(effective_settings.get("tts_voice_speed", 1.0) or 1.0)
+        resolved["pitchScale"] = float(effective_settings.get("tts_voice_pitch", 0.0) or 0.0)
+        resolved["intonationScale"] = float(effective_settings.get("tts_voice_intonation", 1.0) or 1.0)
+        resolved["volumeScale"] = float(effective_settings.get("tts_voice_volume", 1.0) or 1.0)
+    return resolved
 
 
 def _synthesize_speech_sync(room_id: str, request: TtsRequest) -> TtsResponse:
@@ -1665,11 +2020,44 @@ def resolve_asset_path(path: str) -> Path:
     return requested
 
 
-def resolve_room_asset_path(room_id: str, path: str) -> Path:
+def resolve_room_asset_path(room_id: str, path: str, *, allow_chat_files: bool = False) -> Path:
     _require_room(room_id)
-    requested = resolve_asset_path(path)
-    resolved = requested.resolve()
     room_root = (Path(constants.ROOMS_DIR) / room_id).resolve()
+    raw = Path(path or "").expanduser()
+    # 正式receiptはroom相対、既存Lite/生成画像はproject相対または絶対path。
+    # project相対は、このroom内へ解決される場合だけ旧解釈を維持する。
+    project_path = raw.resolve()
+    requested = raw if raw.is_absolute() or project_path.is_relative_to(room_root) else room_root / raw
+    if allow_chat_files:
+        resolved_candidate = requested.resolve(strict=False)
+        try:
+            resolved_candidate.relative_to(room_root)
+        except ValueError as exc:
+            raise ValueError("asset does not belong to this room") from exc
+        attachments_root = (room_root / "attachments").resolve()
+        try:
+            resolved_candidate.relative_to(attachments_root)
+        except ValueError:
+            pass
+        else:
+            # 旧本体の添付（画像・音声・動画・PDF・テキスト系）は、
+            # ルーム境界と実体を確認したうえで開く/ダウンロードできる。
+            from api.chat_execution_service import attachment_metadata
+            try:
+                attachment_metadata(resolved_candidate)
+            except (OSError, ValueError) as attachment_error:
+                # 既存の大きな画像・生成画像は旧画像resolverのサイズ契約を維持する。
+                try:
+                    legacy_image = resolve_asset_path(str(requested))
+                except ValueError:
+                    raise ValueError("attachment not found or unsupported") from attachment_error
+                if not legacy_image.resolve().is_relative_to(room_root):
+                    raise ValueError("asset does not belong to this room")
+                return legacy_image
+            return requested
+
+    requested = resolve_asset_path(str(requested))
+    resolved = requested.resolve()
     try:
         resolved.relative_to(room_root)
     except ValueError as exc:
@@ -1888,7 +2276,7 @@ def _handle_event_notification(room_id: str, request: EventRequest, log_file: st
     return status, f"通知送信に失敗しました: {detail}"
 
 
-def search_memory(room_id: str, query: str, limit: int = 5) -> MemorySearchResponse:
+def search_memory(room_id: str, query: str, limit: int = 5, *, include_scores: bool = False) -> MemorySearchResponse:
     _require_room(room_id)
     results: List[Dict[str, Any]] = []
     api_key_name = config_manager.get_effective_settings(room_id).get("api_key_name") or config_manager.initial_api_key_name_global
@@ -1897,7 +2285,8 @@ def search_memory(room_id: str, query: str, limit: int = 5) -> MemorySearchRespo
         from rag_manager import RAGManager
 
         manager = RAGManager(room_id, api_key)
-        for doc in manager.search(query, k=max(1, min(limit, 20)), scope="memory")[:limit]:
+        options = {"include_scores": True} if include_scores else {}
+        for doc in manager.search(query, k=max(1, min(limit, 20)), scope="memory", **options)[:limit]:
             results.append(
                 {
                     "type": doc.metadata.get("source_type", doc.metadata.get("type", "rag")),
@@ -1998,6 +2387,12 @@ def get_letter(room_id: str, letter_id: str, *, mark_read: bool = True) -> Lette
         created_at=letter.get("created_at", ""),
         read_at=letter.get("read_at"),
     )
+
+
+def delete_letter(room_id: str, letter_id: str) -> None:
+    _require_room(room_id)
+    if letterbox_manager.delete_letter(room_id, letter_id) is None:
+        raise ValueError("手紙が見つかりません。")
 
 
 def get_note(room_id: str, note_type: str, *, headings_only: bool = False, heading: str = "") -> NoteResponse:
@@ -2405,6 +2800,20 @@ def create_calendar_event(room_id: str, request: CalendarEventCreateRequest) -> 
     )
 
 
+def twitter_draft_transaction():
+    from twitter_manager import drafts_lock
+
+    return drafts_lock
+
+
+def _serialize_twitter_drafts(func):
+    @functools.wraps(func)
+    def locked(*args, **kwargs):
+        with twitter_draft_transaction():
+            return func(*args, **kwargs)
+    return locked
+
+
 def _twitter_manager():
     from twitter_manager import twitter_manager
 
@@ -2419,6 +2828,7 @@ def _find_room_twitter_draft(manager: Any, room_id: str, draft_id: str) -> Dict[
     raise ValueError("Twitter draft not found for this room")
 
 
+@_serialize_twitter_drafts
 def list_twitter_drafts(room_id: str) -> TwitterDraftListResponse:
     _require_room(room_id)
     manager = _twitter_manager()
@@ -2446,6 +2856,7 @@ def list_twitter_drafts(room_id: str) -> TwitterDraftListResponse:
     return TwitterDraftListResponse(room_id=room_id, drafts=drafts)
 
 
+@_serialize_twitter_drafts
 def approve_twitter_draft(room_id: str, draft_id: str, request: TwitterDraftActionRequest) -> TwitterDraftActionResponse:
     _require_room(room_id)
     manager = _twitter_manager()
@@ -2461,15 +2872,20 @@ def approve_twitter_draft(room_id: str, draft_id: str, request: TwitterDraftActi
     reply_to_url = request.reply_to_url if request.reply_to_url is not None else draft.get("reply_to_url")
     if not manager.approve_tweet(draft_id, content, reply_to_url, media_paths):
         raise ValueError("Failed to approve Twitter draft")
-    result = manager.execute_post(draft_id, room_name=room_id)
+    try:
+        result = manager.execute_post(draft_id, room_name=room_id)
+    except Exception:
+        logger.warning("Twitter posting failed.")
+        result = {"success": False}
     if result.get("success"):
         return TwitterDraftActionResponse(
             status="posted",
             detail="Twitter下書きを承認して投稿しました。",
             posted=True,
-            post_url=result.get("post_url") or None,
+            post_url=result.get("post_url") or result.get("url") or None,
         )
-    manager.move_back_to_drafts(draft_id)
+    if not manager.move_back_to_drafts(draft_id):
+        raise ValueError("Twitterの投稿に失敗し、下書きへ戻せませんでした。投稿履歴を確認してください。")
     return TwitterDraftActionResponse(
         status="failed",
         detail="Twitter下書きは承認されましたが、投稿に失敗したため下書きへ戻しました。",
@@ -2478,6 +2894,7 @@ def approve_twitter_draft(room_id: str, draft_id: str, request: TwitterDraftActi
     )
 
 
+@_serialize_twitter_drafts
 def reject_twitter_draft(room_id: str, draft_id: str) -> TwitterDraftActionResponse:
     _require_room(room_id)
     manager = _twitter_manager()
@@ -2507,6 +2924,39 @@ def list_locations(room_id: str) -> LocationListResponse:
     )
 
 
+def get_current_scenery(room_id: str) -> dict:
+    """Read the effective location and its saved description without generating scenery."""
+    from api.lite_runtime_controls import get_temporary_location
+
+    temporary = get_temporary_location(room_id)
+    if temporary.active:
+        return {
+            "room_id": room_id,
+            "location_name": temporary.location_name or "一時的な現在地",
+            "source": "temporary",
+            "text": temporary.scenery_text,
+        }
+
+    name = utils.get_current_location(room_id) or ""
+    text = ""
+    if name:
+        path = room_manager.get_world_settings_path(room_id)
+        world = utils.parse_world_file(path) if path else {}
+        for area, locations in world.items():
+            if str(area).startswith("__") or not isinstance(locations, dict) or name not in locations:
+                continue
+            label = f"[{area}] {name}"
+            candidates = (
+                entry for entry in utils.load_scenery_cache(room_id).values()
+                if isinstance(entry, dict) and entry.get("location_name") in (name, label)
+                and isinstance(entry.get("scenery_text"), str) and entry["scenery_text"].strip()
+            )
+            latest = max(candidates, key=lambda entry: str(entry.get("timestamp", "")), default=None)
+            text = latest["scenery_text"] if latest else locations[name]
+            break
+    return {"room_id": room_id, "location_name": name, "source": "virtual", "text": text}
+
+
 def set_location(room_id: str, request: LocationSetRequest) -> LocationSetResponse:
     _require_room(room_id)
     available = list_locations(room_id)
@@ -2532,6 +2982,7 @@ def _autonomy_status(room_id: str, status: str | None = None) -> AutonomyStatusR
     payload = {
         "room_id": room_id,
         "enabled": enabled,
+        "allow_schedule_tool": bool(settings.get("allow_schedule_tool", True)),
         "inactivity_minutes": int(settings.get("inactivity_minutes", 120) or 120),
         "schedule_cooldown_minutes": int(settings.get("schedule_cooldown_minutes", 60) or 60),
         "quiet_hours_start": str(settings.get("quiet_hours_start", "00:00") or "00:00"),

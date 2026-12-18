@@ -21,6 +21,9 @@ dependencies = [
     "google-auth-oauthlib>=1.0.0",
     "google-api-python-client>=2.0.0",
     "pillow",
+    # --- Avatar Cutout / 2.5D Depth / Local eye detection ---
+    "onnxruntime",
+    "scipy",
     # --- アトリエPWAのスマホ用QRコード生成（純Python・依存ゼロ） ---
     "segno",
     # --- RAG (Knowledge Base) Feature ---

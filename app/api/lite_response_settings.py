@@ -362,10 +362,9 @@ def _mutate_room(
     room_id = lite_features._require_room(room_id)
     lite_features._ensure_main_mutation_allowed(room_id)
     expected_revision = _validate_base_revision(base_revision)
-    # 既存room保存と同じroom→config順。共通設定の保存も版比較から
-    # room保存完了まで排他し、比較直後の共通変更を取りこぼさない。
-    with room_manager.room_config_write_guard(room_id), locked_file(
-        constants.CONFIG_FILE, timeout=config_manager.CONFIG_LOCK_TIMEOUT,
+    # Gemini接続・独自UIと同じ共通→room順。比較から保存完了まで両方を排他する。
+    with locked_file(constants.CONFIG_FILE, timeout=config_manager.CONFIG_LOCK_TIMEOUT), (
+        room_manager.room_config_write_guard(room_id)
     ):
         room_config = _read_room_config(room_id)
         current = _build_response(room_id, room_config)

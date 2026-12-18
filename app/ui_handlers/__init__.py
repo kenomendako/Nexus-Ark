@@ -55,9 +55,7 @@ import socket
 from pathlib import Path
 import textwrap
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
-from tools.image_tools import generate_image as generate_image_tool_func
 import pytz
-import ijson
 import time
 import rag_manager
 import utils
@@ -247,12 +245,23 @@ except ImportError:
     discord_manager = None
 from tools import gemini_importer, timer_tools, memory_tools
 from utils import _overwrite_log_file
+from chat_log_compat import LegacyChatWriteBlocked, assert_room_rewrite_allowed, assert_text_rewrite_allowed
+
+
+def _allow_legacy_chat_rewrite(room_name):
+    try:
+        assert_room_rewrite_allowed(os.path.join(constants.ROOMS_DIR, room_name))
+        return True
+    except LegacyChatWriteBlocked as exc:
+        gr.Warning(str(exc))
+        return False
+
 from agent.scenery_manager import generate_scenery_context
 from room_manager import get_room_files_paths, get_world_settings_path
 from memory_manager import load_memory_data_safe, save_memory_data
 from episodic_memory_manager import EpisodicMemoryManager
 from motivation_manager import MotivationManager
-from update_manager import UpdateManager, inspect_update_host_status
+from update_manager import UPDATE_OPERATION_LOCK, UpdateManager, inspect_update_host_status
 from .app_updates import (
     handle_app_update_host_check,
     handle_app_update_host_migration,
@@ -1086,7 +1095,14 @@ def handle_save_room_nested_setting_delta(
         if not _resolve_room_setting_save(room_name, (room_name, "nested", parent_key, child_key), value, is_switching_room):
             return gr.update()
 
-        result = room_manager.update_room_override_nested(room_name, parent_key, {child_key: value})
+        updates = {child_key: value}
+        if (parent_key, child_key) == ("openai_settings", "profile"):
+            profile = config_manager.get_openai_setting_by_name(value) if value else {}
+            if value and (not profile or not profile.get("base_url")):
+                raise ValueError("登録済みのOpenAI互換接続先を確認してください。")
+            updates = config_manager.room_openai_profile_patch(value or "")
+            updates["model"] = profile.get("default_model") or ""
+        result = room_manager.update_room_override_nested(room_name, parent_key, updates)
         status = _settings_status_message(room_name, label, result)
         if result is False:
             gr.Error(status)
@@ -2352,10 +2368,10 @@ def get_avatar_html(room_name: str, state: str = "idle", mode: str = None) -> st
     if not room_name:
         return ""
 
-    # モードが指定されていない場合はルーム設定から取得
+    import avatar_videos
+
     if mode is None:
-        effective_settings = config_manager.get_effective_settings(room_name)
-        mode = effective_settings.get("avatar_mode", "static")
+        mode = avatar_videos.mode_from_config(room_manager.get_room_config(room_name) or {}, config_manager.CONFIG_GLOBAL)
 
     # 静止画モード: まず表情差分の静止画を探し、なければ profile.png にフォールバック
     if mode == "static":
@@ -2415,61 +2431,24 @@ def get_avatar_html(room_name: str, state: str = "idle", mode: str = None) -> st
             プロフィール画像なし
         </div>'''
 
-    # 動画モード: 動画を優先して探し、なければ静止画にフォールバック
-    avatar_dir = os.path.join(constants.ROOMS_DIR, room_name, constants.AVATAR_DIR)
+    # 独自UIと同じ優先順で、表情→待機の動画を探す。
 
-    # 動画ファイルの優先順位と MIME タイプ
-    video_types = [
-        (".mp4", "video/mp4"),
-        (".webm", "video/webm"),
-        (".gif", "image/gif"),  # GIFはimgタグで表示
-    ]
-
-    for ext, mime_type in video_types:
-        video_path = os.path.join(avatar_dir, f"{state}{ext}")
-        if os.path.exists(video_path):
+    try:
+        folder = avatar_videos.directory(Path(constants.ROOMS_DIR) / room_name)
+        for slot in dict.fromkeys((state, "idle")):
             try:
-                with open(video_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode("utf-8")
-
-                if ext == ".gif":
-                    # GIFはimgタグで表示
-                    return f'''<img
-                        src="data:{mime_type};base64,{encoded}"
-                        style="width:100%; height:200px; object-fit:contain; border-radius:12px;"
-                        alt="アバター">'''
-                else:
-                    # 動画はvideoタグで表示
-                    return f'''<video
-                        src="data:{mime_type};base64,{encoded}"
-                        autoplay loop muted playsinline
-                        style="width:100%; height:200px; object-fit:contain; border-radius:12px;">
-                    </video>'''
-            except Exception as e:
-                print(f"--- [Avatar] 動画読み込みエラー: {e} ---")
-
-    # 指定表情の動画がない場合、idle 動画を探す（state が idle でなければ）
-    if state != "idle":
-        for ext, mime_type in video_types:
-            idle_path = os.path.join(avatar_dir, f"idle{ext}")
-            if os.path.exists(idle_path):
-                try:
-                    with open(idle_path, "rb") as f:
-                        encoded = base64.b64encode(f.read()).decode("utf-8")
-
-                    if ext == ".gif":
-                        return f'''<img
-                            src="data:{mime_type};base64,{encoded}"
-                            style="width:100%; height:200px; object-fit:contain; border-radius:12px;"
-                            alt="idle">'''
-                    else:
-                        return f'''<video
-                            src="data:{mime_type};base64,{encoded}"
-                            autoplay loop muted playsinline
-                            style="width:100%; height:200px; object-fit:contain; border-radius:12px;">
-                        </video>'''
-                except Exception as e:
-                    print(f"--- [Avatar] idle動画読み込みエラー: {e} ---")
+                handle, mime, _ = avatar_videos.open_asset(folder, slot)
+            except FileNotFoundError:
+                continue
+            with handle:
+                encoded = base64.b64encode(handle.read()).decode("utf-8")
+            source = f"data:{mime};base64,{encoded}"
+            style = "width:100%; height:200px; object-fit:contain; border-radius:12px;"
+            if mime == "image/gif":
+                return f'<img src="{source}" style="{style}" alt="アバター">'
+            return f'<video src="{source}" autoplay loop muted playsinline style="{style}"></video>'
+    except (OSError, ValueError):
+        print("--- [Avatar] 動画を読み込めませんでした。 ---")
 
     # 動画が見つからない場合は静止画にフォールバック
     _, _, profile_image_path, _, _, _, _ = get_room_files_paths(room_name)
@@ -2729,8 +2708,7 @@ def handle_save_anthropic_key(api_key: str):
 
     api_key = api_key.strip()
 
-    if config_manager.save_config_if_changed("anthropic_api_key", api_key):
-        config_manager.ANTHROPIC_API_KEY = api_key
+    if config_manager.save_anthropic_api_key(api_key) is True:
         gr.Info("Anthropic APIキーを保存しました。")
     else:
         gr.Info("Anthropic APIキーは既に保存されています。")
@@ -3123,6 +3101,10 @@ def _get_location_choices_for_ui(room_name: str) -> list:
     world_settings_path = get_world_settings_path(room_name)
     world_data = utils.parse_world_file(world_settings_path)
 
+    return _world_location_choices(world_data)
+
+
+def _world_location_choices(world_data):
     if not world_data: return []
 
     choices = []
@@ -3643,7 +3625,7 @@ def _update_chat_tab_for_room_change(
 
     room_openai_settings = override_settings.get("openai_settings") or {}
     # [Phase 3.1] プロファイルからモデル一覧を取得（ルーム読込時の復元用）
-    _room_profile_name = room_openai_settings.get("profile")
+    _room_profile_name = config_manager.room_openai_profile_name(room_openai_settings)
     _room_model_choices = []
     if _room_profile_name:
         _room_profile_settings_list = config_manager.get_openai_settings_list()
@@ -3776,7 +3758,7 @@ def _update_chat_tab_for_room_change(
         gr.update(visible=(return_provider == "google")),  # room_google_settings_group
         gr.update(visible=(return_provider == "openai")),  # room_openai_settings_group
         gr.update(choices=config_manager.get_api_key_choices_for_ui(), value=room_api_key_ui_value),  # room_api_key_dropdown
-        gr.update(choices=[s["name"] for s in config_manager.get_openai_settings_list()], value=room_openai_settings.get("profile") or None),  # room_openai_profile_dropdown
+        gr.update(choices=[s["name"] for s in config_manager.get_openai_settings_list()], value=_room_profile_name or None),  # room_openai_profile_dropdown
         gr.update(value=room_openai_settings.get("base_url") or ""),  # room_openai_base_url_input
         gr.update(value=room_openai_settings.get("api_key") or ""),  # room_openai_api_key_input
         gr.update(choices=_room_model_choices, value=room_openai_settings.get("model") or None),  # room_openai_model_dropdown
@@ -4031,8 +4013,8 @@ def handle_initial_load(room_name: str = None, expected_count: int = 250, reques
     rules = config_manager.load_redaction_rules()
     t_step = _perf_log("handle_initial_load: config_manager.load_redaction_rules", t_step)
     rules_df_for_ui = _create_redaction_df_from_rules(rules)
-    world_data_for_state = get_world_data(safe_initial_room)
-    t_step = _perf_log("handle_initial_load: get_world_data", t_step)
+    # 編集欄と同時に読み込んだ版だけを保存に使う。
+    world_data_for_state = {}
     time_settings = _load_time_settings_for_room(safe_initial_room)
     t_step = _perf_log("handle_initial_load: _load_time_settings_for_room", t_step)
     time_settings_updates = (
@@ -4385,7 +4367,7 @@ def _get_room_settings_fast_updates(room_name: str, api_key_name: str = None):
     anthropic_settings = overrides.get("anthropic_settings") or effective_settings.get("anthropic_settings") or {}
     claude_subscription_settings = overrides.get("claude_subscription_settings") or effective_settings.get("claude_subscription_settings") or {}
 
-    openai_profile = openai_settings.get("profile") or config_manager.get_active_openai_profile_name()
+    openai_profile = config_manager.room_openai_profile_name(openai_settings) or config_manager.get_active_openai_profile_name()
     openai_choices = []
     if openai_profile:
         openai_setting = config_manager.get_openai_setting_by_name(openai_profile)
@@ -4630,7 +4612,7 @@ def handle_save_room_settings(
         "provider": provider if provider != "default" else None,
         "api_key_name": config_manager._clean_api_key_name(api_key_name) if (api_key_name and provider != "default") else None,
         "openai_settings": {
-            "profile": openai_profile if openai_profile else None,
+            **config_manager.room_openai_profile_patch(openai_profile or ""),
             "base_url": openai_base_url if openai_base_url else "",
             "api_key": openai_api_key if openai_api_key else "",
             "model": openai_model if openai_model else "",
@@ -4993,6 +4975,7 @@ def _select_group_speaker_with_director(
     max_rounds: int,
     turn_index: int,
     debug_mode: bool = False,
+    pending_responses: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[str]:
     log_f, _, _, _, _, _, _ = get_room_files_paths(soul_vessel_room)
     recent_messages = []
@@ -5003,6 +4986,9 @@ def _select_group_speaker_with_director(
             recent_messages, _ = utils.load_chat_log_lazy(room_dir, limit=30, min_turns=10)
         except Exception:
             recent_messages = utils.load_chat_log(log_f)[-30:]
+
+    if pending_responses:
+        recent_messages = [*recent_messages, *pending_responses]
 
     recent_log_text, recent_focus_text, mention_source_speaker = _format_recent_group_log_for_selector(recent_messages)
     aliases = _build_group_speaker_aliases(candidates)
@@ -5095,6 +5081,7 @@ def _stream_and_handle_response(
     translation_cache: dict = None,
     on_success=None,
     deferred_scenery_state=None,
+    project_read_owner_conversation: bool = False,
 ) -> Iterator[Tuple]:
     import time
     perf_start = time.time()
@@ -5261,6 +5248,7 @@ def _stream_and_handle_response(
                 "debug_mode": debug_mode,
                 "history_log_path": main_log_f,
                 "user_prompt_parts": current_user_prompt_parts,
+                "project_read_owner_conversation": project_read_owner_conversation and current_room == soul_vessel_room,
                 "force_user_prompt_parts": bool(group_turn_context),
                 "soul_vessel_room": soul_vessel_room,
                 "active_participants": active_participants,
@@ -5836,58 +5824,26 @@ def _stream_and_handle_response(
                 # 情景の登録失敗でも、保存済み会話と操作復帰は確定している。
                 logger.warning("会話後の情景更新を開始できませんでした")
 
-def _create_api_parts_from_files(file_paths: List[str]) -> List[Dict]:
-    """
-    ファイルパスのリストを受け取り、API送信用のパーツ(Dict)のリストを生成する。
-    """
+def _create_api_parts_from_files(file_paths: List[str], *, native_pdf: bool = True) -> List[Dict]:
+    """旧画面と独自UIで添付のモデル入力を共通化する。"""
+    from chat_attachment_parts import build_attachment_part, legacy_attachment_type
+
     parts = []
     for file_path in file_paths:
+        if not file_path or not os.path.isfile(file_path):
+            continue
+        filename = os.path.basename(file_path)
         try:
-            if not file_path or not os.path.exists(file_path):
-                continue
-
-            file_basename = os.path.basename(file_path)
-            kind = filetype.guess(file_path)
-            mime_type = kind.mime if kind else "application/octet-stream"
-
-            if mime_type.startswith('image/'):
-                # APIコスト削減: 画像をリサイズ
-                resize_result = utils.resize_image_for_api(file_path, max_size=768, return_image=False)
-                if resize_result:
-                    encoded_string, output_format = resize_result
-                    mime_type = f"image/{output_format}"
-                else:
-                    with open(file_path, "rb") as f:
-                        encoded_string = base64.b64encode(f.read()).decode("utf-8")
-                parts.append({
-                    "type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{encoded_string}"}
-                })
-            elif mime_type.startswith('audio/') or mime_type.startswith('video/'):
-                # 音声/動画: file形式でBase64エンコード
-                with open(file_path, "rb") as f:
-                    encoded_string = base64.b64encode(f.read()).decode("utf-8")
-                parts.append({
-                    "type": "file",
-                    "source_type": "base64",
-                    "mime_type": mime_type,
-                    "data": encoded_string
-                })
-            else:
-                # テキスト系ファイル: 内容を読み込んでテキストとして送信
-                try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
-                    parts.append({
-                        "type": "text",
-                        "text": f"[ATTACHED_FILE: {file_basename}]\n```\n{content}\n```\n[/ATTACHED_FILE]"
-                    })
-                except Exception as read_e:
-                    parts.append({"type": "text", "text": f"（ファイル「{file_basename}」の読み込み中にエラーが発生しました: {read_e}）"})
-        except Exception as e:
-            print(f"--- [_create_api_parts_from_files] ファイル処理エラー: {e} ---")
-            traceback.print_exc()
-            parts.append({"type": "text", "text": f"（添付ファイル「{os.path.basename(file_path)}」の処理中に致命的なエラーが発生しました）"})
+            with open(file_path, "rb") as handle:
+                data = handle.read()
+            parts.append(build_attachment_part(
+                data, filename, legacy_attachment_type(file_path), native_pdf=native_pdf,
+            ))
+        except Exception as exc:
+            logger.warning("チャット添付の前処理に失敗しました (%s)", type(exc).__name__)
+            parts.append({"type": "text", "text": f"（添付ファイル「{filename}」を読み取れませんでした）"})
     return parts
+
 
 def handle_message_submission(
     multimodal_input: dict, soul_vessel_room: str, api_key_name: str,
@@ -6040,7 +5996,9 @@ def handle_message_submission(
 
     if files_to_send_api:
         # 共通ヘルパーを使用してパーツを作成
-        user_prompt_parts_for_api.extend(_create_api_parts_from_files(files_to_send_api))
+        user_prompt_parts_for_api.extend(_create_api_parts_from_files(
+            files_to_send_api, native_pdf=config_manager.get_active_provider(soul_vessel_room) == "google",
+        ))
 
     # --- [情景画像のAI共有] ---
     # 仮想情景と一時的現在地の解決・重複判定・送信済み記録は共通helperへ集約する。
@@ -6081,6 +6039,7 @@ def handle_message_submission(
     # 4. 中核となるストリーミング関数を呼び出す (変更なし)
     yield from _stream_and_handle_response(
         room_to_respond=soul_vessel_room,
+        project_read_owner_conversation=True,
         full_user_log_entry=full_user_log_entry,
         user_prompt_parts_for_api=user_prompt_parts_for_api,
         api_key_name=api_key_name,
@@ -6287,6 +6246,12 @@ def handle_rerun_button_click(
                translation_cache)
         return
 
+    if not _allow_legacy_chat_rewrite(room_name):
+        yield (gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+               gr.update(), gr.update(), gr.update(), console_content, console_content,
+               gr.update(visible=True, interactive=True), gr.update(interactive=True), gr.update(), gr.update(), gr.update(), translation_cache)
+        return
+
     # 1. ログを巻き戻し、再送信するユーザー発言を取得
     log_f, _, _, _, _, _, _ = get_room_files_paths(room_name)
     # SYSTEMメッセージもAI応答と同様に扱い、直前のユーザー発言から再生成する
@@ -6294,18 +6259,25 @@ def handle_rerun_button_click(
 
     restored_input_text = None
     deleted_timestamp = None
-    if is_ai_or_system_message:
-        restored_input_text, deleted_timestamp = utils.delete_and_get_previous_user_input(
-            log_f,
-            selected_message,
-            target_abs_index=abs_index,
-        )
-    else: # ユーザー発言の場合
-        restored_input_text, _ = utils.delete_user_message_and_after(
-            log_f,
-            selected_message,
-            target_abs_index=abs_index,
-        )
+    try:
+        if is_ai_or_system_message:
+            restored_input_text, deleted_timestamp = utils.delete_and_get_previous_user_input(
+                log_f,
+                selected_message,
+                target_abs_index=abs_index,
+            )
+        else: # ユーザー発言の場合
+            restored_input_text, _ = utils.delete_user_message_and_after(
+                log_f,
+                selected_message,
+                target_abs_index=abs_index,
+            )
+    except LegacyChatWriteBlocked as exc:
+        gr.Warning(str(exc))
+        yield (gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+               gr.update(), gr.update(), gr.update(), console_content, console_content,
+               gr.update(visible=True, interactive=True), gr.update(interactive=True), gr.update(), gr.update(), gr.update(), translation_cache)
+        return
 
     if restored_input_text is None:
         gr.Error("ログの巻き戻しに失敗しました。再生成できません。")
@@ -6351,11 +6323,14 @@ def handle_rerun_button_click(
 
     if found_attachments:
         print(f"--- [Rerun] 過去の添付ファイルを検出しました: {found_attachments} ---")
-        user_prompt_parts_for_api.extend(_create_api_parts_from_files(found_attachments))
+        user_prompt_parts_for_api.extend(_create_api_parts_from_files(
+            found_attachments, native_pdf=config_manager.get_active_provider(soul_vessel_room) == "google",
+        ))
 
     # 3. 中核となるストリーミング関数を呼び出す
     yield from _stream_and_handle_response(
         room_to_respond=room_name,
+        project_read_owner_conversation=True,
         full_user_log_entry=full_user_log_entry,
         user_prompt_parts_for_api=user_prompt_parts_for_api,
         api_key_name=api_key_name,
@@ -6510,35 +6485,10 @@ def handle_create_room(new_room_name: str, new_user_display_name: str, new_agent
         return (gr.update(),) * 9
 
     try:
-        # 2. 安全なフォルダ名生成
-        safe_folder_name = room_manager.generate_safe_folder_name(new_room_name)
-
-        # 3. ルームファイル群の作成
-        if not room_manager.ensure_room_files(safe_folder_name):
-            gr.Error("ルームの基本ファイル作成に失敗しました。詳細はターミナルを確認してください。")
-            return (gr.update(),) * 9
-
-        # 4. 設定の書き込み
-        config_path = os.path.join(constants.ROOMS_DIR, safe_folder_name, "room_config.json")
-        with open(config_path, "r+", encoding="utf-8") as f:
-            config = json.load(f)
-            config["room_name"] = new_room_name.strip()
-            if new_user_display_name and new_user_display_name.strip():
-                config["user_display_name"] = new_user_display_name.strip()
-            # 新しいフィールドを追加
-            if new_agent_display_name and new_agent_display_name.strip():
-                config["agent_display_name"] = new_agent_display_name.strip()
-            if new_room_description and new_room_description.strip():
-                config["description"] = new_room_description.strip()
-
-            f.seek(0)
-            json.dump(config, f, indent=2, ensure_ascii=False)
-            f.truncate()
-
-        if initial_system_prompt and initial_system_prompt.strip():
-            system_prompt_path = os.path.join(constants.ROOMS_DIR, safe_folder_name, "SystemPrompt.txt")
-            with open(system_prompt_path, "w", encoding="utf-8") as f:
-                f.write(initial_system_prompt)
+        safe_folder_name = room_manager.create_room_with_content(
+            new_room_name, new_user_display_name or "", new_agent_display_name or "",
+            new_room_description or "", initial_system_prompt or "", allow_duplicate=True,
+        )
 
         # 5. UI更新
         gr.Info(f"新しいルーム「{new_room_name}」を作成しました。ルーム選択メニューから切り替えてご利用ください。")
@@ -6575,13 +6525,7 @@ def handle_manage_room_select(selected_folder_name: str):
         return gr.update(visible=False), "", "", "", "", ""
 
     try:
-        config_path = os.path.join(constants.ROOMS_DIR, selected_folder_name, "room_config.json")
-        if not os.path.exists(config_path):
-            gr.Warning(f"設定ファイルが見つかりません: {config_path}")
-            return gr.update(visible=False), "", "", "", "", ""
-
-        with open(config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
+        config = room_manager.read_room_profile(selected_folder_name)
 
         return (
             gr.update(visible=True),
@@ -6610,16 +6554,10 @@ def handle_save_room_config(folder_name: str, room_name: str, user_display_name:
         return gr.update(), gr.update()
 
     try:
-        config_path = os.path.join(constants.ROOMS_DIR, folder_name, "room_config.json")
-        with open(config_path, "r+", encoding="utf-8") as f:
-            config = json.load(f)
-            config["room_name"] = room_name.strip()
-            config["user_display_name"] = user_display_name.strip()
-            config["agent_display_name"] = agent_display_name.strip() # agent_display_nameを保存
-            config["description"] = description.strip()
-            f.seek(0)
-            json.dump(config, f, indent=2, ensure_ascii=False)
-            f.truncate()
+        room_manager.save_room_profile(folder_name, {
+            "room_name": room_name, "user_display_name": user_display_name or "",
+            "agent_display_name": agent_display_name or "", "description": description or "",
+        })
 
         gr.Info(f"ルーム「{room_name}」の設定を保存しました。")
 
@@ -6811,37 +6749,7 @@ def handle_generic_file_upload(file_obj: Optional[Any]):
         # メタデータ抽出（変更なし）
         metadata = generic_importer.parse_metadata_from_file(target_file.name)
 
-        # --- [新ロジック] ヘッダー自動検出 ---
-        user_header = "## USER:"
-        agent_header = "## AGENT:"
-
-        try:
-            with open(target_file.name, "r", encoding="utf-8", errors='ignore') as f:
-                # ファイルの先頭部分だけ読んで効率的にチェック
-                content_head = f.read(4096)
-
-            # JSONファイルの場合 (例: ChatGPT Exporter)
-            if target_file.name.endswith(".json"):
-                # "role": "user" や "author": {"role": "user"} のような一般的なパターンをチェック
-                # ここではより具体的なChatGPT Exporterの形式を仮定
-                if '"role": "Prompt"' in content_head and '"role": "Response"' in content_head:
-                    user_header = "role:Prompt"
-                    agent_header = "role:Response"
-                elif '"from": "human"' in content_head and '"from": "gpt"' in content_head:
-                    user_header = "from:human"
-                    agent_header = "from:gpt"
-
-            # テキスト/マークダウンファイルの場合
-            elif target_file.name.endswith((".md", ".txt")):
-                if "## Prompt:" in content_head and "## Response:" in content_head:
-                    user_header = "## Prompt:"
-                    agent_header = "## Response:"
-                elif "Human:" in content_head and "Assistant:" in content_head:
-                    user_header = "Human:"
-                    agent_header = "Assistant:"
-
-        except Exception as e:
-            print(f"Header auto-detection failed: {e}")
+        user_header, agent_header = generic_importer.default_speaker_headers(target_file.name)
 
         # タイトルはファイル名ベース、複数は "(+N files)" を付ける
         default_title = metadata.get("title", os.path.basename(target_file.name))
@@ -7012,19 +6920,7 @@ def handle_chatgpt_file_upload(file_obj: Optional[Any]) -> Tuple[gr.update, gr.u
         return gr.update(), gr.update(visible=False), []
 
     try:
-        choices = []
-        # JSONパスを解決 (ZIP対応)
-        resolved_path = chatgpt_importer.resolve_conversations_file_path(file_obj.name)
-
-        with open(resolved_path, 'rb') as f:
-            # ijsonを使ってルートレベルの配列をストリーミング
-            for conversation in ijson.items(f, 'item'):
-                if conversation and 'mapping' in conversation and 'title' in conversation:
-                    # 仕様通り、IDはmappingの最初のキー
-                    convo_id = next(iter(conversation['mapping']), None)
-                    title = conversation.get('title', 'No Title')
-                    if convo_id and title:
-                        choices.append((title, convo_id))
+        choices = chatgpt_importer.get_chatgpt_thread_list(file_obj.name)
 
         if not choices:
             gr.Warning("これは有効なChatGPTエクスポートファイルではないようです。ファイルを確認してください。")
@@ -7034,7 +6930,7 @@ def handle_chatgpt_file_upload(file_obj: Optional[Any]) -> Tuple[gr.update, gr.u
         # ドロップダウンを更新し、フォームを表示し、選択肢リストをStateに渡す
         return gr.update(choices=sorted_choices, value=None), gr.update(visible=True), sorted_choices
 
-    except (ijson.JSONError, IOError, StopIteration, Exception) as e:
+    except Exception as e:
         gr.Warning("これは有効なChatGPTエクスポートファイルではないようです。ファイルを確認してください。")
         print(f"Error processing ChatGPT export file: {e}")
         traceback.print_exc()
@@ -7581,8 +7477,15 @@ def handle_delete_button_click(
         return gr.update(), gr.update(), None, gr.update(visible=False), "", None, translation_cache
     # ▲▲▲【書き換えここまで】▲▲▲
 
+    if not _allow_legacy_chat_rewrite(room_name):
+        return gr.update(), gr.update(), message_to_delete, gr.update(visible=False), "", abs_index, translation_cache
+
     log_f, _, _, _, _, _, _ = get_room_files_paths(room_name)
-    deleted_timestamp = utils.delete_message_from_log(log_f, message_to_delete, abs_index=abs_index)
+    try:
+        deleted_timestamp = utils.delete_message_from_log(log_f, message_to_delete, abs_index=abs_index)
+    except LegacyChatWriteBlocked as exc:
+        gr.Warning(str(exc))
+        return gr.update(), gr.update(), message_to_delete, gr.update(visible=False), "", abs_index, translation_cache
     if deleted_timestamp:
         gr.Info("ログからメッセージを削除しました。")
         # [SessionArousal] 対応するArousalデータも削除
@@ -9338,135 +9241,13 @@ def _parse_llm_error_to_readable(e: Exception) -> str:
     return err_str[:150] + "..." if len(err_str) > 150 else err_str
 
 def _generate_scenery_prompt(room_name: str, api_key_name: Optional[str], style_choice: str) -> str:
-    """
-    画像生成のための最終的なプロンプト文字列を生成する責務を負うヘルパー関数。
-    """
-    from llm_factory import LLMFactory
+    import scenery_images
 
-    # 世界設定などの取得（リトライループの外で行う）
-    season_en, time_of_day_en = utils._get_current_time_context(room_name)
-    location_id = utils.get_current_location(room_name)
-    if not location_id:
-        raise gr.Error("現在地が特定できません。")
+    try:
+        return scenery_images.prompt(room_name, None, scenery_images.legacy_style(style_choice), cache_only=False)
+    except scenery_images.SceneryImageError as exc:
+        raise gr.Error(str(exc)) from exc
 
-    world_settings_path = room_manager.get_world_settings_path(room_name)
-    world_settings = utils.parse_world_file(world_settings_path)
-    if not world_settings:
-        raise gr.Error("世界設定の読み込みに失敗しました。")
-
-    space_text = None
-    for area, places in world_settings.items():
-        if location_id in places:
-            space_text = places[location_id]
-            break
-    if not space_text:
-        raise gr.Error("現在の場所の定義が見つかりません。")
-
-    style_prompts = {
-        "写真風 (デフォルト)": "An ultra-detailed, photorealistic masterpiece with cinematic lighting.",
-        "イラスト風": "A beautiful and detailed anime-style illustration, pixiv contest winner.",
-        "アニメ風": "A high-quality screenshot from a modern animated film.",
-        "水彩画風": "A gentle and emotional watercolor painting."
-    }
-    style_choice_text = style_prompts.get(style_choice, style_prompts["写真風 (デフォルト)"])
-
-    director_prompt = f"""
-You are a master scene director AI for a high-end image generation model.
-Your sole purpose is to synthesize information from two distinct sources into a single, cohesive, and flawless English prompt.
-
-**--- [Source 1: Architectural Blueprint] ---**
-This is the undeniable truth for all physical structures, objects, furniture, and materials.
-```
-{space_text}
-```
-**--- [Current Scene Conditions] ---**
-        - Time of Day: {time_of_day_en}
-        - Season: {season_en}
-        - **CRITICAL LIGHTING INSTRUCTION**: The scene lighting MUST match the time of day.
-            - Daytime (morning, late_morning, afternoon): Bright natural sunlight, blue sky visible through windows, warm sun rays.
-            - Evening: Golden hour, warm orange sunset colors.
-            - Night/Midnight: Dark sky, moonlight or artificial lighting, stars visible.
-        - **FIREPLACE & CLIMATE CONTROL RULES**:
-            - If the Architectural Blueprint (Source 1) mentions a "fireplace", "stove", or "heater":
-                - If the Current Season is warm/hot (e.g., `summer`, `early_summer`, `late_summer`): The fire in the fireplace/stove/heater **MUST BE COMPLETELY EXTINGUISHED** (completely cold, dark, no fire, no glowing embers, silent and empty). A blazing fire in summer is strictly prohibited.
-                - If the Current Season is cold (e.g., `winter`, `late_autumn`, `early_spring`): The fireplace/stove/heater **SHOULD BE ACTIVE with a warm, glowing, cozy fire blazing inside**.
-            - If the blueprint mentions "air conditioner", "cooler", or "fan", describe them as either active (cool air blowing in summer, warm air blowing in winter) or idle/off (in mild seasons) appropriate to the season.
-
-**--- [Your Task: The Fusion] ---**
-Your task is to **merge** these two sources into a single, coherent visual description, following the absolute rules below.
-
-**--- [The Golden Rule for Windows & Exteriors] ---**
-**If the Architectural Blueprint mentions a window, door, or any view to the outside, you MUST explicitly describe the exterior view *as it would appear* within the Temporal Context.**
--   **Example:** If the context is `night` and the blueprint mentions "a garden," you MUST describe a `dark garden under the moonlight` or `a rainy night landscape`, not just `a garden`.
--   **Example:** If the context is `afternoon` and the blueprint mentions "a garden," you MUST describe a `sunlit garden under bright blue sky` or `a garden bathed in warm afternoon sunlight`.
--   **This rule is absolute and overrides any ambiguity.**
-
-**--- [Core Principles & Hierarchy] ---**
-1.  **Architectural Fidelity:** Your prompt MUST be a faithful visual representation of the physical elements described in the "Architectural Blueprint" (Source 1).
-2.  **Atmospheric & Lighting Fidelity:** The overall lighting, weather, and the view seen through windows MUST be a direct and faithful representation of the "Temporal Context" (Source 2), unless the blueprint describes an absolute, unchangeable environmental property (e.g., "a cave with no natural light," "a dimension of perpetual twilight").
-3.  **Strictly Visual:** The output must be a purely visual paragraph in English. Exclude any narrative, metaphors, sounds, or non-visual elements.
-4.  **Mandatory Inclusions:** Your prompt MUST incorporate the specified "Style Definition".
-5.  **Absolute Prohibitions:** Strictly enforce all "Negative Prompts".
-6.  **Output Format:** Output ONLY the final, single-paragraph prompt. Do not include any of your own thoughts or conversational text.
-
----
-**[Supporting Information]**
-
-**Style Definition (Incorporate this aesthetic):**
-- {style_choice_text}
-
-**Negative Prompts (Strictly enforce these exclusions):**
-- Absolutely no text, letters, characters, signatures, or watermarks. Do not include people.
----
-
-**Final Master Prompt:**
-"""
-
-    # --- [NEW] リトライループの実装 ---
-    max_retries = 5
-    last_error = None
-
-    for attempt in range(max_retries):
-        try:
-            # 最新の設定と、その時点での「有効な」APIキー名を取得（ローテーション考慮）
-            effective_settings = config_manager.get_effective_settings(room_name)
-            target_model = effective_settings.get("model_name", "gemini-2.5-flash-lite")
-
-            # config_manager から現在利用可能なキー名を取得（枯渇マークを反映させるため毎回呼ぶ）
-            current_key_name = config_manager.get_active_gemini_api_key_name(model_name=target_model)
-
-            scene_director_llm = LLMFactory.create_chat_model(
-                api_key=None, # None を渡すことで factory 内部の自動選択に任せる
-                generation_config=effective_settings,
-                internal_role="processing"
-            )
-
-            response = scene_director_llm.invoke(director_prompt)
-            content = utils.get_content_as_string(response)
-            if content:
-                return content.strip()
-
-        except Exception as e:
-            last_error = e
-            err_str = str(e)
-
-            # 枯渇（429）の場合、当該キーをモデルごとに枯渇マークして次へ
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                failed_key_name = config_manager.get_active_gemini_api_key_name(model_name=target_model)
-                print(f"--- [PromptGen Retry] 429 Error detected for model '{target_model}'. Marking key '{failed_key_name}' as exhausted and retrying... ({attempt+1}/{max_retries}) ---")
-
-                config_manager.mark_key_as_exhausted(failed_key_name, model_name=target_model)
-                time.sleep(1) # 少し待機
-                continue
-
-            # 429 以外（認証エラーやサーバーダウン等）は即座に失敗させるか、リトライするか？
-            # ここでは 503 等も考慮して継続するが、致命的エラーなら break 可能
-            print(f"--- [PromptGen Retry] Unexpected error: {err_str} (attempt {attempt+1}/{max_retries}) ---")
-            time.sleep(1)
-
-    # 全てのリトライが失敗した場合
-    readable_error = _parse_llm_error_to_readable(last_error)
-    raise gr.Error(f"プロンプト構成に失敗しました。\n{readable_error}")
 
 def handle_show_scenery_prompt(room_name: str, api_key_name: str, style_choice: str) -> str:
     """「プロンプトを生成」ボタンのイベントハンドラ。"""
@@ -9488,95 +9269,23 @@ def handle_show_scenery_prompt(room_name: str, api_key_name: str, style_choice: 
         raise gr.Error(f"プロンプト生成エラー: {readable_error}")
 
 def handle_generate_or_regenerate_scenery_image(room_name: str, api_key_name: str, style_choice: str) -> Optional[Image.Image]:
-    """
-    【v6: マルチプロバイダ対応版】
-    画像生成設定に基づき、GeminiまたはOpenAI互換プロバイダで情景画像を生成する。
-    """
-    # --- 設定読み込み ---
-    latest_config = config_manager.load_config_file()
-    provider = latest_config.get("image_generation_provider", "gemini")
+    """共通の生成・保存処理を呼び、旧画面に画像を表示する。"""
+    import scenery_images
 
-    # 機能が無効化されているか？
-    if provider == "disabled":
-        gr.Info("画像生成機能は、現在「共通設定」で無効化されています。")
-        location_id_fb = utils.get_current_location(room_name)
-        if location_id_fb:
-            fallback_image_path_fb = utils.find_scenery_image(room_name, location_id_fb)
-            if fallback_image_path_fb:
-                return _load_image_for_gradio(fallback_image_path_fb)
-        return None
-
-    # ルーム名チェック
     if not room_name:
         gr.Warning("ルームを選択してください。")
         return None
-
-    # 1. 適用すべき季節と時間帯を取得
-    season_en, time_of_day_en = utils._get_current_time_context(room_name)
-
-    # 2. 取得した値を使ってファイル名を確定
-    location_id = utils.get_current_location(room_name)
-    if not location_id:
-        gr.Warning("現在地が特定できません。")
-        return None
-
-    save_dir = os.path.join(constants.ROOMS_DIR, room_name, "spaces", "images")
-    os.makedirs(save_dir, exist_ok=True)
-    final_filename = f"{location_id}_{season_en}_{time_of_day_en}.png"
-    final_path = os.path.join(save_dir, final_filename)
-
-    # フォールバック用に、現在の画像パスを先に探しておく
-    fallback_image_path = utils.find_scenery_image(room_name, location_id)
-
-    # --- プロンプト生成（APIローテーション対応）---
-    final_prompt = ""
+    if not scenery_images.generation_enabled():
+        gr.Info("画像生成機能は、現在「共通設定」で無効化されています。")
+        return _load_image_for_gradio(utils.find_scenery_image(room_name, utils.get_current_location(room_name)))
     try:
-        # プロンプト生成フェーズでは内部処理用のモデルとローテーションを優先利用する
-        final_prompt = _generate_scenery_prompt(room_name, api_key_name, style_choice)
-    except gr.Error:
-        raise # 整形済みのエラーを保持
-    except Exception as e:
-        readable_error = _parse_llm_error_to_readable(e)
-        print(f"シーンディレクターAIによるプロンプト生成中にエラーが発生しました: {str(e)}")
-        raise gr.Error(f"プロンプト構成に失敗しました。\n詳細: {readable_error}")
+        gr.Info(f"「{style_choice}」で画像を生成します…")
+        _, path = scenery_images.generate(room_name, None, scenery_images.legacy_style(style_choice), api_key_name)
+        gr.Info("画像を生成/更新しました。")
+        return _load_image_for_gradio(path)
+    except scenery_images.SceneryImageError as exc:
+        raise gr.Error(str(exc)) from exc
 
-    if not final_prompt:
-        gr.Error("シーンディレクターAIが有効なプロンプトを生成できませんでした。")
-        if fallback_image_path: return _load_image_for_gradio(fallback_image_path)
-        return None
-
-    # --- 画像生成 ---
-    gr.Info(f"「{style_choice}」で画像を生成します... (プロバイダ: {provider})")
-
-    # generate_image ツールを呼び出し（設定は内部で読み込まれる）
-    api_key = config_manager.GEMINI_API_KEYS.get(api_key_name, "")
-    result = generate_image_tool_func.func(prompt=final_prompt, room_name=room_name, api_key=api_key, api_key_name=api_key_name)
-
-    # 確定パスで上書き保存し、そのパスを返す
-    if "Generated Image:" in result:
-        match = re.search(r"\[Generated Image: (.*?)\]", result, re.DOTALL)
-        generated_path = match.group(1).strip() if match else None
-
-        if generated_path and os.path.exists(generated_path):
-            try:
-                shutil.move(generated_path, final_path)
-                print(f"--- 情景画像を生成し、保存/上書きしました: {final_path} ---")
-                gr.Info("画像を生成/更新しました。")
-                return _load_image_for_gradio(final_path)
-            except Exception as move_e:
-                gr.Error(f"生成された画像の移動/上書きに失敗しました: {move_e}")
-                if fallback_image_path: return _load_image_for_gradio(fallback_image_path)
-                return None
-        else:
-            gr.Error("画像の生成には成功しましたが、一時ファイルの特定に失敗しました。")
-    else:
-        # トースト通知用にメッセージを整形（ツール特有の「【エラー】」接頭辞があれば除去）
-        clean_result = result.replace("【エラー】", "").strip()
-        gr.Error(f"画像の生成に失敗しました: {clean_result}")
-
-    # フォールバック
-    if fallback_image_path: return _load_image_for_gradio(fallback_image_path)
-    return None
 
 def handle_api_connection_test(api_key_name: str):
     from gemini_connection import is_vertex
@@ -9624,21 +9333,25 @@ def handle_api_connection_test(api_key_name: str):
         print(f"--- API接続テストエラー ---\n{traceback.format_exc()}")
         gr.Error(error_message)
 
-from world_builder import get_world_data, save_world_data
+import world_settings_editor as world_editor
+
+def _load_world_snapshot(room_name):
+    if not room_name:
+        return {}
+    try:
+        return world_editor.get_world_settings(room_name)
+    except (OSError, ValueError, RuntimeError):
+        gr.Warning("世界設定を読み込めませんでした。")
+        return {}
+
 
 def handle_world_builder_load(room_name: str):
-    from world_builder import get_world_data
-    if not room_name:
-        return {}, gr.update(), "", gr.update()
-
-    world_data = get_world_data(room_name)
-    area_choices = sorted(world_data.keys())
-
-    world_settings_path = room_manager.get_world_settings_path(room_name)
-    raw_content = ""
-    if world_settings_path and os.path.exists(world_settings_path):
-        with open(world_settings_path, "r", encoding="utf-8") as f:
-            raw_content = f.read()
+    snapshot = _load_world_snapshot(room_name)
+    if not snapshot:
+        return {}, gr.update(choices=[], value=None), "", gr.update(choices=[], value=None)
+    world_data = snapshot["areas"]
+    area_choices = sorted(world_data)
+    raw_content = snapshot["raw"]
 
     current_location = utils.get_current_location(room_name)
     selected_area = None
@@ -9652,7 +9365,7 @@ def handle_world_builder_load(room_name: str):
                 break
 
     return (
-        world_data,
+        snapshot,
         gr.update(choices=area_choices, value=selected_area),
         raw_content,
         gr.update(choices=place_choices_for_selected_area, value=current_location)
@@ -9844,204 +9557,117 @@ def handle_end_session(main_room: str, active_participants: list) -> tuple:
     return [], "現在、1対1の会話モードです。", gr.update(value=[])
 
 
-def handle_wb_area_select(world_data: Dict, area_name: str):
-    if not area_name or area_name not in world_data:
-        return gr.update()
-    places = sorted(world_data[area_name].keys())
-    return gr.update(choices=places)
+def handle_wb_area_select(snapshot: Dict, area_name: str):
+    places = sorted(snapshot.get("areas", {}).get(area_name, {}))
+    return gr.update(choices=places, value=None)
 
-def handle_wb_place_select(world_data: Dict, area_name: str, place_name: str):
-    if not area_name or not place_name:
-        return gr.update(value="", visible=False), gr.update(visible=False), gr.update(visible=False)
-    content = world_data.get(area_name, {}).get(place_name, "")
-    return (
-        gr.update(value=content, visible=True),
-        gr.update(visible=True),
-        gr.update(visible=True)
-    )
 
-def handle_wb_save(room_name: str, world_data: Dict, area_name: str, place_name: str, content: str):
-    from world_builder import save_world_data
-    if not room_name or not area_name or not place_name:
-        gr.Warning("保存するにはエリアと場所を選択してください。")
-        return world_data, gr.update(), gr.update()
+def handle_wb_place_select(snapshot: Dict, area_name: str, place_name: str):
+    places = snapshot.get("areas", {}).get(area_name, {})
+    if not place_name or place_name not in places:
+        return gr.update(value="", visible=False), gr.update(visible=False), gr.update(visible=False), {}
+    binding = (snapshot["room_id"], snapshot["version"], area_name, place_name)
+    return gr.update(value=places[place_name], visible=True), gr.update(visible=True), gr.update(visible=True), binding
 
-    if area_name in world_data and place_name in world_data[area_name]:
-        world_data[area_name][place_name] = content
-        save_world_data(room_name, world_data)
-        gr.Info("世界設定を保存しました。")
-    else:
-        gr.Error("保存対象のエリアまたは場所が見つかりません。")
 
-    world_settings_path = room_manager.get_world_settings_path(room_name)
-    raw_content = ""
-    if world_settings_path and os.path.exists(world_settings_path):
-        with open(world_settings_path, "r", encoding="utf-8") as f:
-            raw_content = f.read()
-    new_location_choices = _get_location_choices_for_ui(room_name)
-    location_dropdown_update = gr.update(choices=new_location_choices)
-    return world_data, raw_content, location_dropdown_update
-
-def handle_wb_delete_place(room_name: str, world_data: Dict, area_name: str, place_name: str):
-    from world_builder import save_world_data
-    if not area_name or not place_name:
-        gr.Warning("削除するエリアと場所を選択してください。")
-        return world_data, gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
-    if area_name not in world_data or place_name not in world_data[area_name]:
-        gr.Warning(f"場所 '{place_name}' がエリア '{area_name}' に見つかりません。")
-        return world_data, gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
-
-    del world_data[area_name][place_name]
-    save_world_data(room_name, world_data)
-    gr.Info(f"場所 '{place_name}' を削除しました。")
-
-    area_choices = sorted(world_data.keys())
-    place_choices = sorted(world_data.get(area_name, {}).keys())
-    world_settings_path = room_manager.get_world_settings_path(room_name)
-    raw_content = ""
-    if world_settings_path and os.path.exists(world_settings_path):
-        with open(world_settings_path, "r", encoding="utf-8") as f:
-            raw_content = f.read()
-
-    new_location_choices = _get_location_choices_for_ui(room_name)
-    location_dropdown_update = gr.update(choices=new_location_choices)
-
-    return (
-        world_data,
-        gr.update(choices=area_choices, value=area_name),
-        gr.update(choices=place_choices, value=None),
-        gr.update(value="", visible=False),
-        gr.update(visible=False),
-        gr.update(visible=False),
-        raw_content,
-        location_dropdown_update
-    )
-
-def handle_wb_confirm_add(room_name: str, world_data: Dict, selected_area: str, item_type: str, item_name: str):
-    from world_builder import save_world_data
-    if not room_name or not item_name:
-        gr.Warning("ルームが選択されていないか、名前が入力されていません。")
-        # outputsの数(7)に合わせてgr.update()を返す
-        return world_data, gr.update(), gr.update(), gr.update(visible=True), item_name, gr.update(), gr.update()
-
-    item_name = item_name.strip()
-    if not item_name:
-        gr.Warning("名前が空です。")
-        # outputsの数(7)に合わせてgr.update()を返す
-        return world_data, gr.update(), gr.update(), gr.update(visible=True), item_name, gr.update(), gr.update()
-
-    raw_content = ""
-    if item_type == "area":
-        if item_name in world_data:
-            gr.Warning(f"エリア '{item_name}' は既に存在します。")
-            return world_data, gr.update(), gr.update(), gr.update(visible=True), item_name, gr.update(), gr.update()
-        world_data[item_name] = {}
-        save_world_data(room_name, world_data)
-        gr.Info(f"新しいエリア '{item_name}' を追加しました。")
-
-        area_choices = sorted(world_data.keys())
-        world_settings_path = room_manager.get_world_settings_path(room_name)
-        if world_settings_path and os.path.exists(world_settings_path):
-            with open(world_settings_path, "r", encoding="utf-8") as f: raw_content = f.read()
-
-        # ▼▼▼【ここが修正箇所】▼▼▼
-        new_location_choices = _get_location_choices_for_ui(room_name)
-        location_dropdown_update = gr.update(choices=new_location_choices)
-        return world_data, gr.update(choices=area_choices, value=item_name), gr.update(), gr.update(visible=False), "", raw_content, location_dropdown_update
-
-    elif item_type == "place":
-        if not selected_area:
-            gr.Warning("場所を追加するエリアを選択してください。")
-            return world_data, gr.update(), gr.update(), gr.update(visible=True), item_name, gr.update(), gr.update()
-        if item_name in world_data.get(selected_area, {}):
-            gr.Warning(f"場所 '{item_name}' はエリア '{selected_area}' に既に存在します。")
-            return world_data, gr.update(), gr.update(), gr.update(visible=True), item_name, gr.update(), gr.update()
-
-        world_data[selected_area][item_name] = "新しい場所です。説明を記述してください。"
-        save_world_data(room_name, world_data)
-        gr.Info(f"エリア '{selected_area}' に新しい場所 '{item_name}' を追加しました。")
-
-        place_choices = sorted(world_data[selected_area].keys())
-        world_settings_path = room_manager.get_world_settings_path(room_name)
-        if world_settings_path and os.path.exists(world_settings_path):
-            with open(world_settings_path, "r", encoding="utf-8") as f: raw_content = f.read()
-
-        # ▼▼▼【ここが修正箇所】▼▼▼
-        new_location_choices = _get_location_choices_for_ui(room_name)
-        location_dropdown_update = gr.update(choices=new_location_choices)
-        return world_data, gr.update(), gr.update(choices=place_choices, value=item_name), gr.update(visible=False), "", raw_content, location_dropdown_update
-
-    else:
-        gr.Error(f"不明なアイテムタイプです: {item_type}")
-        return world_data, gr.update(), gr.update(), gr.update(visible=False), "", gr.update(), gr.update()
-
-def handle_save_world_settings_raw(room_name: str, raw_content: str):
-    """
-    【v2: 司令塔アーキテクチャ版】
-    RAWテキストを保存し、関連する全てのUIコンポーネントの更新値を返す。
-    """
-    if not room_name:
-        gr.Warning("ルームが選択されていません。")
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
-
-    room_manager.create_backup(room_name, 'world_setting')
-
-    world_settings_path = room_manager.get_world_settings_path(room_name)
-    if not world_settings_path:
-        gr.Error("世界設定ファイルのパスが取得できませんでした。")
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
-
+def _save_world_edit(room_name, snapshot, operation, **changes):
+    if not room_name or snapshot.get("room_id") != room_name or not snapshot.get("version"):
+        gr.Warning("保存する前に、このルームの世界設定を読み込んでください。入力は保持しました。")
+        return None
     try:
-        with open(world_settings_path, "w", encoding="utf-8") as f:
-            f.write(raw_content)
-        gr.Info("RAWテキストとして世界設定を保存しました。")
-
-        # 成功した場合、関連する全てのUI更新値を生成して返す
-        new_world_data = get_world_data(room_name)
-        new_area_choices = sorted(new_world_data.keys())
-        new_location_choices = _get_location_choices_for_ui(room_name)
-
-        return (
-            new_world_data,                                        # world_data_state
-            gr.update(choices=new_area_choices, value=None),       # area_selector
-            gr.update(),                     # place_selector
-            gr.update(value=raw_content),                          # world_settings_raw_editor
-            gr.update(choices=new_location_choices)                # location_dropdown
+        return world_editor.save_world_settings(
+            room_name, snapshot["version"], operation, backup_before_write=operation == "raw", **changes,
         )
-    except Exception as e:
-        gr.Error(f"世界設定のRAW保存中にエラーが発生しました: {e}")
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+    except world_editor.WorldSettingsConflictError:
+        gr.Warning("別の画面で世界設定が更新されたため、保存を中止しました。入力は保持しました。必要な入力を控えてから読み直してください。")
+    except world_editor.WorldSettingsValidationError as exc:
+        gr.Warning(str(exc))
+    except (OSError, ValueError, RuntimeError):
+        gr.Warning("世界設定の保存を確認できませんでした。入力は保持しました。")
+    return None
 
-# ui_handlers.py の handle_reload_world_settings_raw 関数を、以下で完全に置き換えてください。
+
+def _world_locations(snapshot):
+    return gr.update(choices=_world_location_choices(snapshot["areas"]))
+
+
+def handle_wb_save(room_name: str, snapshot: Dict, area_name: str, place_name: str, content: str, binding):
+    places = snapshot.get("areas", {}).get(area_name, {})
+    if place_name not in places or binding != (room_name, snapshot.get("version"), area_name, place_name):
+        gr.Warning("選択中の場所を読み直してください。入力は保持しました。")
+        return gr.skip(), gr.skip(), gr.skip(), gr.skip()
+    saved = _save_world_edit(room_name, snapshot, "upsert_place", area=area_name, place=place_name, content=content)
+    if saved is None:
+        return gr.skip(), gr.skip(), gr.skip(), gr.skip()
+    gr.Info("世界設定を保存しました。")
+    binding = (room_name, saved["version"], area_name, place_name)
+    return saved, saved["raw"], _world_locations(saved), binding
+
+
+def handle_wb_delete_place(room_name: str, snapshot: Dict, area_name: str, place_name: str):
+    saved = _save_world_edit(room_name, snapshot, "delete_place", area=area_name, place=place_name)
+    if saved is None:
+        return (gr.skip(),) * 9
+    gr.Info("場所を削除しました。")
+    return (
+        saved, gr.update(), gr.update(choices=sorted(saved["areas"][area_name]), value=None),
+        gr.update(value="", visible=False), gr.update(visible=False), gr.update(visible=False),
+        saved["raw"], _world_locations(saved), {},
+    )
+
+
+def handle_wb_confirm_add(room_name: str, snapshot: Dict, selected_area: str, item_type: str, item_name: str):
+    name = (item_name or "").strip()
+    if item_type == "area":
+        saved = _save_world_edit(room_name, snapshot, "add_area", area=name)
+        area, place = name, None
+    elif item_type == "place" and selected_area in snapshot.get("areas", {}):
+        if name in snapshot["areas"][selected_area]:
+            gr.Warning("同じ名前の場所があります。")
+            return (gr.skip(),) * 11
+        saved = _save_world_edit(
+            room_name, snapshot, "upsert_place", area=selected_area, place=name,
+            content="新しい場所です。説明を記述してください。",
+        )
+        area, place = selected_area, name
+    else:
+        gr.Warning("追加する場所のエリアを選んでください。")
+        return (gr.skip(),) * 11
+    if saved is None:
+        return (gr.skip(),) * 11
+    gr.Info("世界設定に追加しました。")
+    editor, save_row, delete_button, binding = handle_wb_place_select(saved, area, place)
+    return (
+        saved, gr.update(choices=sorted(saved["areas"]), value=area),
+        gr.update(choices=sorted(saved["areas"][area]), value=place),
+        gr.update(visible=False), "", saved["raw"], _world_locations(saved),
+        editor, save_row, delete_button, binding,
+    )
+
+
+def _world_raw_outputs(snapshot):
+    return (
+        snapshot, gr.update(choices=sorted(snapshot["areas"]), value=None),
+        gr.update(choices=[], value=None), snapshot["raw"], _world_locations(snapshot),
+        *handle_wb_place_select(snapshot, None, None),
+    )
+
+
+def handle_save_world_settings_raw(room_name: str, raw_content: str, snapshot: Dict):
+    saved = _save_world_edit(room_name, snapshot, "raw", raw=raw_content)
+    if saved is None:
+        return (gr.skip(),) * 9
+    gr.Info("RAWテキストとして世界設定を保存しました。")
+    return _world_raw_outputs(saved)
+
 
 def handle_reload_world_settings_raw(room_name: str):
-    """
-    【v2: 司令塔アーキテクチャ版】
-    RAWテキストを再読込し、関連する全てのUIコンポーネントの更新値を返す。
-    """
-    if not room_name:
-        gr.Warning("ルームが選択されていません。")
-        return "", {}, gr.update(choices=[]), gr.update(choices=[]), gr.update(choices=[])
-
-    world_settings_path = room_manager.get_world_settings_path(room_name)
-    raw_content = ""
-    if world_settings_path and os.path.exists(world_settings_path):
-        with open(world_settings_path, "r", encoding="utf-8") as f:
-            raw_content = f.read()
+    snapshot = _load_world_snapshot(room_name)
+    if not snapshot:
+        return (gr.skip(),) * 9
     gr.Info("世界設定ファイルを再読み込みしました。")
+    return _world_raw_outputs(snapshot)
 
-    # 保存時と同様に、関連する全てのUI更新値を生成して返す
-    new_world_data = get_world_data(room_name)
-    new_area_choices = sorted(new_world_data.keys())
-    new_location_choices = _get_location_choices_for_ui(room_name)
-
-    return (
-        new_world_data,                                        # world_data_state
-        gr.update(choices=new_area_choices, value=None),       # area_selector
-        gr.update(),                     # place_selector
-        gr.update(value=raw_content),                          # world_settings_raw_editor
-        gr.update(choices=new_location_choices)                # location_dropdown
-    )
 
 def handle_save_gemini_key(key_name: str, key_value: str):
     """【v14: 責務分離版】新しいAPIキーを保存し、関連UIのみを更新する。"""
@@ -10677,11 +10303,11 @@ def handle_save_gcal_settings(enabled, client_id, client_secret, selected_calend
 
 def load_system_prompt_content(room_name: str) -> str:
     if not room_name: return ""
-    _, system_prompt_path, _, _, _, _, _ = get_room_files_paths(room_name)
-    if system_prompt_path and os.path.exists(system_prompt_path):
-        with open(system_prompt_path, "r", encoding="utf-8") as f:
-            return f.read()
-    return ""
+    try:
+        return room_manager.read_persona_text(room_name, "system_prompt")["body"]
+    except FileNotFoundError:
+        return ""
+
 
 def handle_save_system_prompt(
     room_name: str, content: str, selected_room: str, editor_room: str, is_switching: bool,
@@ -10693,19 +10319,12 @@ def handle_save_system_prompt(
         gr.Warning("ルームが選択されていません。")
         return
 
-    # ▼▼▼【ここに追加】▼▼▼
-    room_manager.create_backup(room_name, 'system_prompt')
-
-    _, system_prompt_path, _, _, _, _, _ = get_room_files_paths(room_name)
-    if not system_prompt_path:
-        gr.Error(f"「{room_name}」のプロンプトパス取得失敗。")
-        return
     try:
-        with open(system_prompt_path, "w", encoding="utf-8") as f:
-            f.write(content)
+        room_manager.save_persona_text(room_name, "system_prompt", content)
         gr.Info(f"「{room_name}」の人格プロンプトを保存しました。")
     except Exception as e:
         gr.Error(f"人格プロンプトの保存エラー: {e}")
+
 
 def handle_reload_system_prompt_for_editor(room_name: str):
     return handle_reload_system_prompt(room_name), room_name
@@ -10805,6 +10424,10 @@ def handle_log_punctuation_correction(
     if not room_name or not api_key_name:
         gr.Warning("ルームとAPIキーが選択されていません。")
         yield gr.update(), gr.update(), gr.update(), selected_message, gr.update(visible=True), ""
+        return
+
+    if not _allow_legacy_chat_rewrite(room_name):
+        yield gr.update(), gr.update(), gr.update(interactive=True), selected_message, gr.update(visible=False), ""
         return
 
     api_key = config_manager.GEMINI_API_KEYS.get(api_key_name)
@@ -10934,20 +10557,10 @@ def handle_avatar_upload(room_name: str, uploaded_file_path: Optional[str]) -> T
             return None, gr.update(visible=False), gr.update(visible=False), gr.update(), gr.update()
 
         try:
-            # avatarディレクトリを作成
-            avatar_dir = os.path.join(constants.ROOMS_DIR, room_name, constants.AVATAR_DIR)
-            os.makedirs(avatar_dir, exist_ok=True)
+            import avatar_videos
 
-            # 既存の idle ファイルを削除 (拡張子が異なる可能性があるため)
-            for old_ext in video_extensions:
-                old_file = os.path.join(avatar_dir, f"idle{old_ext}")
-                if os.path.exists(old_file):
-                    os.remove(old_file)
-
-            # 新しいファイルを保存
-            target_path = os.path.join(avatar_dir, f"idle{ext}")
-            shutil.copy2(uploaded_file_path, target_path)
-            room_manager.update_room_config(room_name, {"avatar_mode": "video"})
+            avatar_videos.save_file(Path(constants.ROOMS_DIR) / room_name, "idle", uploaded_file_path)
+            room_manager.update_room_override_key(room_name, avatar_videos.MODE_KEY, "video")
 
             gr.Info(f"ルーム「{room_name}」のアバター動画を更新しました。")
 
@@ -10996,18 +10609,9 @@ def handle_thinking_avatar_upload(room_name: str, uploaded_file_path: Optional[s
         return
 
     try:
-        avatar_dir = os.path.join(constants.ROOMS_DIR, room_name, constants.AVATAR_DIR)
-        os.makedirs(avatar_dir, exist_ok=True)
+        import avatar_videos
 
-        # 既存の thinking ファイルを削除
-        for old_ext in video_extensions:
-            old_file = os.path.join(avatar_dir, f"thinking{old_ext}")
-            if os.path.exists(old_file):
-                os.remove(old_file)
-
-        # 新しいファイルを保存
-        target_path = os.path.join(avatar_dir, f"thinking{ext}")
-        shutil.copy2(uploaded_file_path, target_path)
+        avatar_videos.save_file(Path(constants.ROOMS_DIR) / room_name, "thinking", uploaded_file_path)
 
         gr.Info(f"ルーム「{room_name}」の思考中アバター動画を保存しました。")
 
@@ -11030,13 +10634,13 @@ def handle_avatar_mode_change(room_name: str, mode: str) -> gr.update:
     if not room_name:
         return gr.update()
 
-    # 現在のモードを取得して比較
-    effective_settings = config_manager.get_effective_settings(room_name)
-    current_mode = effective_settings.get("avatar_mode", "static")
+    import avatar_videos
+
+    current_mode = avatar_videos.mode_from_config(room_manager.get_room_config(room_name) or {}, config_manager.CONFIG_GLOBAL)
 
     # 変更がある場合のみ保存と通知
     if mode != current_mode:
-        room_manager.update_room_config(room_name, {"avatar_mode": mode})
+        room_manager.update_room_override_key(room_name, "avatar_mode", mode)
         mode_name = "静止画" if mode == "static" else "動画"
         gr.Info(f"アバターモードを「{mode_name}」に変更しました。")
 
@@ -11060,13 +10664,9 @@ def get_avatar_mode_for_room(room_name: str) -> gr.update:
     if not room_name:
         return gr.update(value="static")
 
-    effective_settings = config_manager.get_effective_settings(room_name)
-    mode = effective_settings.get("avatar_mode", "static")
+    import avatar_videos
 
-    # room_config.json から直接読み込む（effective_settings に含まれていない場合）
-    room_config = room_manager.get_room_config(room_name) or {}
-    mode = room_config.get("avatar_mode", mode)
-
+    mode = avatar_videos.mode_from_config(room_manager.get_room_config(room_name) or {}, config_manager.CONFIG_GLOBAL)
     return gr.update(value=mode)
 
 
@@ -11305,7 +10905,12 @@ def handle_expression_file_upload(file_path: str, room_name: str, expression_nam
     dest_path = os.path.join(avatar_dir, f"{expression_name}{ext}")
 
     try:
-        shutil.copy2(file_path, dest_path)
+        import avatar_videos
+
+        if ext in avatar_videos.FORMATS:
+            avatar_videos.save_file(Path(constants.ROOMS_DIR) / room_name, expression_name, file_path)
+        else:
+            shutil.copy2(file_path, dest_path)
         print(f"--- [Expression] ファイルを保存: {dest_path} ---")
 
         # 表情がリストになければ追加
@@ -11391,6 +10996,11 @@ def handle_chatbot_edit(
     if not room_name or evt.index is None or not mapping_list:
         return gr.update(), gr.update(), translation_cache
 
+    if not _allow_legacy_chat_rewrite(room_name):
+        history, mapping = reload_chat_log(room_name, api_history_limit, add_timestamp,
+            display_thoughts=display_thoughts, translation_cache=translation_cache, show_translation=show_translation)
+        return history, mapping, translation_cache
+
     try:
         room_manager.create_backup(room_name, 'log')
 
@@ -11469,6 +11079,8 @@ def handle_chatbot_edit(
 
         gr.Info(f"メッセージを編集し、ログを更新しました。")
 
+    except LegacyChatWriteBlocked as e:
+        gr.Warning(str(e))
     except Exception as e:
         gr.Error(f"メッセージの編集中にエラーが発生しました: {e}")
         traceback.print_exc()
@@ -12057,17 +11669,12 @@ def handle_register_custom_scenery(
         if not season_en or not time_en:
             raise ValueError("季節または時間帯の変換に失敗しました。")
 
-        save_dir = Path(constants.ROOMS_DIR) / room_name / "spaces" / "images"
-        save_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"{location}_{season_en}_{time_en}.png"
-        save_path = save_dir / filename
+        import scenery_images
 
-        from PIL import Image, ImageOps
-        img = Image.open(image_path)
-        img = ImageOps.exif_transpose(img) or img
-        img.save(save_path, "PNG")
-
-        gr.Info(f"カスタム情景画像を登録しました: {filename}")
+        with Path(image_path).open("rb") as uploaded:
+            content = uploaded.read(scenery_images.MAX_UPLOAD + 1)
+        scenery_images.register(room_name, location, season_en, time_en, content)
+        gr.Info("カスタム情景画像を登録しました。")
 
         # 司令塔を呼び出して、UIの情景表示を即座に更新する
         new_scenery_text, new_image_path = _get_updated_scenery_and_image(room_name, api_key_name)
@@ -13094,6 +12701,9 @@ def handle_save_chat_log_raw(
         gr.Error("ログファイルのパスが取得できませんでした。")
         return gr.update(), gr.update(), gr.update(), gr.update()
 
+    if not _allow_legacy_chat_rewrite(room_name):
+        return gr.update(), gr.update(), gr.update(), gr.update()
+
     try:
         # 空内容も明示的な編集結果として保存する。従来は安全装置が元内容を
         # エディタへ戻していたため、「全選択して削除→保存」で会話が復活して見えた。
@@ -13102,19 +12712,22 @@ def handle_save_chat_log_raw(
         if not raw_content.strip():
             raw_content = ""
 
-        # バックアップ作成（安全装置）
+        assert_text_rewrite_allowed(raw_content)
+        # room backupが読む月と編集月は異なり得るため、target lockより前に退避する。
         room_manager.create_backup(room_name, 'log')
-        if os.path.exists(log_path):
-            shutil.copy2(log_path, log_path + ".bak")
-
-        # 末尾に改行がない場合は追加（最低1つの改行を保証）
-        if raw_content and not raw_content.endswith('\n'):
-            raw_content += '\n'
-
-        # ファイル保存
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        with open(log_path, "w", encoding="utf-8") as f:
-            f.write(raw_content)
+        # 最終確認と書込みはstrict writerと同じtarget file lock内。
+        with utils.locked_file(log_path):
+            current_content = ""
+            if os.path.exists(log_path):
+                with open(log_path, "r", encoding="utf-8", newline="") as handle:
+                    current_content = handle.read()
+            assert_text_rewrite_allowed(current_content, raw_content)
+            if os.path.exists(log_path):
+                shutil.copy2(log_path, log_path + ".bak")
+            if raw_content and not raw_content.endswith('\n'):
+                raw_content += '\n'
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(raw_content)
         if raw_content:
             utils.clear_chat_log_month_marker(log_path)
         else:
@@ -13146,6 +12759,9 @@ def handle_save_chat_log_raw(
             mapping,                        # current_log_map_state
             preview_history                 # chat_log_preview_chatbot
         )
+    except LegacyChatWriteBlocked as e:
+        gr.Warning(str(e))
+        return gr.update(), gr.update(), gr.update(), gr.update()
     except Exception as e:
         gr.Error(f"ログの保存中にエラーが発生しました: {e}")
         traceback.print_exc()
@@ -18731,6 +18347,20 @@ def build_api_gateway_security_diagnostics() -> str:
     )
 
 
+def build_desktop_launch_guide(host: str | None, port: int, auto_launch: bool) -> str:
+    """公開されるGradioには認証コードや所有者Tokenを含めない。"""
+    if not host:
+        return "独自UIは停止中です。本体を終了し、環境変数 NEXUS_ARK_DEFAULT_UI を desktop にして起動してください。"
+    if host not in {"127.0.0.1", "localhost", "0.0.0.0"}:
+        return "独自UIは本体接続の設定で指定したアドレスの /desktop/ から開けます。"
+    hint = ("本体PCで通常終了後、Start.bat から起動し直すと自動接続します。"
+            if auto_launch else "初回接続時は所有者Tokenを入力してください。")
+    return (
+        f'<a href="http://127.0.0.1:{int(port)}/desktop/" target="_blank" '
+        f'rel="noopener noreferrer"><strong>本体PCで独自UIを開く ↗</strong></a><br><small>{hint}</small>'
+    )
+
+
 def build_api_gateway_personal_use_guide() -> str:
     """Nexus Ark Liteの二つの使い方を、最初の一判断だけで案内する。"""
     return (
@@ -19462,67 +19092,11 @@ def handle_watchlist_check_all(room_name: str, api_key_name: str):
     gr.Info("🔄 全件チェックを開始しています...")
 
     try:
-        from watchlist_manager import WatchlistManager
-        from tools.watchlist_tools import _fetch_url_content
-        from alarm_manager import _summarize_watchlist_content, trigger_research_analysis
+        from watchlist_checks import check_all, result_message
 
-        manager = WatchlistManager(room_name)
-        entries = manager.get_entries()
-
-        if not entries:
-            return gr.update(), "ウォッチリストは空です"
-
-        results = []
-        changes_found = []  # 詳細情報を含む辞書のリスト
-
-        for entry in entries:
-            if not entry.get("enabled", True):
-                continue
-
-            url = entry["url"]
-            name = entry["name"]
-
-            # コンテンツ取得
-            success, content = _fetch_url_content(url)
-
-            if not success:
-                results.append(f"❌ {name}: 取得失敗")
-                continue
-
-            # 差分チェック
-            has_changes, diff_summary = manager.check_and_update(entry["id"], content)
-
-            if has_changes:
-                # 【修正】軽量モデルでコンテンツを要約し、詳細情報を保存
-                content_summary = _summarize_watchlist_content(name, url, content, diff_summary)
-
-                changes_found.append({
-                    "name": name,
-                    "url": url,
-                    "diff_summary": diff_summary,
-                    "content_summary": content_summary
-                })
-                results.append(f"🔔 {name}: 更新あり！ ({diff_summary})")
-            else:
-                results.append(f"✅ {name}: {diff_summary}")
-
-        # DataFrameを更新
-        df_data = handle_watchlist_refresh(room_name)[0]
-
-        # 【修正】変更があった場合、ペルソナに分析させる
-        if changes_found:
-            current_api_key = api_key_name or config_manager.get_latest_api_key_name_from_config()
-            if current_api_key:
-                gr.Info(f"{len(changes_found)}件の更新を検出。ペルソナに分析を依頼中...")
-                trigger_research_analysis(room_name, current_api_key, "watchlist", changes_found)
-                status = f"✅ チェック完了: {len(results)}件中 {len(changes_found)}件に更新あり → ペルソナに分析を依頼しました"
-            else:
-                status = f"チェック完了: {len(results)}件中 {len(changes_found)}件に更新あり（APIキー未設定のため分析スキップ）"
-        else:
-            status = f"✅ チェック完了: {len(results)}件チェック、更新なし"
-
+        status = result_message(check_all(room_name, api_key_name))
         gr.Info(status)
-        return df_data, status
+        return handle_watchlist_refresh(room_name)[0], status
 
     except Exception as e:
         traceback.print_exc()
@@ -20292,6 +19866,15 @@ def handle_image_gen_provider_change(provider: str):
     )
 
 def handle_check_update():
+    if not UPDATE_OPERATION_LOCK.acquire(blocking=False):
+        return "本体の更新または再起動を処理中です。", gr.update(visible=False), gr.update(interactive=False)
+    try:
+        return _check_update()
+    finally:
+        UPDATE_OPERATION_LOCK.release()
+
+
+def _check_update():
     """
     アップデートを確認し、UIを更新するための情報を返します。
     """
@@ -20344,6 +19927,15 @@ def handle_check_update():
         )
 
 def handle_apply_update():
+    if not UPDATE_OPERATION_LOCK.acquire(blocking=False):
+        return "本体の更新または再起動を処理中です。"
+    try:
+        return _apply_update()
+    finally:
+        UPDATE_OPERATION_LOCK.release()
+
+
+def _apply_update():
     """
     アップデートをダウンロードして適用します。
     """
@@ -20368,12 +19960,21 @@ def handle_apply_update():
         return f"### ❌ 予期せぬエラーが発生しました\n\n{e}"
 
 def handle_restart_app(confirmed: str):
+    if str(confirmed).strip().lower() != "true":
+        return gr.update(), ""
+    if not UPDATE_OPERATION_LOCK.acquire(blocking=False):
+        return "本体の更新または再起動を処理中です。", ""
+    try:
+        return _restart_app()
+    finally:
+        UPDATE_OPERATION_LOCK.release()
+
+
+def _restart_app():
     """
     UIの再起動ボタンからアプリを手動再起動します（更新適用とは独立）。
     confirm結果の隠しTextbox経由で呼ばれ、2番目の戻り値でTextboxを空にリセットする。
     """
-    if str(confirmed).strip().lower() != "true":
-        return gr.update(), ""
     try:
         host_status = inspect_update_host_status()
         if host_status.get("state") not in {"ready", "not_required", "migration_required"}:
@@ -22137,7 +21738,13 @@ def handle_restore_from_backup(room_name: str, selected_backup: str):
         gr.Warning("復元するバックアップを選択してください。")
         return gr.update(), "⚠️ 選択されていません"
 
-    success = room_manager.restore_log_from_backup(room_name, selected_backup)
+    if not _allow_legacy_chat_rewrite(room_name):
+        return gr.update(), "正式な受領・変更記録を保全するため、旧形式の復元を保留しました。"
+    try:
+        success = room_manager.restore_log_from_backup(room_name, selected_backup)
+    except LegacyChatWriteBlocked as exc:
+        gr.Warning(str(exc))
+        return gr.update(), str(exc)
     if success:
         gr.Info("バックアップから会話ログを復元しました。ログ管理タブを再読込してください。")
         return _get_backup_dropdown_update(room_name), "✅ 復元成功（再読込推奨）"
@@ -24628,6 +24235,8 @@ from .skill import (
 
 # === ドメイン別サブモジュールからの再エクスポート（notes） ===
 from .notes import (
+    load_notepad,
+    sync_notepad_snapshot,
     handle_delete_letterbox_letter,
     load_notepad_content,
     refresh_letterbox,

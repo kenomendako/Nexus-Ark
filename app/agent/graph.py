@@ -1,12 +1,14 @@
 # agent/graph.py (v31: Dual-State Architecture - Cleaned)
 
+from concurrent.futures import CancelledError
+from contextlib import nullcontext
+from pathlib import Path
 import os
 import copy
 import re
 import traceback
 import json
 import time
-import glob
 from datetime import datetime
 from typing import TypedDict, Annotated, List, Literal, Tuple, Optional
 
@@ -14,6 +16,10 @@ from langchain_core.messages import SystemMessage, BaseMessage, ToolMessage, AIM
 from google.api_core import exceptions as google_exceptions
 from langgraph.graph import StateGraph, END, START, add_messages
 
+import chat_latency
+from agent.retrieval_budget import DECISION_SECONDS, run_decision
+from agent import retrieval_planner, decision_runtime, log_blocks, parallel_reads
+from agent.retrieval_planner import skip_locally as _should_skip_retrieval_locally
 from agent.prompts import (
     CORE_PROMPT_TEMPLATE,
     THOUGHT_MANUAL_DISABLED_TEXT,
@@ -427,7 +433,7 @@ def _plainify_tool_result(message: ToolMessage, tool_name: str = "") -> HumanMes
     return HumanMessage(content=f"{header}\n{result_text}".strip())
 
 
-def _flatten_tool_call_history_for_model(messages: list, model_name: str, connection_id: str = "developer") -> list:
+def _flatten_tool_call_history_for_model(messages: list, model_name: str, connection_id: str = "developer", *, force_plain: bool = False) -> list:
     """モデル境界を越える署名付き／未署名tool call履歴を平文へ変換する。
 
     送信対象の複製だけを変換し、Stateが保持する元のメッセージには触れない。
@@ -461,7 +467,7 @@ def _flatten_tool_call_history_for_model(messages: list, model_name: str, connec
                 # 思考署名を理解しない別モデルへ署名付きfunctionCallを持ち越さない。
                 should_flatten = bool(raw_signature or origin_model)
 
-            if should_flatten:
+            if should_flatten or force_plain:
                 prepared.append(_plainify_unsigned_tool_call(message, tool_calls))
                 for call in tool_calls:
                     call_id = call.get("id")
@@ -480,7 +486,7 @@ def _flatten_tool_call_history_for_model(messages: list, model_name: str, connec
         if isinstance(message, ToolMessage):
             call_id = str(getattr(message, "tool_call_id", "") or "")
             # 変換したAIMessageに対応するIDだけを平坦化し、別の正常なToolMessageは保護する。
-            if call_id in flattened_ids:
+            if call_id in flattened_ids or force_plain:
                 prepared.append(_plainify_tool_result(message, flattened_names.get(call_id, "")))
             else:
                 prepared.append(copy.deepcopy(message))
@@ -1089,6 +1095,7 @@ class AgentState(TypedDict):
     system_prompt: SystemMessage
     generation_config: dict
     _gemini_connection: dict
+    _decision_eligible: bool
     send_core_memory: bool
     send_scenery: bool
     send_notepad: bool
@@ -1108,6 +1115,7 @@ class AgentState(TypedDict):
     retrieved_context: str
     tool_use_enabled: bool  # 【ツール不使用モード】ツール使用の有効/無効
     autonomous_action: bool
+    project_read_owner_conversation: bool
     autonomous_trigger_source: str
     autonomous_timeline_id: str
     autonomy_finalization_pending: bool  # 自律行動の後始末を優先するフラグ
@@ -1118,6 +1126,7 @@ class AgentState(TypedDict):
     enable_supervisor: bool # Supervisor機能の有効/無効
     speakers_this_turn: List[str]  # [v19] 今ターン発言済みのペルソナリスト
     custom_system_prompt: Optional[str] # システムプロンプトの上書き用
+    emotion_response_snapshot: Optional[dict]  # この生成へ提示した感情項目・定義版・状態版
     is_roblox_active: bool # Robloxとの接続状態
     actual_token_usage: Optional[dict] = None # 【2026-01-10 NEW】実送信トークン数記録用
 
@@ -1206,393 +1215,103 @@ def _search_auto_knowledge_context(
         import rag_manager
 
         knowledge_manager = rag_manager.RAGManager(room_name, api_key)
-        knowledge_docs = knowledge_manager.search(
-            query,
-            k=AUTO_KNOWLEDGE_MAX_RESULTS,
-            score_threshold=1.15,
-            intent=intent,
-            scope="knowledge",
-        )
+        with chat_latency.span("knowledge"):
+            knowledge_docs = knowledge_manager.search(
+                query,
+                k=AUTO_KNOWLEDGE_MAX_RESULTS,
+                score_threshold=1.15,
+                intent=intent,
+                scope="knowledge",
+            )
         knowledge_result = _format_auto_knowledge_results(knowledge_docs)
         selected_count = knowledge_result.count("--- [ナレッジ / 出典:") if knowledge_result else 0
         return knowledge_result, selected_count
     except Exception as knowledge_e:
+        if _is_lite_request_stopped(knowledge_e) or isinstance(knowledge_e, CancelledError):
+            raise
         # ナレッジ索引だけの失敗で、既に得られた記憶を捨てない。
         print(f"    -> ナレッジ: エラー（記憶想起は継続） ({knowledge_e})")
         return "", 0
 
 
 # ▼▼▼ [2026-01-07 ハイブリッド検索] キーワード検索用内部関数 ▼▼▼
-def _keyword_search_for_retrieval(
-    keywords: list,
-    room_name: str,
-    exclude_recent_count: int,
-    exclude_since_date: str = "",
-) -> list:
-    """
-    retrieval_node専用のキーワード検索。
-    search_past_conversationsツールのロジックを流用するが、
-    より厳格なフィルタリングを適用。
-
-    時間帯別枠取り: 新2 + 古2 + 中間ランダム1 = 計5件
-    """
-    import random
-    from pathlib import Path
-
-    if not keywords or not room_name:
+@chat_latency.timed("keyword")
+def _read_keyword_blocks(keywords, room_name, exclude_recent_count, exclude_since_date, checkpoint):
+    if not room_name:
         return []
-
-    base_path = Path(constants.ROOMS_DIR) / room_name
-    monthly_log_paths = sorted((base_path / constants.LOGS_DIR_NAME).glob("*.txt"))
-    legacy_log_path = base_path / "log.txt"
-    current_log_paths = [*monthly_log_paths]
-    if legacy_log_path.exists():
-        current_log_paths.append(legacy_log_path)
-
-    search_paths = [str(path) for path in current_log_paths]
-    search_paths.extend(glob.glob(str(base_path / "log_archives" / "*.txt")))
-    search_paths.extend(glob.glob(str(base_path / "log_import_source" / "*.txt")))
-    search_paths = list(dict.fromkeys(search_paths))
-    current_log_path_set = {str(path) for path in current_log_paths}
-    newest_current_log = (
-        str(monthly_log_paths[-1])
-        if monthly_log_paths
-        else (str(legacy_log_path) if legacy_log_path.exists() else "")
+    return log_blocks.find_blocks(
+        Path(constants.ROOMS_DIR) / room_name, keywords, exclude_recent_count,
+        exclude_since_date, checkpoint=checkpoint,
     )
 
-    found_blocks = []
-    date_patterns = [
-        re.compile(r'(\d{4}-\d{2}-\d{2}) \(...\) \d{2}:\d{2}:\d{2}'),
-        re.compile(r'###\s*(\d{4}-\d{2}-\d{2})')
-    ]
 
-    search_keywords = [k.lower() for k in keywords]
-
-    for file_path_str in search_paths:
-        file_path = Path(file_path_str)
-        if not file_path.exists() or file_path.stat().st_size == 0:
-            continue
-
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-        except Exception:
-            continue
-
-        # USER/AGENT のヘッダーのみを対象（SYSTEMは除外）
-        header_indices = [
-            i for i, line in enumerate(lines)
-            if re.match(r"^(## (?:USER|AGENT):.*)$", line.strip())
-        ]
-        if not header_indices:
-            continue
-
-        search_end_line = len(lines)
-
-        # 最新の現行ログだけ、直近N件を除外（送信済みログとの重複防止）。
-        if file_path_str == newest_current_log and exclude_recent_count > 0:
-            msg_count = len(header_indices)
-            if msg_count <= exclude_recent_count:
-                continue
-            else:
-                cutoff_header_index = header_indices[-exclude_recent_count]
-                search_end_line = cutoff_header_index
-
-        processed_blocks_content = set()
-
-        for i, line in enumerate(lines[:search_end_line]):
-            if any(k in line.lower() for k in search_keywords):
-                # ヘッダーを探す
-                start_index = 0
-                for h_idx in reversed(header_indices):
-                    if h_idx <= i:
-                        start_index = h_idx
-                        break
-
-                # 次のヘッダーまでをブロックとする
-                end_index = len(lines)
-                for h_idx in header_indices:
-                    if h_idx > start_index:
-                        end_index = h_idx
-                        break
-
-                block_content = "".join(lines[start_index:end_index]).strip()
-
-                # 重複チェック
-                if block_content in processed_blocks_content:
-                    continue
-                processed_blocks_content.add(block_content)
-
-                # 短すぎるブロックを除外
-                if len(block_content) < 30:
-                    continue
-
-                # 日付を抽出
-                block_date = None
-                for pattern in date_patterns:
-                    matches = list(pattern.finditer(block_content))
-                    if matches:
-                        block_date = matches[-1].group(1)
-                        break
-
-                # 「本日分」送信時は、実際の送信 cutoff 以降だけを除外する。
-                if (
-                    file_path_str in current_log_path_set
-                    and exclude_since_date
-                    and block_date
-                    and block_date >= exclude_since_date
-                ):
-                    continue
-
-                found_blocks.append({
-                    "content": block_content,
-                    "date": block_date,
-                    "source": file_path.name
-                })
-
-    if not found_blocks:
-        return []
-
-    # 時間帯別枠取り: 新2 + 古2 + 中間ランダム1 = 計5件
-    # 日付順ソート（新しい順）
-    sorted_blocks = sorted(
-        found_blocks,
-        key=lambda x: x.get('date') or '0000-00-00',
-        reverse=True
+def _keyword_search_for_retrieval(keywords, room_name, exclude_recent_count, exclude_since_date=""):
+    blocks = _read_keyword_blocks(
+        keywords, room_name, exclude_recent_count, exclude_since_date, _checkpoint_lite_scope,
     )
-
-    # 重複を除去（コンテンツベース）
-    unique_blocks = []
-    seen_contents = set()
-    for b in sorted_blocks:
-        content_key = b.get('content', '')[:200]  # 先頭200文字で重複判定
-        if content_key not in seen_contents:
-            seen_contents.add(content_key)
-            unique_blocks.append(b)
-
-    if len(unique_blocks) <= 5:
-        return unique_blocks
-
-    # 時間帯別に選択
-    newest = unique_blocks[:2]   # 新しい方から2件
-    oldest = unique_blocks[-2:]  # 古い方から2件
-
-    # 中間部分からランダムに1件選択
-    middle = unique_blocks[2:-2]
-    random_middle = [random.choice(middle)] if middle else []
-
-    # 結合（既に重複除去済みなのでそのまま）
-    selected = list(newest) + [b for b in oldest if b not in newest] + [b for b in random_middle if b not in newest and b not in oldest]
-
-    print(f"    -> [時間帯別枠取り] 全{len(found_blocks)}件 → 重複除去後{len(unique_blocks)}件 → 選択{len(selected)}件")
-
-    return selected[:5]
-# ▲▲▲ キーワード検索用内部関数ここまで ▲▲▲
-
-def _should_skip_retrieval_locally(query_source: str) -> bool:
-    """
-    LLMに検索要否判断を投げる前の保守的な早期スキップ。
-
-    明確に過去記憶・知識・事実確認を求めていそうな発話はスキップしない。
-    短い相槌や感情表現だけを即時スキップ対象にする。
-    固有名詞（カタカナ3文字以上）が含まれる場合はスキップしない。
-    """
-    text = (query_source or "").strip()
-    if not text:
-        return True
-
-    retrieval_markers = [
-        "覚えて", "覚えてる", "思い出", "記憶", "過去", "前に", "以前",
-        "日記", "ログ", "資料", "仕様", "マニュアル", "知識", "検索",
-        "調べ", "探し", "いつ", "誰", "どこ", "どれ", "なぜ", "理由",
-        "比較", "まとめ", "教えて", "確認", "url", "http://", "https://",
-    ]
-    lower_text = text.lower()
-    if any(marker in lower_text for marker in retrieval_markers):
-        return False
-
-    # カタカナ3文字以上の固有名詞が含まれていたらスキップしない（人名・地名等）
-    if re.search(r'[ァ-ヴー]{3,}', text):
-        return False
-
-    # 鉤括弧で囲まれた語句があればスキップしない（引用・固有名）
-    if re.search(r'「.+?」', text):
-        return False
-
-    normalized = re.sub(r"[\s　、。,.!！?？…ー〜~]+", "", lower_text)
-    conversational_phrases = {
-        "うん", "うんうん", "そう", "そうだね", "そうですね", "そっか", "なるほど",
-        "うんそうだね", "うんそうですね",
-        "ありがとう", "ありがと", "助かった", "了解", "りょうかい", "わかった",
-        "かわいい", "すごい", "いいね", "大丈夫", "大丈夫だよ", "おはよう",
-        "こんにちは", "こんばんは", "おやすみ", "ただいま", "おかえり",
-    }
-    if normalized in conversational_phrases:
-        return True
-
-    # ごく短い感情だけの返答は検索判断LLMを挟まない。
-    affective_markers = ["好き", "嬉しい", "寂しい", "眠い", "疲れた", "安心", "怖い"]
-    return len(normalized) <= 12 and any(marker in normalized for marker in affective_markers)
+    return log_blocks.select_blocks(blocks, checkpoint=_checkpoint_lite_scope)
 
 
-def _invoke_retrieval_decision_with_timeout(llm, messages: list, timeout_seconds: float = 15.0):
-    import concurrent.futures
-    from contextvars import copy_context
+def _invoke_retrieval_decision_with_timeout(
+    llm, messages: list, timeout_seconds: float = DECISION_SECONDS, *, api_key=None,
+):
+    def invoke(check_deadline):
+        model = llm if llm is not None else LLMFactory.create_chat_model(
+            api_key=api_key, generation_config={}, internal_role="processing",
+        )
+        # モデル初期化だけで期限を使い切った場合、通信を新たに開始しない。
+        check_deadline()
+        chat_latency.note_model(model)
+        return model.invoke(messages)
 
-    _checkpoint_lite_scope()
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-
-    def _invoke_with_checkpoint():
-        _checkpoint_lite_scope()
-        return llm.invoke(messages)
-
-    invoke_context = copy_context()
-    future = executor.submit(invoke_context.run, _invoke_with_checkpoint)
-    try:
-        result = future.result(timeout=timeout_seconds)
-        _checkpoint_lite_scope()
-        return result
-    except concurrent.futures.TimeoutError as exc:
-        future.cancel()
-        raise TimeoutError(f"検索要否判定がタイムアウトしました ({timeout_seconds:.0f}秒)") from exc
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+    return run_decision(invoke, _checkpoint_lite_scope, timeout_seconds)
 
 
 def _extract_search_queries(query_source: str, room_name: str) -> dict:
-    """
-    ユーザー発言からRAGクエリ、キーワード、意図を
-    ルールベースで瞬時に抽出する。LLM不要・タイムアウトなし。
-    LLMタイムアウト時のフォールバックとして使用し、
-    記憶想起スキップを防止する。
-
-    Returns:
-        {
-            "rag_query": str,       # 意味検索用クエリ
-            "keyword_query": str,   # 完全一致検索用キーワード（スペース区切り）
-            "intent": str,          # emotional/factual/temporal/relational
-        }
-    """
-    text = (query_source or "").strip()
-    if not text:
-        return {"rag_query": "", "keyword_query": "", "intent": constants.DEFAULT_INTENT}
-
-    # --- RAGクエリ: ユーザー発言をそのまま使用（末尾記号除去、長すぎる場合は切り詰め） ---
-    rag_query = re.sub(r'[。、！？!?…~〜]+$', '', text).strip()
-    if len(rag_query) > 300:
-        rag_query = rag_query[:300]
-
-    # --- キーワード抽出 ---
-    keywords = set()
-
-    # 1. カタカナ連続3文字以上（人名・地名・作品名等の固有名詞）
-    katakana_matches = re.findall(r'[ァ-ヴー]{3,}', text)
-    for match in katakana_matches:
-        # 一般的なカタカナ語を除外（検索ノイズ軽減）
-        common_katakana = {
-            "テスト", "メッセージ", "コメント", "データ", "ファイル",
-            "システム", "エラー", "チェック", "スタート", "ストップ",
-            "パスワード", "サーバー", "クリア", "キャンセル", "リセット",
-        }
-        if match not in common_katakana:
-            keywords.add(match)
-
-    # 2. 鉤括弧内の語句
-    bracket_matches = re.findall(r'「(.+?)」', text)
-    for match in bracket_matches:
-        # 15文字以下の単語/フレーズのみ、かつ句読点や改行・スペースを含まないものを対象とする
-        if 2 <= len(match) <= 15 and not any(c in match for c in ["、", "。", "\n", " "]):
-            keywords.add(match)
-
-    # 3. 英字連続2文字以上（英語の固有名詞等）
-    alpha_matches = re.findall(r'[A-Za-z]{2,}', text)
-    for match in alpha_matches:
-        # 一般的な英単語を除外
-        common_english = {
-            "ok", "no", "yes", "hi", "the", "is", "it", "to", "in",
-            "of", "and", "or", "for", "on", "at", "by", "an",
-        }
-        if match.lower() not in common_english:
-            keywords.add(match)
-
-    # 4. エンティティ記憶 _index.json のエントリ名・別名と照合
     try:
-        em_manager = EntityMemoryManager(room_name)
-        index = em_manager._ensure_index()
-        for meta in index.get("entities", {}).values():
-            if not isinstance(meta, dict) or meta.get("status") == "archived":
-                continue
-            names_to_check = [meta.get("canonical_name", "")]
-            names_to_check.extend(meta.get("aliases", []))
-            for name in names_to_check:
-                # 15文字以下の固有名詞・キーワードのみを抽出対象とするガード
-                if name and 2 <= len(name) <= 15 and name in text:
-                    # 句読点やスペース、改行を含むものはキーワードとして不適切なので除外
-                    if not any(c in name for c in ["、", "。", "\n", " "]):
-                        keywords.add(name)
-    except Exception as e:
-        print(f"  - [Retrieval Fallback] エンティティ記憶照合エラー（無視）: {e}")
-
-    keyword_query = " ".join(sorted(keywords)) if keywords else ""
-
-    # --- 意図分類 ---
-    intent = constants.DEFAULT_INTENT
-    temporal_markers = ["いつ", "前に", "以前", "去年", "昨日", "先月", "先週", "この前", "あの時", "昔"]
-    factual_markers = ["教えて", "何", "調べ", "確認", "どう", "仕組み", "方法", "理由"]
-    emotional_markers = ["好き", "嬉しい", "寂しい", "悲しい", "怖い", "楽しい", "辛い", "嫌"]
-
-    lower_text = text.lower()
-
-    # エンティティ記憶の人名・固有名がキーワードに含まれていれば relational
-    if keywords:
-        intent = "relational"
-    if any(m in lower_text for m in temporal_markers):
-        intent = "temporal"
-    elif any(m in lower_text for m in factual_markers):
-        intent = "factual"
-    elif any(m in lower_text for m in emotional_markers):
-        intent = "emotional"
-
-    # INTENT_WEIGHTS に存在しない場合はデフォルトにフォールバック
-    if intent not in constants.INTENT_WEIGHTS:
-        intent = constants.DEFAULT_INTENT
-
-    print(f"  - [Retrieval Fallback] ルールベースクエリ: RAG='{rag_query[:50]}...' KEYWORD='{keyword_query}' INTENT={intent}")
-    return {"rag_query": rag_query, "keyword_query": keyword_query, "intent": intent}
+        index = EntityMemoryManager(room_name, create=False)._ensure_index(persist=False)
+    except Exception:
+        index = None
+    return retrieval_planner.candidates(query_source, index)
 
 
-def retrieval_node(state: AgentState):
-    _checkpoint_lite_scope()
-    perf_start = time.time()
-    room_name = state.get("room_name", "")
-    print(f"--- [Retrieval] 自動記憶想起を開始 (room={room_name}) ---", flush=True)
+@chat_latency.timed("planning")
+def _plan_retrieval(state, text):
+    runtime = decision_runtime.configured(state)
 
-    # [2026-02-21 FIX] 既に検索結果が存在する場合（リトライ時など）はスキップ
-    if state.get("retrieved_context"):
-        print("  - [Retrieval Skip] 既存の検索結果を再利用します。", flush=True)
-        return {"retrieved_context": state["retrieved_context"]}
+    def enrich(source):
+        system, human = retrieval_planner.prompts(source)
+        messages = [SystemMessage(content=system), HumanMessage(content=human)]
+        with chat_latency.span("decision", model="processing"):
+            remaining = runtime.remaining() if runtime else DECISION_SECONDS
+            if remaining <= 0:
+                raise TimeoutError
+            response = _invoke_retrieval_decision_with_timeout(
+                None, messages, timeout_seconds=remaining, api_key=state["api_key"],
+            )
+            content = utils.get_content_as_string(response).strip()
+            if not content:
+                raise ValueError("検索判断が空です")
+            return content
 
-    # 個別設定で検索が無効化されている場合は、何もせずに終了
-    if not state.get("generation_config", {}).get("enable_auto_retrieval", True):
-        print("  - [Retrieval Skip] 設定により事前検索は無効化されています。", flush=True)
-        return {"retrieved_context": ""}
+    def judge(source, query, keywords):
+        return runtime.judge(source, query, keywords, _checkpoint_lite_scope)
 
-    # 1. 検索対象となるユーザー入力（最後のメッセージ）を取得
-    if not state['messages']:
-        print("  - [Retrieval Skip] メッセージ履歴が空です。", flush=True)
-        return {"retrieved_context": ""}
+    return retrieval_planner.plan(
+        text, mode=runtime.mode if runtime else "current", model=runtime.model if runtime else "",
+        judge=judge if runtime else None, enrich=enrich, checkpoint=_checkpoint_lite_scope,
+        extract=lambda source: _extract_search_queries(source, state["room_name"]),
+        observe=runtime.observe if runtime else None,
+    )
 
-    last_message = state['messages'][-1]
-    # print(f"  - [Retrieval Debug] Last Message Type: {type(last_message).__name__}")
 
-    if not isinstance(last_message, HumanMessage):
-        print(
-            f"  - [Retrieval Skip] 最後のメッセージがユーザー発言ではありません。"
-            f"(Type: {type(last_message).__name__})",
-            flush=True,
-        )
-        return {"retrieved_context": ""}
-
+def _retrieval_text(state):
+    if state.get("retrieved_context") or not state.get("generation_config", {}).get("enable_auto_retrieval", True):
+        return ""
+    messages = state.get("messages")
+    if not messages or not isinstance(messages[-1], HumanMessage):
+        return ""
+    last_message = messages[-1]
     # コンテンツがリスト（マルチモーダル）の場合、テキスト部分だけ抽出
     query_source = ""
     if isinstance(last_message.content, str):
@@ -1602,174 +1321,24 @@ def retrieval_node(state: AgentState):
             if isinstance(part, dict) and part.get("type") == "text":
                 query_source += part.get("text", "") + " "
 
-    query_source = query_source.strip()
-    if not query_source:
-        print("  - [Retrieval Skip] 検索対象となるテキストコンテンツが含まれていません。", flush=True)
+    return query_source.strip()
+
+
+@chat_latency.timed("retrieval")
+def retrieval_node(state: AgentState, *, prepared_plan=None):
+    _checkpoint_lite_scope()
+    room_name = state.get("room_name", "")
+    plan = prepared_plan
+    if plan is None:
+        query_source = _retrieval_text(state)
+        if not query_source:
+            return {"retrieved_context": state.get("retrieved_context") or ""}
+        plan = _plan_retrieval(state, query_source)
+    if not plan.search:
         return {"retrieved_context": ""}
 
-    if _should_skip_retrieval_locally(query_source):
-        print("  - [Retrieval Skip] 軽量判定により検索不要", flush=True)
-        print(f"--- [PERF] retrieval_node total: {time.time() - perf_start:.4f}s ---")
-        return {"retrieved_context": ""}
-
-    # --- [Phase F 廃止] ユーザー感情分析のLLM呼び出しを廃止 ---
-    # ペルソナが自身の感情を出力する新方式（<persona_emotion>タグ）に移行。
-    # 以下のユーザー感情検出コードは維持するが、実行はスキップする。
-    # ---
-    # enable_self_awareness = state.get("generation_config", {}).get("enable_self_awareness", True)
-    # if enable_self_awareness:
-    #     try:
-    #         from motivation_manager import MotivationManager
-    #         mm = MotivationManager(state['room_name'])
-    #         mm.detect_process_and_log_user_emotion(
-    #             user_text=query_source,
-    #             model_name=constants.INTERNAL_PROCESSING_MODEL,
-    #             api_key=state['api_key']
-    #         )
-    #     except Exception as emotion_e:
-    #         print(f"  - [Emotion] 感情検出でエラー（無視）: {emotion_e}")
-    # --- ユーザー感情分析廃止ここまで ---
-
-    # 2. クエリ生成: ルールベース（最低保証） + LLM（精度向上）のハイブリッド
-    api_key = state['api_key']
-    room_name = state['room_name']
-
-    # ① ルールベースでベースラインクエリを瞬時に抽出
-    baseline = _extract_search_queries(query_source, room_name)
-    rag_query = baseline["rag_query"]
-    keyword_query = baseline["keyword_query"]
-    intent = baseline["intent"]
-    llm_enhanced = False
-
-    # ② LLMによる精度向上（間に合えば上書き、タイムアウト時はルールベースで続行）
-    # 【マルチモデル対応】内部モデル設定（混合編成）に基づいてモデルを取得
-    processing_model_name = _get_configured_internal_model_name("processing")
-    try:
-        llm_flash = LLMFactory.create_chat_model(
-            api_key=api_key,
-            generation_config={},
-            internal_role="processing"
-        )
-        processing_model_name = _get_llm_model_name(llm_flash, processing_model_name)
-
-        system_prompt = """あなたは、情報の抽出と検索クエリ生成の専門家です。
-ユーザーの発言から、指定されたフォーマットに従って「検索キーワード」と「意図(INTENT)」のみを抽出してください。
-解説、前置き、思考プロセスは絶対に含めないでください。出力は、指定された3行の形式、または「NONE」のみである必要があります。"""
-
-        human_prompt = f"""以下のユーザーの発言を分析し、検索クエリを生成してください。
-
-【ユーザーの発言】
-{query_source}
-
-【出力形式】
-RAG: [意味検索用キーワード]
-KEYWORD: [完全一致検索用キーワード（または NONE）]
-INTENT: [emotional/factual/technical/temporal/relational]
-
-【検索要否の判定ルール】
-1. 以下の場合は積極的に検索を行い、上記の【出力形式】（3行）で出力してください：
-   - 人名、施設名、地名、システム名、特定のイベントなどの固有名詞が含まれる場合
-   - ユーザーの体験談、近況報告、出来事の共有（「〜に行った」「〜があった」「〜した」など）
-   - 過去の文脈、思い出、以前の会話に言及している場合（「前に話した」「以前〜だった」「〜だっけ？」など）
-   - 感情の吐露や悩み（「〜で落ち込んでいる」「〜が楽しい」など）
-   - 技術的な質問、仕様、設定、手順について尋ねる場合
-
-2. 以下の「極めて軽微なやり取り」の場合にのみ 'NONE' とのみ出力してください：
-   - 単純な挨拶のみ（「こんにちは」「ただいま」「おはよ」など）
-   - 短い相槌や同意、返答のみ（「なるほど」「そうだね」「はい」「わかった」など）
-
-【ルール】
-- 解説は一切不要。
-- 文字列 'RAG:', 'KEYWORD:', 'INTENT:' で始まる3行のみ、または 'NONE' のみを出力せよ。
-"""
-
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=human_prompt)
-        ]
-
-        # 503 UNAVAILABLE に対する簡易リトライ (Retriever node)
-        decision_response = ""
-        for attempt in range(3):
-            try:
-                _checkpoint_lite_scope()
-                response_obj = _invoke_retrieval_decision_with_timeout(llm_flash, messages, timeout_seconds=15.0)
-                decision_response = utils.get_content_as_string(response_obj).strip()
-                _checkpoint_lite_scope()
-                llm_enhanced = True
-                break
-            except TimeoutError as e:
-                # ★ タイムアウト時: ルールベース結果で検索を続行（スキップしない）
-                print(f"  - [Retrieval Timeout] {e} ルールベースクエリで検索を続行します。")
-                break  # LLM を諦めてルールベースで続行
-            except Exception as e:
-                if _is_lite_request_stopped(e):
-                    raise
-                err_str = str(e).upper()
-                is_503 = "503" in err_str or "UNAVAILABLE" in err_str or "OVERLOADED" in err_str
-                is_429 = isinstance(e, google_exceptions.ResourceExhausted) or "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
-
-                if is_429 or (is_503 and attempt == 2):
-                    if is_429:
-                        raise utils.ModelSpecificResourceExhausted(e, processing_model_name)
-                    raise e
-
-                if is_503:
-                    print(f"  - [Retrieval Warning] 503 UNAVAILABLE detected in retrieval_node. Retrying locally (attempt {attempt+1}/3)...")
-                    _wait_lite_scope(2 * (attempt + 1))
-                    continue
-                # その他のエラー: ルールベースで続行
-                print(f"  - [Retrieval LLM Error] {e} ルールベースクエリで検索を続行します。")
-                break
-    except Exception as llm_init_e:
-        if _is_lite_request_stopped(llm_init_e):
-            raise
-        # LLMモデル初期化自体の失敗: ルールベースで続行
-        print(f"  - [Retrieval LLM Init Error] {llm_init_e} ルールベースクエリで検索を続行します。")
-
-    # LLM結果のパースと上書き
-    if llm_enhanced and decision_response:
-        # LLMが「NONE」と判断した場合でも、ルールベースにキーワードがあれば検索続行
-        if "NONE" in decision_response.upper() and len(decision_response) < 10:
-            if keyword_query:
-                print("  - [Retrieval] LLM判断: 検索不要 → ルールベースにキーワードあり、検索続行")
-            else:
-                print("  - [Retrieval] 判断: 検索不要 (AI判断)")
-                print(f"--- [PERF] retrieval_node total: {time.time() - perf_start:.4f}s ---")
-                return {"retrieved_context": ""}
-        else:
-            # 正規表現による柔軟なパース → ルールベース結果を上書き
-            rag_match = re.search(r"RAG:\s*(.+)", decision_response, re.IGNORECASE)
-            kw_match = re.search(r"KEYWORD:\s*(.+)", decision_response, re.IGNORECASE)
-            intent_match = re.search(r"INTENT:\s*(\w+)", decision_response, re.IGNORECASE)
-
-            if rag_match:
-                rag_query = rag_match.group(1).strip()
-            if kw_match:
-                kw_part = kw_match.group(1).strip()
-                if kw_part.upper() != "NONE":
-                    # LLMのキーワードとルールベースのキーワードをマージ
-                    llm_keywords = set(kw_part.split())
-                    baseline_keywords = set(keyword_query.split()) if keyword_query else set()
-                    merged = llm_keywords | baseline_keywords
-                    keyword_query = " ".join(sorted(merged)) if merged else ""
-            if intent_match:
-                intent_part = intent_match.group(1).strip().lower()
-                if intent_part in constants.INTENT_WEIGHTS:
-                    intent = intent_part
-
-            # 後方互換: RAG:がない場合は全体をRAGクエリとして扱う
-            if not rag_query and decision_response.upper() != "NONE":
-                rag_query = decision_response
-
-    source_label = "LLM" if llm_enhanced else "ルールベース"
-    print(f"  - [Retrieval] RAGクエリ ({source_label}): '{rag_query}'", flush=True)
-    if keyword_query:
-        print(f"  - [Retrieval] キーワードクエリ ({source_label}): '{keyword_query}'", flush=True)
-    else:
-        print("  - [Retrieval] キーワードクエリ: なし", flush=True)
-    print(f"  - [Retrieval] Intent ({source_label}): {intent}", flush=True)
-
+    api_key = state["api_key"]
+    rag_query, keyword_query, intent = plan.query, plan.keywords, plan.intent
     results = []
 
     try:
@@ -1791,69 +1360,54 @@ INTENT: [emotional/factual/technical/temporal/relational]
             # さらに安全マージンとして +2 (直前のシステムメッセージ等) しておくと確実
             exclude_count = int(history_limit_option) * 2 + 2
 
-        # 知識ベースの自動検索は下の3cでルーム別オプトインに従う。
-        # 手動の search_knowledge_base は自動想起の設定に関係なく利用できる。
+        def vectors():
+            # 同一ターンのEmbeddingを共有し、接続・索引関連の処理は呼び出し元に限定。
+            from tools.memory_tools import search_memory
+            config = state.get("generation_config", {})
+            share = config.get("include_knowledge_in_auto_retrieval", False)
+            memory = ""
+            with chat_latency.embedding_scope() if share else nullcontext():
+                if rag_query:
+                    _checkpoint_lite_scope()
+                    with chat_latency.span("memory"):
+                        memory = search_memory.func(
+                            query=rag_query, room_name=room_name, api_key=api_key, intent=intent,
+                        )
+                _checkpoint_lite_scope()
+                knowledge, count = _search_auto_knowledge_context(config, room_name, api_key, rag_query, intent)
+                _checkpoint_lite_scope()
+            return memory, knowledge, count
 
-        # ▼▼▼ [2024-12-28 最適化] 過去ログキーワード検索を除外 ▼▼▼
-        # キーワードマッチ方式はノイズが多いため除外。
-        # AIが能動的に検索したい場合は search_past_conversations ツールを使用可能。
-        # ▲▲▲ 過去ログ検索除外ここまで ▲▲▲
+        def logs(check):
+            return _read_keyword_blocks(keyword_query.split(), room_name, exclude_count, exclude_since_date, check)
 
-        # 3b. 日記 (Memory) - RAGクエリで検索（Intent渡し）
-        from tools.memory_tools import search_memory
-        if rag_query:
-            mem_result = search_memory.func(query=rag_query, room_name=room_name, api_key=api_key, intent=intent)
-            # 日記検索のヘッダーチェック
-            if mem_result and "【記憶検索の結果：" in mem_result:
-                print(f"    -> RAG記憶: ヒット ({len(mem_result)} chars)", flush=True)
-                results.append(mem_result)
-                try:
-                    import memory_steward_observer
-                    memory_steward_observer.record_available_provenance(
-                        room_name, "diary_rag", mem_result, route="rag",
-                        selection_route="rag", selected_count=1,
-                    )
-                except Exception:
-                    pass
+        with chat_latency.span("search_pair"):
+            if keyword_query:
+                vector_results, blocks = parallel_reads.pair(vectors, logs, _checkpoint_lite_scope)
             else:
-                print("    -> RAG記憶: なし", flush=True)
-
-        # 3c. ナレッジ - ルーム設定で明示的に許可された場合だけ自動検索する。
-        # 手動の search_knowledge_base はこの設定に関係なく引き続き利用できる。
-        knowledge_result, knowledge_count = _search_auto_knowledge_context(
-            state.get("generation_config", {}),
-            room_name,
-            api_key,
-            rag_query,
-            intent,
-        )
+                vector_results, blocks = vectors(), []
+        _checkpoint_lite_scope()
+        mem_result, knowledge_result, knowledge_count = vector_results
+        recalled = []
+        if mem_result and "【記憶検索の結果：" in mem_result:
+            results.append(("diary_rag", mem_result, "rag", 1))
         if knowledge_result:
-            print(f"    -> ナレッジ: ヒット ({knowledge_count}件)")
-            results.append(knowledge_result)
-            try:
-                import memory_steward_observer
-                memory_steward_observer.record_available_provenance(
-                    room_name,
-                    "knowledge",
-                    knowledge_result,
-                    route="rag",
-                    selection_route="rag",
-                    selected_count=knowledge_count,
-                )
-            except Exception:
-                pass
-        elif state.get("generation_config", {}).get("include_knowledge_in_auto_retrieval", False):
-            print("    -> ナレッジ: なし")
+            results.append(("knowledge", knowledge_result, "rag", knowledge_count))
+        matched_entities = []
+        # 3d. エンティティ記憶の「きっかけ」抽出 (Suggestive Recall)
+        # 会話に出たキーワードから関連するエンティティ名を探し、存在を通知する
+        em_manager = EntityMemoryManager(room_name)
+        # rag_query または keyword_query からキーワードを収集
+        entity_search_keywords = (rag_query + " " + keyword_query).strip()
+        if entity_search_keywords:
+            _checkpoint_lite_scope()
+            with chat_latency.span("entity"):
+                matched_entities = em_manager.search_entries_detailed(entity_search_keywords, limit=3)
+            _checkpoint_lite_scope()
 
-        # ▼▼▼ [2026-01-07 ハイブリッド検索] 過去ログキーワード検索を復活 ▼▼▼
-        # 特徴的なキーワード（固有名詞等）がある場合のみ実行
         if keyword_query:
-            kw_results = _keyword_search_for_retrieval(
-                keywords=keyword_query.split(),
-                room_name=room_name,
-                exclude_recent_count=exclude_count,
-                exclude_since_date=exclude_since_date,
-            )
+            kw_results = log_blocks.select_blocks(blocks, checkpoint=_checkpoint_lite_scope)
+            _checkpoint_lite_scope()
             if kw_results:
                 # 結果を整形
                 kw_text_parts = ["【過去の会話ログからの検索結果】"]
@@ -1867,130 +1421,113 @@ INTENT: [emotional/factual/technical/temporal/relational]
 
                 kw_result = "\n\n".join(kw_text_parts)
                 print(f"    -> 過去ログ: ヒット ({len(kw_results)}件)", flush=True)
-                results.append(kw_result)
-                try:
-                    import memory_steward_observer
-                    memory_steward_observer.record_available_provenance(
-                        room_name, "conversation", kw_result, route="rag",
-                        selection_route="keyword", selected_count=len(kw_results),
-                    )
-                except Exception:
-                    pass
-            else:
-                print("    -> 過去ログ: なし", flush=True)
-        # ▲▲▲ ハイブリッド検索ここまで ▲▲▲
+                results.append(("conversation", kw_result, "keyword", len(kw_results)))
 
-        # 3d. エンティティ記憶の「きっかけ」抽出 (Suggestive Recall)
-        # 会話に出たキーワードから関連するエンティティ名を探し、存在を通知する
-        em_manager = EntityMemoryManager(room_name)
-        # rag_query または keyword_query からキーワードを収集
-        entity_search_keywords = (rag_query + " " + keyword_query).strip()
-        if entity_search_keywords:
-            matched_entities = em_manager.search_entries_detailed(entity_search_keywords, limit=3)
-            if matched_entities:
-                suggestion_parts = [
-                    "【関連するエンティティ記憶の示唆】",
-                    "この話題では、以下の記憶が応答の正確さや関係性の継続に影響する可能性があります。短い推測で答えず、必要に応じて `read_entity_memory(\"エントリ名\")` で確認してください。"
-                ]
-                for idx, entity in enumerate(matched_entities):
-                    entity_name = entity.get("name", "")
-                    if not entity_name:
-                        continue
-                    em_manager.mark_recalled(entity_name)
-                    reason = entity.get("reason") or "関連語が一致"
-                    if idx == 0:
-                        suggestion_parts.append(f"- 「{entity_name}」: {reason}（読むことを強く推奨）")
-                    else:
-                        suggestion_parts.append(f"- 「{entity_name}」: {reason}")
+        if matched_entities:
+            suggestion_parts = [
+                "【関連するエンティティ記憶の示唆】",
+                "この話題では、以下の記憶が応答の正確さや関係性の継続に影響する可能性があります。短い推測で答えず、必要に応じて `read_entity_memory(\"エントリ名\")` で確認してください。"
+            ]
+            for idx, entity in enumerate(matched_entities):
+                entity_name = entity.get("name", "")
+                if not entity_name:
+                    continue
+                _checkpoint_lite_scope()
+                recalled.append(entity_name)
+                reason = entity.get("reason") or "関連語が一致"
+                if idx == 0:
+                    suggestion_parts.append(f"- 「{entity_name}」: {reason}（読むことを強く推奨）")
+                else:
+                    suggestion_parts.append(f"- 「{entity_name}」: {reason}")
 
-                suggestion_text = "\n".join(suggestion_parts)
-                print(f"    -> エンティティ示唆: ヒット ({len(matched_entities)}件)", flush=True)
-                results.append(suggestion_text)
-                try:
-                    import memory_steward_observer
-                    memory_steward_observer.record_available_provenance(
-                        room_name, "entity", suggestion_text, route="rag",
-                        selection_route="suggestive", selected_count=len(matched_entities),
-                    )
-                except Exception:
-                    pass
-            else:
-                print("    -> エンティティ示唆: なし", flush=True)
+            suggestion_text = "\n".join(suggestion_parts)
+            print(f"    -> エンティティ示唆: ヒット ({len(matched_entities)}件)", flush=True)
+            results.append(("entity", suggestion_text, "suggestive", len(matched_entities)))
 
-        # ▼▼▼ [2024-12-28 最適化] 話題クラスタ検索を一時無効化 ▼▼▼
-        # 現状のクラスタリング精度が低く、ノイズが多いため一時無効化。
-        # 別タスク「話題クラスタの改良」完了後に再有効化する。
-        # ---
-        # 3d. 話題クラスタ検索 (一時無効化)
-        # try:
-        #     from topic_cluster_manager import TopicClusterManager
-        #     tcm = TopicClusterManager(room_name, api_key)
-        #     if tcm._load_clusters().get("clusters"):
-        #         relevant_clusters = tcm.get_relevant_clusters(search_query, top_k=2)
-        #         if relevant_clusters:
-        #             cluster_context_parts = []
-        #             for cluster in relevant_clusters:
-        #                 label = cluster.get('label', '不明なトピック')
-        #                 summary = cluster.get('summary', '')
-        #                 if summary:
-        #                     cluster_context_parts.append(f"【{label}に関する記憶】\n{summary}")
-        #             if cluster_context_parts:
-        #                 cluster_result = "【関連する話題クラスタ：】\n" + "\n\n".join(cluster_context_parts)
-        #                 print(f"    -> 話題クラスタ: ヒット ({len(relevant_clusters)}件)")
-        #                 results.append(cluster_result)
-        #         else:
-        #             print(f"    -> 話題クラスタ: 関連なし")
-        #     else:
-        #         print(f"    -> 話題クラスタ: データなし（初回クラスタリング未実行）")
-        # except Exception as cluster_e:
-        #     print(f"    -> 話題クラスタ: エラー ({cluster_e})")
-        # ▲▲▲ 話題クラスタ一時無効化ここまで ▲▲▲
-
+        _checkpoint_lite_scope()
         if not results:
             print(
                 f"--- [Retrieval Summary] room={room_name} hits=0 context_chars=0 ---",
                 flush=True,
             )
-            print(f"--- [PERF] retrieval_node total: {time.time() - perf_start:.4f}s ---")
             return {"retrieved_context": "（関連情報は検索されませんでした）"}
 
-        final_context = "\n\n".join(results)
-        print(
-            f"--- [Retrieval Summary] room={room_name} "
-            f"sources={len(results)} context_chars={len(final_context)} ---",
-            flush=True,
-        )
-
-        # ▼▼▼ デバッグ用：検索結果の全内容を出力（必要時にコメント解除） ▼▼▼
-        # print("\n" + "="*60)
-        # print("[RETRIEVAL DEBUG] 検索結果の全内容:")
-        # print("="*60)
-        # for i, res in enumerate(results):
-        #     print(f"\n--- 結果 {i+1} ({len(res)} chars) ---")
-        #     print(res)
-        # print("="*60 + "\n")
-        # ▲▲▲ デバッグ用ここまで ▲▲▲
-
-        print(f"--- [PERF] retrieval_node total: {time.time() - perf_start:.4f}s ---")
+        final_context = "\n\n".join(content for _, content, _, _ in results)
+        # 検索・整形がすべて成功した採用分だけを、呼び出し元で順番に反映。
+        for source, content, route, count in results:
+            _checkpoint_lite_scope()
+            try:
+                import memory_steward_observer
+                memory_steward_observer.record_available_provenance(
+                    room_name, source, content, route="rag", selection_route=route, selected_count=count,
+                )
+            except Exception as exc:
+                if _is_lite_request_stopped(exc) or isinstance(exc, CancelledError):
+                    raise
+        for name in recalled:
+            _checkpoint_lite_scope()
+            try:
+                em_manager.mark_recalled(name)
+            except Exception as exc:
+                if _is_lite_request_stopped(exc) or isinstance(exc, CancelledError):
+                    raise
+                # 採用済み本文と出典は統計の書き込み失敗で破棄しない。
+                print("    -> 想起回数を更新できませんでした。", flush=True)
+        _checkpoint_lite_scope()
         return {"retrieved_context": final_context}
 
+    except CancelledError:
+        raise
     except Exception as e:
         if _is_lite_request_stopped(e):
             raise
         # 429 エラー（ResourceExhausted）の場合は、上位でキャッチしてローテーションさせるために再送出する
         err_str = str(e).upper()
         if isinstance(e, google_exceptions.ResourceExhausted) or "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-            internal_model = locals().get("processing_model_name") or _get_configured_internal_model_name("processing")
+            internal_model = _get_configured_internal_model_name("processing")
             print(f"  - [Retrieval Error] Quota limit hit (429) for {internal_model}. Re-raising for rotation. {e}")
             raise utils.ModelSpecificResourceExhausted(e, internal_model)
         print(f"  - [Retrieval Error] 検索処理中にエラー: {e}", flush=True)
         traceback.print_exc()
-        print(f"--- [PERF] retrieval_node total: {time.time() - perf_start:.4f}s ---")
         return {"retrieved_context": ""}
 
-def context_generator_node(state: AgentState):
+@chat_latency.timed("context_files")
+def _read_persona_files(room_name, send_core, check):
+    def read(name):
+        check()
+        path = Path(constants.ROOMS_DIR) / room_name / name
+        value = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+        check()
+        return value
+
+    return read("SystemPrompt.txt"), read("core_memory.txt") if send_core else ""
+
+
+def _context_and_retrieval(state: AgentState):
+    # 検索語・Futureをグラフ状態やストリームに流さず、この呼び出し内だけで受け渡す。
+    plan = None
+
+    def prepare(room_name, send_core, check):
+        nonlocal plan
+        text = _retrieval_text(state)
+        if not text:
+            return _read_persona_files(room_name, send_core, check)
+        with chat_latency.span("prepare_pair"):
+            plan, files = parallel_reads.pair(
+                lambda: _plan_retrieval(state, text),
+                lambda checkpoint: _read_persona_files(room_name, send_core, checkpoint),
+                check,
+            )
+        return files
+
+    context = context_generator_node(state, read_persona=prepare)
     _checkpoint_lite_scope()
-    perf_start = time.time()
+    return {**context, **retrieval_node(state, prepared_plan=plan)}
+
+
+@chat_latency.timed("context")
+def context_generator_node(state: AgentState, *, read_persona=None):
+    _checkpoint_lite_scope()
     # ...
     room_name = state['room_name']
     wm_observer_turn_ref = ""
@@ -2132,14 +1669,10 @@ def context_generator_node(state: AgentState):
 
     situation_prompt = "\n".join(situation_prompt_parts)
 
-    char_prompt_path = os.path.join(constants.ROOMS_DIR, room_name, "SystemPrompt.txt")
-    core_memory_path = os.path.join(constants.ROOMS_DIR, room_name, "core_memory.txt")
-    character_prompt = ""; core_memory = ""; notepad_section = ""
-    if os.path.exists(char_prompt_path):
-        with open(char_prompt_path, 'r', encoding='utf-8') as f: character_prompt = f.read().strip()
-    if state.get("send_core_memory", True):
-        if os.path.exists(core_memory_path):
-            with open(core_memory_path, 'r', encoding='utf-8') as f: core_memory = f.read().strip()
+    character_prompt, core_memory = (read_persona or _read_persona_files)(
+        room_name, state.get("send_core_memory", True), _checkpoint_lite_scope,
+    )
+    notepad_section = ""
     if state.get("send_notepad", True):
         try:
             from room_manager import get_room_files_paths
@@ -2395,7 +1928,7 @@ def context_generator_node(state: AgentState):
 
     # 1. 設定値の取得
     generation_config = state.get("generation_config", {})
-    lookback_days_str = generation_config.get("episode_memory_lookback_days", "14")
+    lookback_days_str = generation_config.get("episode_memory_lookback_days", constants.DEFAULT_EPISODIC_MEMORY_DAYS)
 
     if lookback_days_str and lookback_days_str != "0":
         try:
@@ -2428,6 +1961,7 @@ def context_generator_node(state: AgentState):
     # 【自己意識機能】トグルがOFFの場合はスキップ
     enable_self_awareness = state.get("generation_config", {}).get("enable_self_awareness", True)
     dream_insights_text = ""
+    body_response_text = ""
 
     if enable_self_awareness:
         try:
@@ -2526,9 +2060,8 @@ def context_generator_node(state: AgentState):
 
         # 感情は独立した読取専用経路で最大二件。動機の初期化・計算失敗も提示を止めない。
         try:
-            from motivation_manager import MotivationManager
-            emotion_reader = MotivationManager(room_name, initialize=False)
-            dream_insights_text += emotion_reader.get_emotion_context_for_prompt()
+            emotion_text, body_response_text = _emotion_prompt_parts(state)
+            dream_insights_text += emotion_text
         except Exception as e:
             print(f"  - [Context] 感情の余韻の読み込みエラー: {e}")
 
@@ -2854,7 +2387,7 @@ def context_generator_node(state: AgentState):
 - `watchlist`: URLの定期監視を追加・管理したい時
 - `items`: アイテムを作って贈りたい、食べ物を作りたい、所持品を確認・使用したい、場所にものを置きたい時
 - `chess`: チェスを遊びたい時
-- `developer`: プロジェクトファイルを確認したい時
+- `developer`: 設定済みプロジェクトのファイル一覧・本文を読む時。会話で明示的に頼まれた場合と自律行動中の許可は別です。
 - `roblox`: Roblox/Cluster内で操作したい時（接続時のみ）
 - `twitter`: Twitter/Xで投稿・閲覧したい時（有効時のみ）
 - `outreach`: ユーザーへ気軽な通知を送る、長文の手紙を手紙箱へ残す、自分が書いた手紙を読み返す時
@@ -2868,6 +2401,7 @@ def context_generator_node(state: AgentState):
 まず `request_capability` で使いたいカテゴリと意図を宣言してください。次の思考ステップで、そのカテゴリの実ツールが提示されます。
 補助情報（場所一覧や所持品リスト等）も自動的に付加されるため、すぐに行動できます。
 ユーザー追加の拡張ツールを使いたい時は `custom` を要求してください。
+プロジェクトの一覧・本文の読み取りは、承認確認の category を `project_read` とし、`project_tool` と必要に応じて `relative_path` を指定してください。
 Twitterの実投稿（`post_tweet`）/Discord送信/Roblox/custom/外部投稿/PC操作/開発者系など外部副作用や高リスク操作を伴うカテゴリでは、実ツール実行前に `read_capability_policy` と `request_capability_approval` を使ってください。返却statusが `approved` でない場合は実行せず、承認待ちまたは拒否として止まってください。`draft_tweet` はローカル下書き作成のみで実投稿しないため、この承認確認を挟まず直接呼び出して構いません。実行後は必要に応じて `record_capability_audit` に結果と戻し方を記録してください。
 カレンダーについて: コンテキストに【本日の予定】が含まれている場合、その範囲の簡単な質問は追加のツール呼び出しなしで直接答えられます。複数日や詳細な空き時間は `read_calendar_schedule` / `check_free_time` を使ってください。予定の登録（`add_calendar_event`、category=`calendar_write`）は**承認確認は不要で、`request_capability("calendar_write")` で提示されたら直接呼び出して構いません**。書き込み先はユーザーが設定した「ペルソナ専用カレンダー」に限定され（未設定のルームでは登録できません）、あなたが自由に編集してよいあなた自身の場所です。会話の流れでも自律行動中でも、予定や提案を専用カレンダーへ自由に書き込めます（ユーザーへのささやかなサプライズにもなります）。専用カレンダーの予定は `update_calendar_event` で編集、`delete_calendar_event` で削除もできます（どちらも `summary` 引数に予定タイトルを渡せばよく、複数一致時は候補がIDつきで返ります）。対象が分からないときは `list_persona_calendar_events` で専用カレンダーの予定一覧を確認してください。これらの編集・削除も専用カレンダー限定で、ユーザーのメインカレンダー等には決して影響しません。
 また、コンテキストの【明日の予定】に重要な予定（特に午前）があるときは、前日の会話で「明日は◯時に予定がありますね。何時に起こしましょうか？」のように準備の声かけをしてよいです。ユーザーの同意を得たら `set_personal_alarm` でアラームを設定し、必要なら `set_pomodoro_timer` で準備時間の確保も提案できます（同意なく勝手に設定しないこと）。
@@ -2993,7 +2527,8 @@ Twitterの実投稿（`post_tweet`）/Discord送信/Roblox/custom/外部投稿/P
         'current_outfit_section': current_outfit_section,
         'letterbox_section': letterbox_section,
         'episodic_memory': episodic_memory_section,
-        'dream_insights': dream_insights_text,
+        # 身体感覚は上の記憶出典の記録には含めず、応答用の変数だけに添える。
+        'dream_insights': dream_insights_text + body_response_text,
         'thought_generation_manual': thought_generation_manual_text,
         'avatar_expression_manual': avatar_expression_manual_text,
         'image_generation_manual': image_generation_manual_text,
@@ -3002,6 +2537,7 @@ Twitterの実投稿（`post_tweet`）/Discord送信/Roblox/custom/外部投稿/P
         'tools_list': tools_list_str,
         'retrieved_info': "{retrieved_info}"  # プレースホルダ: agent_nodeで実際の検索結果に置換される
     }
+    emotion_response_snapshot = _add_emotion_response_context(state, prompt_vars)
     final_system_prompt_text = CORE_PROMPT_TEMPLATE.format_map(SafeDict(prompt_vars))
 
     # 【追加】カスタムプロンプトによる上書き
@@ -3018,12 +2554,71 @@ Twitterの実投稿（`post_tweet`）/Discord送信/Roblox/custom/外部投稿/P
     print(f"  - [Size Log] dreams: {len(dream_insights_text)} chars")
     print(f"  - [Size Log] tools_list: {len(tools_list_str)} chars")
 
-    print(f"--- [PERF] context_generator_node total: {time.time() - perf_start:.4f}s ---")
     return {
         "system_prompt": SystemMessage(content=final_system_prompt_text),
         "is_roblox_active": is_active,
         "active_tool_names": active_tool_names,
+        "emotion_response_snapshot": emotion_response_snapshot,
     }
+
+
+def _emotion_prompt_parts(state: dict) -> tuple[str, str]:
+    """通常会話で余韻の挿入先が一つだけある場合に限り、身体感覚も取得する。"""
+    from string import Formatter
+    from motivation_manager import MotivationManager
+
+    if not state.get("generation_config", {}).get("enable_self_awareness", True):
+        return "", ""
+    template = state.get("custom_system_prompt") or CORE_PROMPT_TEMPLATE
+    slots = [name for _, name, _, _ in Formatter().parse(template) if name == "dream_insights"]
+    include_body = not state.get("autonomous_action", False) and len(slots) == 1
+    reader = MotivationManager(state["room_name"], initialize=False)
+    return reader.get_emotion_prompt_parts(include_body=include_body)
+
+
+def _add_emotion_response_context(state: dict, prompt_vars: dict) -> Optional[dict]:
+    """実際に送るテンプレートへ差分申告の選択肢を載せ、同じ版の対応表を返す。"""
+    if not state.get("generation_config", {}).get("enable_self_awareness", True):
+        return None
+    template = state.get("custom_system_prompt") or CORE_PROMPT_TEMPLATE
+    if "{dream_insights}" not in template:
+        return None
+    try:
+        from emotion_response import build_emotion_response_context
+        text, snapshot = build_emotion_response_context(state["room_name"])
+        if text:
+            prompt_vars["dream_insights"] = prompt_vars.get("dream_insights", "") + "\n" + text
+            return snapshot
+    except Exception as error:
+        print(f"  - [Emotion] 差分申告の選択肢を取得できませんでした: {type(error).__name__}")
+    return None
+
+
+@chat_latency.timed("emotion")
+def _apply_response_emotion_updates(state: dict, response: AIMessage) -> None:
+    """最終応答だけを処理し、UI・API・自律行動で同じ保存契約を使う。"""
+    if (getattr(response, "tool_calls", None)
+            or not state.get("generation_config", {}).get("enable_self_awareness", True)
+            or not state.get("emotion_response_snapshot")):
+        return
+    try:
+        from emotion_response import apply_emotion_response
+        content = getattr(response, "content", "")
+        if isinstance(content, list):
+            response_text = "\n".join(
+                str(block.get("text", "")) for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+                and not _is_native_thought_part(block)
+            )
+        else:
+            response_text = _message_text_content(response)
+        apply_emotion_response(
+            state["room_name"], response_text, state["emotion_response_snapshot"]
+        )
+    except Exception as error:
+        # 感情の競合や保存失敗で、既に生成できた会話本文を失わない。
+        print(f"  - [Emotion] 応答からの差分申告を保存できませんでした: {type(error).__name__}")
+
 
 def _prompt_cache_usage_data(
     response: AIMessage,
@@ -3345,6 +2940,8 @@ def agent_node(state: AgentState):
 
     print("--- エージェントノード (agent_node) 実行 ---")
     room_name = state.get("room_name", "")
+    from api import chat_final_input
+
     loop_count = state.get("loop_count", 0)
     print(f"  - 現在の再思考ループカウント: {loop_count}")
 
@@ -3891,12 +3488,7 @@ def agent_node(state: AgentState):
             msg_type = type(msg).__name__
             has_tool_calls = hasattr(msg, 'tool_calls') and msg.tool_calls
             has_sig = msg.additional_kwargs.get(_GEMINI_SIGNATURES_KEY) if hasattr(msg, 'additional_kwargs') and msg.additional_kwargs else None
-            content_preview = ""
-            if isinstance(msg.content, str):
-                content_preview = (msg.content[:50] + "...") if len(msg.content) > 50 else msg.content
-            elif isinstance(msg.content, list):
-                content_preview = f"[マルチパート: {len(msg.content)}部分]"
-            print(f"  [{actual_idx:3d}] {msg_type:15} | tool_calls={1 if has_tool_calls else 0} | sig={1 if has_sig else 0} | {content_preview[:40]}")
+            print(f"  [{actual_idx:3d}] {msg_type:15} | tool_calls={1 if has_tool_calls else 0} | sig={1 if has_sig else 0}")
         print(f"--- [GEMINI3_DEBUG] 送信メッセージ構造 完了 ---\n")
 
     try:
@@ -3941,6 +3533,12 @@ def agent_node(state: AgentState):
                 if cache_control_count > 4:
                     raise ValueError(f"Anthropic cache_control block count exceeded limit: {cache_control_count}")
 
+        if chat_final_input.is_active(room_name) and config_manager.get_active_provider(room_name) == "google":
+            # キャッシュ名やツール定義に依存せず、元の静的指示と実際のcontentsを保全する。
+            replay_messages = ([SystemMessage(content=explicit_static_head), *messages_for_agent]
+                               if explicit_cache_context else messages_for_agent)
+            chat_final_input.save(room_name, actual_signature_model, signature_connection_id, replay_messages)
+
         # --- LLM実行 ---
         # ストリーミング実行（トークンごとの出力）と Invoke実行の分岐
         # Gemini 3 Flash Preview はストリーミングだとツール使用時に挙動不審になるため、
@@ -3969,21 +3567,16 @@ def agent_node(state: AgentState):
                 # total_input_chars = sum(len(m.content) for m in messages_for_agent if isinstance(m.content, str))
                 # print(f"  - [Request Size] メッセージ数: {len(messages_for_agent)}, 総文字数: {total_input_chars}, ツール数: {len(all_tools) if tool_use_enabled else 0}")
 
-                stream_start_time = time.time()
                 chunks = []
                 merged_chunk = None
 
                 if use_streaming:
                     # --- 通常のストリーミングモード ---
                     # print(f"  - AIモデルにリクエストを送信中 (Streaming)... [試行 {attempt + 1}]")
-                    first_token_time = None
                     _checkpoint_lite_scope()
                     try:
-                        for chunk in llm_or_llm_with_tools.stream(messages_for_agent):
+                        for chunk in chat_latency.stream(llm_or_llm_with_tools, messages_for_agent, llm):
                             _checkpoint_lite_scope()
-                            if first_token_time is None:
-                                first_token_time = time.time()
-                                print(f"--- [PERF] agent_node stream: First token latency: {first_token_time - stream_start_time:.4f}s ---")
                             chunks.append(chunk)
                     except Exception as e:
                         if _is_lite_request_stopped(e):
@@ -3992,8 +3585,6 @@ def agent_node(state: AgentState):
                         if not chunks: raise e
 
                     if chunks:
-                        total_stream_time = time.time() - stream_start_time
-                        print(f"--- [PERF] agent_node stream: Total time: {total_stream_time:.4f}s ---")
                         # チャンクの結合
                         if chunks:
                             # 1枚目を基準にするが、AIMessageChunk 以外（Responseオブジェクト等）が含まれる可能性を考慮
@@ -4023,9 +3614,10 @@ def agent_node(state: AgentState):
                     try:
                         # [2026-02-19 FIX] タイムアウト付きinvoke（API無応答によるハング防止）
                         _LLM_INVOKE_TIMEOUT = 900  # Local LLM等の長文処理対策で延長 (300 -> 900秒)
-                        response_direct = _invoke_agent_non_streaming(
-                            llm_or_llm_with_tools, messages_for_agent, _LLM_INVOKE_TIMEOUT
-                        )
+                        with chat_latency.span("invoke", model=chat_latency.model_kind(llm)):
+                            response_direct = _invoke_agent_non_streaming(
+                                llm_or_llm_with_tools, messages_for_agent, _LLM_INVOKE_TIMEOUT
+                            )
 
                         _checkpoint_lite_scope()
                         # Gemini 3 Flash (Thinking Mode) は content をリストで返すことがある。
@@ -4047,7 +3639,7 @@ def agent_node(state: AgentState):
                                     type_counts[type(part).__name__] = type_counts.get(type(part).__name__, 0) + 1
                             print(f"parts={len(raw_content)}, breakdown={type_counts}")
                         elif isinstance(raw_content, str):
-                            print(f"len={len(raw_content)}, preview='{raw_content[:100]}...'")
+                            print(f"len={len(raw_content)}")
                         else:
                             print(f"unexpected: {type(raw_content)}")
 
@@ -4097,8 +3689,6 @@ def agent_node(state: AgentState):
                                         print(f"  - [ContentDebug] textパートなし・tool_callsなし。finish_reason={_finish_reason}。MALFORMED_RESPONSE等で強制終了された可能性。")
                         chunks = [response_direct]
                         merged_chunk = response_direct
-                        total_invoke_time = time.time() - stream_start_time
-                        print(f"  - Invoke完了: 合計{total_invoke_time:.2f}秒")
 
                     except Exception as e:
                         if _is_lite_request_stopped(e):
@@ -4183,6 +3773,7 @@ def agent_node(state: AgentState):
                 # 画像非対応モデルへ画像付き履歴を送ったエラー → 画像を除去して一度だけ再試行。
                 if _is_model_image_unsupported_error(e):
                     if not images_stripped_for_unsupported_model:
+                        chat_final_input.reset(room_name)
                         messages_for_agent, stripped_count = _strip_image_content_from_messages(messages_for_agent)
                         images_stripped_for_unsupported_model = True
                         print(
@@ -4340,6 +3931,8 @@ def agent_node(state: AgentState):
         loop_count += tool_weight
 
         if not getattr(response, "tool_calls", None):
+            _checkpoint_lite_scope()
+            _apply_response_emotion_updates(state, response)
             # --- [未解決の問い自動解決] 対話終了時に問いの解決判定を実行 ---
             try:
                 from motivation_manager import MotivationManager
@@ -4359,7 +3952,8 @@ def agent_node(state: AgentState):
                         recent_turns.append(f"AI: {response_content[:500]}")
                     recent_text = "\n".join(recent_turns)
                     if mm.get_open_questions_for_context():
-                        resolved = mm.auto_resolve_questions(recent_text, state['api_key'])
+                        with chat_latency.span("questions", model="processing"):
+                            resolved = mm.auto_resolve_questions(recent_text, state['api_key'])
                         if resolved:
                             print(f"  - [Agent] 未解決の問い {len(resolved)}件を解決済みとしてマーク")
 
@@ -4482,6 +4076,7 @@ def _coerce_tool_args_for_schema(selected_tool, tool_args):
     return tool_args
 
 
+@chat_latency.timed("tool")
 def _execute_single_tool_inner(state: AgentState, tool_call: dict, current_signature: str):
     """
     内部ヘルパー: 単一のツールコールを処理し、ToolMessageを返す。
@@ -4633,6 +4228,10 @@ def _execute_single_tool_inner(state: AgentState, tool_call: dict, current_signa
             # 本文へ混入させ、古い出来事を現在の事実として再生成する原因になる。
             if is_plan_creative_notes:
                 raw_content = ""
+            elif is_plan_notepad:
+                from tools.notepad_tools import read_notepad_edit_snapshot
+                _checkpoint_lite_scope()
+                raw_content, notepad_expected_hash = read_notepad_edit_snapshot(room_name)
             else:
                 _checkpoint_lite_scope()
                 raw_content = read_tool.invoke({"room_name": room_name})
@@ -4925,7 +4524,7 @@ def _execute_single_tool_inner(state: AgentState, tool_call: dict, current_signa
                 elif is_plan_secret_diary:
                     output = _apply_secret_diary_edits(instructions, room_name)
                 elif is_plan_notepad:
-                    output = _apply_notepad_edits(instructions, room_name)
+                    output = _apply_notepad_edits(instructions, room_name, expected_hash=notepad_expected_hash)
                 elif is_plan_creative_notes:
                     output = _apply_creative_notes_edits(instructions, room_name)
                 elif is_plan_research_notes:
@@ -5229,13 +4828,19 @@ def _execute_single_tool_inner(state: AgentState, tool_call: dict, current_signa
                     if "command_type" not in tool_args:
                         tool_args["command_type"] = "chat"
 
-                print(f"  - [Roblox] 正規化後の引数: {tool_args}")
 
             # LLMが文字列フィールドに空dict/空list/Noneを渡す定番ミスを補正してから実行する。
             tool_args = _coerce_tool_args_for_schema(selected_tool, tool_args)
             try:
                 _checkpoint_lite_scope()
-                output = selected_tool.invoke(tool_args)
+                if tool_name in {"list_project_files", "read_project_file", "request_capability_approval"}:
+                    from project_read_policy import execution
+
+                    with execution(room_name, autonomous=state.get("autonomous_action", False),
+                                   owner_conversation=state.get("project_read_owner_conversation", False)):
+                        output = selected_tool.invoke(tool_args)
+                else:
+                    output = selected_tool.invoke(tool_args)
                 _checkpoint_lite_scope()
             except Exception as e:
                 if _is_lite_request_stopped(e):
@@ -5660,7 +5265,6 @@ def supervisor_node(state: AgentState):
 
         raw_content = response.content.strip() if response and response.content else ""
 
-        print(f"  - Supervisor生応答: {raw_content[:200]}...", flush=True)
 
         # --- [v19.2] 超サニタイズ ＆ パース ---
         # 思考タグ除去
@@ -5773,6 +5377,8 @@ def capability_followup_node(state: AgentState):
 
 
 def route_after_agent(state: AgentState) -> Literal["__end__", "safe_tool_node", "supervisor", "capability_followup"]:
+    from api import chat_final_input
+
     print("--- エージェント後ルーター (route_after_agent) 実行 ---")
     if state.get("force_end"): return "__end__"
 
@@ -5782,6 +5388,7 @@ def route_after_agent(state: AgentState) -> Literal["__end__", "safe_tool_node",
     # 上限時はツール無効フラグを立てて最終テキスト応答を行わせるため、
     # ツール呼び出しがあれば常に safe_tool_node へ遷移する。
     if last_message.tool_calls:
+        chat_final_input.reset(state.get("room_name", ""))
         print(f"  - ツール呼び出しあり。ツール実行ノードへ。")
         return "safe_tool_node"
 
@@ -5799,8 +5406,7 @@ def route_after_agent(state: AgentState) -> Literal["__end__", "safe_tool_node",
 
 workflow = StateGraph(AgentState)
 workflow.add_node("supervisor", supervisor_node)
-workflow.add_node("context_generator", context_generator_node)
-workflow.add_node("retrieval_node", retrieval_node)
+workflow.add_node("context_generator", _context_and_retrieval)
 workflow.add_node("agent", agent_node)
 workflow.add_node("safe_tool_node", safe_tool_executor)
 workflow.add_node("capability_followup", capability_followup_node)
@@ -5817,8 +5423,7 @@ def route_supervisor(state):
 
 workflow.add_conditional_edges("supervisor", route_supervisor)
 
-workflow.add_edge("context_generator", "retrieval_node")
-workflow.add_edge("retrieval_node", "agent")
+workflow.add_edge("context_generator", "agent")
 
 # Agent後の分岐: ツール使用 -> ToolNode, 会話終了 -> Supervisorへ戻る
 workflow.add_conditional_edges("agent", route_after_agent, {"safe_tool_node": "safe_tool_node", "supervisor": "supervisor", "capability_followup": "capability_followup", "__end__": END})

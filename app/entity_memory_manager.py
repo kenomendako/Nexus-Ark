@@ -34,11 +34,12 @@ class EntityMemoryManager:
     Manages structured memories about specific entities (people, topics, objects).
     Stores data in Markdown files under room/memory/entities/
     """
-    def __init__(self, room_name: str):
+    def __init__(self, room_name: str, *, create: bool = True):
         self.room_name = room_name
         self.room_dir = Path(constants.ROOMS_DIR) / room_name
         self.entities_dir = self.room_dir / "memory" / "entities"
-        self.entities_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.entities_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.entities_dir / "_index.json"
         self.embeddings_cache_path = self.entities_dir / ENTITY_EMBEDDINGS_CACHE_FILENAME
         self.merge_history_path = self.entities_dir / ENTITY_MERGE_HISTORY_FILENAME
@@ -150,22 +151,44 @@ class EntityMemoryManager:
         """Lists active entity names only. Dormant and archived entries are excluded."""
         return sorted({name for _, _, _, name in self._active_entity_records()})
 
-    def _get_embedding_model_name(self) -> str:
+    def _embedding_route(self):
+        room = config_manager.get_effective_settings(self.room_name)
         settings = config_manager.get_internal_model_settings()
-        model_name = settings.get("embedding_model", constants.EMBEDDING_MODEL)
-        return utils.sanitize_model_name(model_name)
+        settings = {**settings, **(room.get("internal_model_settings") or {})}
+        provider = room.get("embedding_provider") or settings.get("embedding_provider", "google")
+        model = room.get("embedding_model") or settings.get("embedding_model")
+        if room.get("embedding_mode") == "local" or provider == "local":
+            from rag_manager import local_embedding_model_id
 
-    def _get_google_embeddings(self, api_key: str):
+            return {"provider": "local", "model": local_embedding_model_id(model or "multilingual-e5-small")}, None
+
+        model = utils.sanitize_model_name(model or constants.EMBEDDING_MODEL)
+        if provider == "openai":
+            reference = room.get("embedding_openai_profile") or settings.get("embedding_openai_profile")
+            profile = (config_manager.get_openai_setting_by_name(reference) if reference
+                       else config_manager.get_active_openai_setting())
+            if not profile or not profile.get("base_url"):
+                raise ValueError("Embedding の OpenAI 互換接続先を確認してください。")
+            endpoint = profile["base_url"].strip().rstrip("/")
+            return {"provider": "openai", "model": model,
+                    "endpoint_hash": hashlib.sha256(endpoint.encode()).hexdigest()}, profile
+        if provider not in ("google", "gemini"):
+            raise ValueError("未対応の Embedding プロバイダーです。")
+        return {"provider": "google", "model": model}, None
+
+    def _get_google_embeddings(self, api_key: str, model_name: str):
+        from rag_manager import GeminiEmbedding2Embeddings
+
+        if model_name == GeminiEmbedding2Embeddings.MODEL_NAME:
+            return GeminiEmbedding2Embeddings(api_key)
         from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
-        model_name = self._get_embedding_model_name()
         return GoogleGenerativeAIEmbeddings(
-            model=model_name,
-            google_api_key=api_key,
-            task_type="retrieval_document",
+            model=model_name, google_api_key=api_key, task_type="retrieval_document",
         )
 
-    def _rotate_embedding_api_key(self, api_key: str, error_str: str, tried_keys: set[str]) -> tuple[str | None, str]:
+    def _rotate_embedding_api_key(self, api_key: str, error_str: str, tried_keys: set[str],
+                                  model_name: str) -> tuple[str | None, str]:
         if "429" not in error_str and "RESOURCE_EXHAUSTED" not in error_str.upper():
             return None, "failed"
 
@@ -183,7 +206,6 @@ class EntityMemoryManager:
             time.sleep(wait)
             return api_key, "waited"
 
-        model_name = self._get_embedding_model_name()
         if key_name != "Unknown":
             config_manager.mark_key_as_exhausted(key_name, model_name=model_name)
             tried_keys.add(key_name)
@@ -228,11 +250,17 @@ class EntityMemoryManager:
         first = min(positions)
         return normalized[:first].strip(), True
 
-    def _protected_exact_names(self) -> set[str]:
+    def _protected_exact_names(self, *, read_only: bool = False) -> set[str]:
         protected = {self.room_name}
         try:
-            config = room_manager.get_room_config(self.room_name) or {}
+            if read_only:
+                path = self.room_dir / "room_config.json"
+                config = json.loads(path.read_text(encoding="utf-8")) if path.resolve().is_relative_to(self.room_dir.resolve()) and path.is_file() else {}
+            else:
+                config = room_manager.get_room_config(self.room_name) or {}
         except Exception:
+            config = {}
+        if not isinstance(config, dict):
             config = {}
         for key in ("room_name", "agent_display_name", "user_display_name"):
             value = str(config.get(key, "") or "").strip()
@@ -271,7 +299,7 @@ class EntityMemoryManager:
 
     def _entry_content_length_from_meta(self, meta: dict) -> int:
         path = self._get_entity_path_from_meta(meta, meta.get("canonical_name", ""))
-        if not path.exists():
+        if not path.resolve().is_relative_to(self.entities_dir.resolve()) or not path.exists():
             return 0
         try:
             return len(path.read_text(encoding="utf-8"))
@@ -409,13 +437,15 @@ class EntityMemoryManager:
             self._save_index(index)
             return True
 
-    def list_merge_candidates_for_review(self, limit: int = ENTITY_MERGE_REVIEW_MAX_ROWS) -> dict:
-        index = self._ensure_index()
-        self._cleanup_merge_candidates(index)
-        index = self._ensure_index()
+    def list_merge_candidates_for_review(self, limit: int = ENTITY_MERGE_REVIEW_MAX_ROWS, *, read_only: bool = False) -> dict:
+        index = self._ensure_index(persist=False) if read_only else self._ensure_index()
+        if not read_only:
+            self._cleanup_merge_candidates(index)
+            index = self._ensure_index()
         entities = index.get("entities", {})
         dismissed_keys = self._dismissed_merge_pair_keys(index)
         rows = []
+        protected = self._protected_exact_names(read_only=read_only)
         seen_pairs = set()
 
         for source_id, source_meta in entities.items():
@@ -441,7 +471,6 @@ class EntityMemoryManager:
                 warnings = []
                 if self._is_hub_pair(source_name, target_name):
                     warnings.append("本体と側面の関係の可能性")
-                protected = self._protected_exact_names()
                 if self._normalize_name(source_name) in protected or self._normalize_name(target_name) in protected:
                     warnings.append("保護名を含むためUI統合不可")
                 rows.append({
@@ -699,6 +728,8 @@ class EntityMemoryManager:
         max_new_candidates = max(0, int(max_new_candidates))
         records = self._active_entity_records()
         active_names = set()
+        route, profile = self._embedding_route()
+        provider, model = route["provider"], route["model"]
         cache = self._load_embeddings_cache()
         changed_cache = False
 
@@ -718,6 +749,7 @@ class EntityMemoryManager:
             ids_by_name[name] = entity_id
             if (
                 isinstance(cached, dict)
+                and cached.get("embedding") == route
                 and cached.get("content_hash") == content_hash
                 and isinstance(cached.get("vector"), list)
                 and len(cached.get("vector", [])) > 0
@@ -741,11 +773,22 @@ class EntityMemoryManager:
             self._save_embeddings_cache(cache)
 
         if texts_to_embed:
-            current_api_key = api_key
-            embeddings = self._get_google_embeddings(current_api_key)
-            tried_key_names = {config_manager.get_key_name_by_value(current_api_key)}
+            # ローカル・互換接続先の失敗時は夢想側でスキップし、別サービスへ本文を送らない。
+            if provider == "local":
+                from langchain_community.embeddings import HuggingFaceEmbeddings
+
+                embeddings = HuggingFaceEmbeddings(model_name=model)
+            elif provider == "openai":
+                from langchain_openai import OpenAIEmbeddings
+
+                embeddings = OpenAIEmbeddings(model=model, openai_api_base=profile["base_url"],
+                                              openai_api_key=profile.get("api_key") or "dummy")
+            else:
+                current_api_key = config_manager.get_active_gemini_api_key(None) or api_key
+                embeddings = self._get_google_embeddings(current_api_key, model)
+                tried_key_names = {config_manager.get_key_name_by_value(current_api_key)}
             for name, text in zip(names_to_embed, texts_to_embed):
-                if recomputed > 0 and recomputed % ENTITY_DEDUP_EMBEDDING_PAUSE_EVERY == 0:
+                if provider == "google" and recomputed > 0 and recomputed % ENTITY_DEDUP_EMBEDDING_PAUSE_EVERY == 0:
                     self._save_embeddings_cache(cache)
                     print(
                         "  - [Entity Dedup] embedding API枠保護のため "
@@ -758,13 +801,16 @@ class EntityMemoryManager:
                         vector = embeddings.embed_query(text)
                         break
                     except Exception as e:
-                        next_key, action = self._rotate_embedding_api_key(current_api_key, str(e), tried_key_names)
+                        if provider != "google":
+                            raise
+                        next_key, action = self._rotate_embedding_api_key(current_api_key, str(e), tried_key_names, model)
                         if not next_key or action == "failed" or attempt >= 4:
                             raise
                         if next_key != current_api_key:
                             current_api_key = next_key
-                            embeddings = self._get_google_embeddings(current_api_key)
+                            embeddings = self._get_google_embeddings(current_api_key, model)
                 cache[name] = {
+                    "embedding": route,
                     "content_hash": hashes_by_name[name],
                     "vector": [float(value) for value in vector],
                 }
@@ -842,7 +888,7 @@ class EntityMemoryManager:
             "merge_candidates": [],
         }
 
-    def _ensure_index(self) -> dict:
+    def _ensure_index(self, *, persist: bool = True) -> dict:
         index = self._read_index_file()
         entities = index.setdefault("entities", {})
         changed = False
@@ -881,12 +927,12 @@ class EntityMemoryManager:
                 meta["updated_at"] = self._now_iso()
                 changed = True
 
-        if changed:
+        if changed and persist:
             self._save_index(index)
         return index
 
-    def get_index(self) -> dict:
-        return self._ensure_index()
+    def get_index(self, *, read_only: bool = False) -> dict:
+        return self._ensure_index(persist=False) if read_only else self._ensure_index()
 
     def _find_meta_by_name(self, entity_name: str, index: dict | None = None) -> tuple[str | None, dict | None]:
         index = index or self._ensure_index()
@@ -1155,6 +1201,20 @@ class EntityMemoryManager:
             if not meta:
                 return False
             meta["status"] = status
+            meta["updated_at"] = self._now_iso()
+            self._save_index(index)
+            return True
+
+    def update_review_attributes(self, entity_id: str, changes: dict) -> bool:
+        """所有者画面で編集可能な属性だけを既存の索引へ保存する。"""
+        with self._store_lock():
+            index = self._ensure_index()
+            _, meta = self._find_meta_by_id(entity_id, index)
+            if not meta or meta.get("status") == "archived":
+                return False
+            for key in ("aliases", "entity_type", "confidence", "importance"):
+                if key in changes:
+                    meta[key] = changes[key]
             meta["updated_at"] = self._now_iso()
             self._save_index(index)
             return True

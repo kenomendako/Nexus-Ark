@@ -10,6 +10,8 @@ import hashlib
 import datetime
 from typing import List, Dict, Optional, Tuple
 from pathlib import Path
+from functools import wraps
+from file_lock_utils import locked_file, safe_json_write
 
 import constants
 import config_manager
@@ -29,6 +31,14 @@ CHECK_INTERVAL_OPTIONS = {
 }
 
 
+def _serialized_update(method):
+    @wraps(method)
+    def update(self, *args, **kwargs):
+        with locked_file(self.watchlist_path):
+            return method(self, *args, **kwargs)
+    return update
+
+
 class WatchlistManager:
     """ウォッチリスト管理クラス"""
     
@@ -41,15 +51,15 @@ class WatchlistManager:
         # キャッシュディレクトリを確保
         os.makedirs(self.cache_dir, exist_ok=True)
     
+    @_serialized_update
     def _load_watchlist(self) -> dict:
         """ウォッチリストを読み込む（version 2への自動マイグレーション対応）"""
         data = None
         if os.path.exists(self.watchlist_path):
-            try:
-                with open(self.watchlist_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except (json.JSONDecodeError, IOError):
-                pass
+            with open(self.watchlist_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+                raise ValueError("ウォッチリストを読み取れません。")
         
         if data is None:
             # デフォルト構造 (version 2)
@@ -83,8 +93,7 @@ class WatchlistManager:
     
     def _save_watchlist(self, data: dict) -> None:
         """ウォッチリストを保存する"""
-        with open(self.watchlist_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        safe_json_write(self.watchlist_path, data)
     
     def _url_to_hash(self, url: str) -> str:
         """URLをハッシュ値に変換（キャッシュファイル名用）"""
@@ -117,6 +126,7 @@ class WatchlistManager:
                 return entry
         return None
     
+    @_serialized_update
     def add_entry(self, url: str, name: str = None, check_interval: str = "manual") -> dict:
         """
         新しいエントリを追加
@@ -152,6 +162,7 @@ class WatchlistManager:
         
         return entry
     
+    @_serialized_update
     def remove_entry(self, entry_id: str) -> bool:
         """エントリを削除"""
         data = self._load_watchlist()
@@ -175,6 +186,7 @@ class WatchlistManager:
             return True
         return False
     
+    @_serialized_update
     def update_entry(self, entry_id: str, **kwargs) -> Optional[dict]:
         """エントリを更新"""
         data = self._load_watchlist()
@@ -191,6 +203,7 @@ class WatchlistManager:
         
         return None
     
+    @_serialized_update
     def update_settings(self, **kwargs) -> dict:
         """設定を更新"""
         data = self._load_watchlist()
@@ -227,6 +240,7 @@ class WatchlistManager:
                 return group
         return None
     
+    @_serialized_update
     def add_group(self, name: str, description: str = "", check_interval: str = "manual") -> dict:
         """
         新しいグループを作成
@@ -259,6 +273,7 @@ class WatchlistManager:
         
         return group
     
+    @_serialized_update
     def remove_group(self, group_id: str) -> bool:
         """
         グループを削除（配下エントリーは「グループなし」に戻す）
@@ -283,6 +298,7 @@ class WatchlistManager:
         
         return True
     
+    @_serialized_update
     def update_group(self, group_id: str, **kwargs) -> Optional[dict]:
         """グループ情報を更新"""
         data = self._load_watchlist()
@@ -317,6 +333,7 @@ class WatchlistManager:
         full_id = group["id"]
         return [e for e in entries if e.get("group_id") == full_id]
     
+    @_serialized_update
     def move_entry_to_group(self, entry_id: str, group_id: Optional[str]) -> Optional[dict]:
         """
         エントリーをグループに移動
@@ -344,6 +361,7 @@ class WatchlistManager:
         else:
             return self.update_entry(entry_id, group_id=full_group_id)
     
+    @_serialized_update
     def update_group_interval(self, group_id: str, check_interval: str) -> Tuple[bool, int]:
         """
         グループの巡回時刻を一括変更（配下エントリーも更新）
@@ -474,28 +492,24 @@ class WatchlistManager:
         
         return True, diff_summary
     
-    def check_and_update(self, entry_id: str, new_content: str) -> Tuple[bool, str]:
+    def check_and_update(self, entry_id: str, new_content: str, *, expected_url: str | None = None) -> Tuple[bool, str]:
         """
         エントリの更新をチェックし、キャッシュを更新
         
         Returns:
             (has_changes: bool, diff_summary: str)
         """
-        entry = self.get_entry_by_id(entry_id)
-        if not entry:
-            return False, "エントリが見つかりません"
-        
-        url = entry["url"]
-        has_changes, diff_summary = self.detect_changes(url, new_content)
-        
-        # キャッシュを更新
-        self._save_cache(url, new_content)
-        
-        # last_checkedを更新
-        self.update_entry(entry_id, last_checked=datetime.datetime.now().isoformat())
-        
-        return has_changes, diff_summary
-    
+        with locked_file(self.watchlist_path):
+            entry = self.get_entry_by_id(entry_id)
+            if not entry or (expected_url is not None and entry["url"] != expected_url):
+                return False, "チェック中に登録が変わりました"
+
+            url = entry["url"]
+            has_changes, diff_summary = self.detect_changes(url, new_content)
+            self._save_cache(url, new_content)
+            self.update_entry(entry_id, last_checked=datetime.datetime.now().isoformat())
+            return has_changes, diff_summary
+
     def _time_diff_minutes(self, time1: str, time2: str) -> int:
         """2つの時刻文字列（HH:MM形式）の差分を分で返す"""
         try:

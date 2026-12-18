@@ -1,6 +1,7 @@
 # agent/temporary_location_manager.py
 # 一時的現在地システム - データモデル・永続化・画像→テキスト生成
 
+from contextlib import contextmanager
 import hashlib
 from io import BytesIO
 import os
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import constants
 import utils
-from file_lock_utils import safe_json_read, safe_json_write
+from file_lock_utils import locked_file, safe_json_read, safe_json_write
 
 
 _TEMP_LOCATION_IO_LOCK = threading.RLock()
@@ -45,6 +46,16 @@ class TemporaryLocationManager:
     def _get_cache_path(self, room_name: str) -> str:
         """キャッシュファイルのパスを返す"""
         return os.path.join(constants.ROOMS_DIR, room_name, "cache", self.CACHE_FILENAME)
+
+    @contextmanager
+    def current_transaction(self, room_name: str):
+        """同じJSONを変更するすべての処理に共通の書込境界。"""
+        with self._io_lock, locked_file(self._get_cache_path(room_name)):
+            yield
+
+    def current_snapshot(self, room_name: str) -> tuple[bool, dict]:
+        data = self._load_data(room_name)
+        return bool(data.get("active")), self._as_mapping(data.get("current"))
 
     def _load_data(self, room_name: str) -> dict:
         """JSONファイルからデータを読み込む"""
@@ -266,7 +277,7 @@ class TemporaryLocationManager:
 
     def set_active(self, room_name: str, active: bool) -> bool:
         """一時的現在地のアクティブ状態を切り替える"""
-        with self._io_lock:
+        with self.current_transaction(room_name):
             data = self._load_data(room_name)
             if active and not str(data.get("current", {}).get("scenery_text") or "").strip():
                 raise ValueError("情景テキストがない状態では一時的現在地を有効化できません")
@@ -291,9 +302,13 @@ class TemporaryLocationManager:
         source_description: str = "",
         image_path: str = "",
         location_name: Optional[str] = None,
+        *,
+        activate: bool = False,
     ) -> bool:
-        """現在の一時的現在地データを更新する"""
-        with self._io_lock:
+        """情景を更新し、指定された場合は同じ書込みで適用する。"""
+        if activate and not scenery_text.strip():
+            raise ValueError("情景テキストがない状態では一時的現在地を有効化できません")
+        with self.current_transaction(room_name):
             data = self._load_data(room_name)
             previous = self._as_mapping(data.get("current"))
             next_location_name = (
@@ -308,6 +323,8 @@ class TemporaryLocationManager:
                 "location_name": next_location_name,
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }
+            if activate:
+                data["active"] = True
             saved = self._save_data(room_name, data)
         print(f"--- [TempLocation] 現在地データを更新 (room: {room_name}, text_len: {len(scenery_text)}) ---")
         return saved
@@ -416,7 +433,7 @@ class TemporaryLocationManager:
         Returns:
             成功した場合 True
         """
-        with self._io_lock:
+        with self.current_transaction(room_name):
             data = self._load_data(room_name)
             current = self._as_mapping(data.get("current"))
 
@@ -456,7 +473,7 @@ class TemporaryLocationManager:
         if not str(snapshot.get("scenery_text") or "").strip():
             raise ValueError("scenery_text is required")
 
-        with self._io_lock:
+        with self.current_transaction(room_name):
             data = self._load_data(room_name)
             saved = data.get("saved_locations", [])
             if not isinstance(saved, list):
@@ -547,7 +564,7 @@ class TemporaryLocationManager:
         Returns:
             成功した場合 True
         """
-        with self._io_lock:
+        with self.current_transaction(room_name):
             data = self._load_data(room_name)
             saved = data.get("saved_locations", [])
 
@@ -574,7 +591,7 @@ class TemporaryLocationManager:
         Returns:
             成功した場合 True
         """
-        with self._io_lock:
+        with self.current_transaction(room_name):
             data = self._load_data(room_name)
             saved = data.get("saved_locations", [])
             original_len = len(saved)

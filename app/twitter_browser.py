@@ -84,46 +84,27 @@ def _sanitize_cookies(cookies: list) -> list:
 
 
 async def _login_ui_async(cookies_path: str) -> bool:
-    """
-    Headedブラウザを起動し、ユーザーに手動ログインを促す。
-    """
+    """所有者が手動で X へログインし、接続中にセッションを保存する。"""
+    from file_lock_utils import _atomic_json_write
+
     async with async_playwright() as p:
-        # ボット検知を避けるために User-Agent を設定
         browser = await _safe_launch_browser(p, headless=False)
-        context = await browser.new_context(
-            user_agent=DEFAULT_UA,
-            viewport=DEFAULT_VIEWPORT
-        )
-        page = await context.new_page()
-
-        logger.info("Twitterログイン用ブラウザを起動します。")
-        # ログインページヘ直接行かずに、まずトップページを開いて人間らしさを出す
-        await page.goto("https://x.com/")
-        await asyncio.sleep(2)
-        await page.goto("https://x.com/i/flow/login")
-
-        print("--- ログイン操作を行ってください。ブラウザを閉じるとセッションが保存されます。 ---")
-
-        # ブラウザが閉じられるのを待つ
         try:
-            while browser.is_connected():
+            context = await browser.new_context(user_agent=DEFAULT_UA, viewport=DEFAULT_VIEWPORT)
+            page = await context.new_page()
+            await page.goto("https://x.com/i/flow/login")
+            deadline = asyncio.get_running_loop().time() + 300
+            while browser.is_connected() and asyncio.get_running_loop().time() < deadline:
+                cookies = await context.cookies(["https://x.com"])
+                if any(cookie["name"] == "auth_token" and cookie["value"] for cookie in cookies):
+                    _atomic_json_write(cookies_path, _sanitize_cookies(cookies))
+                    logger.info("Twitter のブラウザセッションを保存しました。")
+                    return True
                 await asyncio.sleep(1)
-        except Exception:
-            pass
-
-        # 状態を保存
-        try:
-            state = await context.storage_state()
-            os.makedirs(os.path.dirname(cookies_path), exist_ok=True)
-            # 保存時にサニタイズしておく
-            cookies = _sanitize_cookies(state.get('cookies', []))
-            with open(cookies_path, 'w') as f:
-                json.dump(cookies, f, indent=2)
-            logger.info(f"セッション情報を {cookies_path} に保存しました。")
-            return True
-        except Exception as e:
-            logger.error(f"セッション保存エラー: {e}")
-            return False
+        finally:
+            if browser.is_connected():
+                await browser.close()
+    return False
 
 
 async def _is_logged_in_async(cookies_path: str) -> bool:

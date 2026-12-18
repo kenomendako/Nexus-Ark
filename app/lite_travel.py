@@ -476,6 +476,8 @@ def save_initial_connection_settings(
     owner_token: str,
     bundle_signing_key: str,
     wrangler_config_path: str,
+    *,
+    expected_value_hashes: Optional[Dict[str, str]] = None,
 ) -> bool:
     """初回準備で確定した接続4項目だけを、最新設定へ差分保存する。"""
 
@@ -515,6 +517,7 @@ def save_initial_connection_settings(
                 "bundle_signing_key": signing,
                 "wrangler_config_path": config_path,
             },
+            **({"expected_value_hashes": expected_value_hashes} if expected_value_hashes is not None else {}),
         )
     )
 

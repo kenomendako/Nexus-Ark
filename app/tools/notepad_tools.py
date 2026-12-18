@@ -9,6 +9,8 @@ import traceback
 import datetime
 import re
 from file_lock_utils import locked_file, safe_text_read
+from file_lock_utils import _atomic_text_write
+from note_storage import content_hash
 
 NOTEPAD_LENGTH_WARNING_THRESHOLD = 4000
 NOTEPAD_LENGTH_WARNING = (
@@ -45,7 +47,16 @@ def plan_notepad_edit(modification_request: str, room_name: str) -> str:
     """
     return f"システムへのメモ帳編集計画を受け付けました。意図:「{modification_request}」"
 
-def _apply_notepad_edits(instructions: List[Dict[str, Any]], room_name: str) -> str:
+def read_notepad_edit_snapshot(room_name: str):
+    """書記の行番号とCASに同じ、末尾改行を保った本文を使う。"""
+    path = get_room_files_paths(room_name)[5]
+    if not path:
+        raise ValueError("メモ帳の保存先を確認できません。")
+    content = safe_text_read(path)
+    return content, content_hash(content)
+
+
+def _apply_notepad_edits(instructions: List[Dict[str, Any]], room_name: str, expected_hash: str | None = None) -> str:
     """【内部専用】AIが生成した行番号ベースの差分編集指示リストを解釈し、notepad.mdに適用する。"""
     if not room_name:
         return "【エラー】ルーム名が指定されていません。"
@@ -59,12 +70,18 @@ def _apply_notepad_edits(instructions: List[Dict[str, Any]], room_name: str) -> 
     # [2026-02-02] 書き込み前にアーカイブ判定
     import room_manager
     import constants
-    room_manager.archive_large_note(room_name, constants.NOTEPAD_FILENAME)
 
     try:
         final_text = ""
         with locked_file(notepad_path) as locked_path:
-            lines = locked_path.read_text(encoding="utf-8").split('\n')
+            current = locked_path.read_text(encoding="utf-8")
+            if expected_hash is not None and content_hash(current) != expected_hash:
+                return "【更新競合】書記の計画中に共有メモ帳が更新されました。古い行番号の指示を適用せず、最新本文から計画し直してください。"
+            # CAS計画の行番号を変えない。旧呼出しだけ従来のアーカイブを維持する。
+            if expected_hash is None:
+                room_manager.archive_large_note(room_name, constants.NOTEPAD_FILENAME)
+                current = locked_path.read_text(encoding="utf-8")
+            lines = current.split('\n')
 
             # 差分指示を適用するロジック (memory_tools.py と同じ)
             line_plan = {}
@@ -131,7 +148,7 @@ def _apply_notepad_edits(instructions: List[Dict[str, Any]], room_name: str) -> 
                     new_lines.extend(insertions[i])
 
             final_text = "\n".join(new_lines)
-            locked_path.write_text(final_text, encoding="utf-8")
+            _atomic_text_write(str(locked_path), final_text, durable=True, newline="")
 
         msg = f"成功: {applied_count}件の指示に基づき、メモ帳(notepad.md)を更新しました。"
         if skipped_empty_count > 0:

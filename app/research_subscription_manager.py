@@ -14,6 +14,8 @@ import os
 import json
 import uuid
 import datetime
+from functools import wraps
+from file_lock_utils import locked_file, safe_json_write
 from typing import Any, Dict, List, Optional
 
 import constants
@@ -27,6 +29,14 @@ MAX_RESEARCH_SUBSCRIPTIONS = 10
 
 def _now_iso() -> str:
     return datetime.datetime.now().isoformat()
+
+
+def _serialized(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with locked_file(self.path):
+            return method(self, *args, **kwargs)
+    return run
 
 
 class ResearchSubscriptionManager:
@@ -58,10 +68,18 @@ class ResearchSubscriptionManager:
         return self._default_data()
 
     def _save(self, data: Dict[str, Any]) -> None:
-        tmp = f"{self.path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, self.path)
+        if not safe_json_write(self.path, data):
+            raise OSError("リサーチ・テーマを保存できませんでした。")
+
+    def preview(self, sub_id: str) -> str:
+        sub = self.get_subscription(sub_id)
+        if sub is None:
+            raise FileNotFoundError("テーマが見つかりません。")
+        thread_id = sub.get("thread_id")
+        if not thread_id:
+            return "（このテーマにはまだ研究スレッドがありません）"
+        body = (ResearchThreadManager(self.room_name).read_thread(thread_id) or "").strip()
+        return ("（前略）\n" + body[-2000:]) if len(body) > 2000 else (body or "（まだ何も記録されていません）")
 
     # --- CRUD ---
 
@@ -94,6 +112,7 @@ class ResearchSubscriptionManager:
                 return result
         return None
 
+    @_serialized
     def add_subscription(
         self,
         topic: str,
@@ -155,6 +174,7 @@ class ResearchSubscriptionManager:
         self._save(data)
         return sub
 
+    @_serialized
     def update_subscription(self, sub_id: str, **kwargs) -> Optional[Dict[str, Any]]:
         allowed = {"topic", "focus", "frequency", "depth", "seed_urls", "run_time", "enabled", "thread_id", "last_run"}
         data = self._load()
@@ -168,6 +188,7 @@ class ResearchSubscriptionManager:
                 return sub
         return None
 
+    @_serialized
     def remove_subscription(self, sub_id: str) -> bool:
         """購読を解除する（ひも付く研究スレッドは残す＝蓄積を消さない）。"""
         data = self._load()

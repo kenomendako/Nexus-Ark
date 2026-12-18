@@ -290,6 +290,21 @@ def save_location(room_id: str, request: LiteLocationSaveRequest) -> LiteLocatio
     return result  # type: ignore[return-value]
 
 
+def delete_saved_location(room_id: str, name: str) -> dict:
+    """保存済みの名前付き一時現在地を1件削除する。"""
+
+    room = _require_room(room_id)
+    requested_name = _location_name(name)
+    service = _service()
+    manager = _manager()
+    with service._get_room_lock(room):
+        if lite_travel.is_presence_locked(room):
+            raise LiteLocationPresenceConflictError("独立モード利用中は削除できません")
+        if not manager.delete_location(room, requested_name):
+            raise ValueError("saved location was not found")
+    return {"room_id": room, "deleted": requested_name, "status": "deleted"}
+
+
 __all__ = [
     "LiteLocationConflictError",
     "LiteLocationDetail",
@@ -299,6 +314,7 @@ __all__ = [
     "LiteLocationSaveRequest",
     "LiteLocationSaveResponse",
     "LiteLocationSummary",
+    "delete_saved_location",
     "get_saved_location",
     "list_saved_locations",
     "save_location",

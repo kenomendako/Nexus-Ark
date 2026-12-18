@@ -1,19 +1,17 @@
 
 import chess
 import json
-import os
 from pathlib import Path
+from uuid import uuid4
 
-# Get constants for ROOMS_DIR
-try:
-    import constants
-    ROOMS_DIR = constants.ROOMS_DIR
-except ImportError:
-    ROOMS_DIR = "rooms"
+import constants
+from file_lock_utils import _atomic_json_write, get_file_lock
+
 
 class ChessGame:
     def __init__(self):
         self.board = chess.Board()
+        self.revision = None
         self.room_name = None  # Current room for persistence
         # Track illegal move attempts so the persona can teach the user
         self.illegal_attempts = []  # List of {"from": "a1", "to": "a8", "reason": "..."}
@@ -31,7 +29,7 @@ class ChessGame:
         """Get the path to the chess state file for the current room."""
         if not self.room_name:
             return None
-        return Path(ROOMS_DIR) / self.room_name / "chess_state.json"
+        return (Path(constants.ROOMS_DIR) / self.room_name / "chess_state.json").absolute()
     
     def save_state(self):
         """Save the current game state to the room's chess_state.json file."""
@@ -43,10 +41,14 @@ class ChessGame:
             state_path.parent.mkdir(parents=True, exist_ok=True)
             state = {
                 "fen": self.board.fen(),
+                "revision": uuid4().hex,
+                "start_fen": self.board.root().fen(),
+                "moves": [move.uci() for move in self.board.move_stack],
                 "illegal_attempts": self.illegal_attempts[-5:] if self.illegal_attempts else []
             }
-            with open(str(state_path), 'w', encoding='utf-8') as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
+            with get_file_lock(str(state_path)):
+                _atomic_json_write(str(state_path), state)
+            self.revision = state["revision"]
             print(f"  - [Chess DEBUG] State saved successfully to: {state_path}")
             return True
         except Exception as e:
@@ -66,20 +68,29 @@ class ChessGame:
             with open(state_path, 'r', encoding='utf-8') as f:
                 state = json.load(f)
             
-            fen = state.get("fen")
-            if fen:
-                self.board.set_fen(fen)
-                print(f"  - [Chess] Loaded state from {state_path}: {fen[:30]}...")
-            
+            board = chess.Board(state["fen"])
+            if "start_fen" in state and isinstance(state.get("moves"), list):
+                try:
+                    history = chess.Board(state["start_fen"])
+                    for move in state["moves"]:
+                        history.push_uci(move)
+                    if history.fen() == board.fen():
+                        board = history
+                except (TypeError, ValueError):
+                    # 棋譜の故障時にも、従来形式と同じ盤面は復元できる。
+                    pass
+            self.board = board
+            self.revision = state.get("revision")
             self.illegal_attempts = state.get("illegal_attempts", [])
             return True
         except Exception as e:
             print(f"  - [Chess] Failed to load state: {e}")
             self.board.reset()
+            self.revision = None
             self.illegal_attempts = []
             return False
 
-    def make_move(self, move_str: str):
+    def make_move(self, move_str: str, *, save: bool = True):
         """
         Attempts to make a move on the board.
         Accepts moves in SAN (Standard Algebraic Notation) or UCI (Universal Chess Interface) format.
@@ -98,8 +109,8 @@ class ChessGame:
 
         if move in self.board.legal_moves:
             self.board.push(move)
-            # Auto-save after each successful move
-            self.save_state()
+            if save:
+                self.save_state()
             return True
         else:
             raise ValueError(f"Illegal move: {move_str}")
@@ -150,11 +161,12 @@ class ChessGame:
             return f"Game Over: {outcome.result()} ({outcome.termination.name})"
         return "Game Over"
 
-    def reset_board(self):
+    def reset_board(self, *, save: bool = True):
         """Resets the board to the starting position."""
         self.board.reset()
         self.illegal_attempts = []
-        self.save_state()
+        if save:
+            self.save_state()
 
     # --- Free move mode methods ---
     def set_free_move_mode(self, enabled: bool):

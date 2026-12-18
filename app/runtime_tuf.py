@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from urllib.parse import quote
 
 from update_host.contracts import validate_runtime_binding
-from update_host.runtime_archive import extract_runtime_archive
+from update_host.runtime_archive import RuntimeArchiveError, extract_runtime_archive
 from secure_tuf_client import SecureTufClient
 
 
@@ -28,6 +31,19 @@ class RuntimeTargetPaths:
     metadata: Path
     cache: Path
     staging: Path
+
+
+def is_update_link(path: Path) -> bool:
+    """symlinkだけでなく、Windowsのjunction等も書き込み前に検出する。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RuntimeTargetError("更新先のファイル属性を確認できません。") from exc
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 def _runtime_binding(release_manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -108,12 +124,10 @@ class RuntimeTargetClient:
             cache=root / "runtime_cache" / "targets",
             staging=root / "update_staging" / "runtime",
         )
+        self._check_layout()
         _bootstrap_runtime_root(root / "metadata" / "root.json", self.paths.metadata)
-        if self.paths.cache.parent.is_symlink() or self.paths.cache.is_symlink():
-            raise RuntimeTargetError("runtime target cacheの配置が不正です。")
         self.paths.cache.mkdir(parents=True, exist_ok=True)
-        if self.paths.cache.parent.is_symlink() or self.paths.cache.is_symlink():
-            raise RuntimeTargetError("runtime target cacheの配置が不正です。")
+        self._check_layout()
         try:
             self.client = client_factory(
                 app_name=RUNTIME_TUF_APP_NAME,
@@ -128,6 +142,14 @@ class RuntimeTargetClient:
         except Exception as exc:
             raise RuntimeTargetError("runtime更新の署名検証を初期化できません。") from exc
 
+    def _check_layout(self) -> None:
+        if is_update_link(self.paths.cache.parent) or is_update_link(self.paths.cache):
+            raise RuntimeTargetError("runtime target cacheの配置が不正です。runtime_cache にリンクや再解析ポイントがあります。")
+        if is_update_link(self.paths.metadata):
+            raise RuntimeTargetError("runtime_metadata にリンクや再解析ポイントがあります。")
+        if is_update_link(self.paths.staging.parent):
+            raise RuntimeTargetError("update_staging にリンクや再解析ポイントがあります。")
+
     def acquire(
         self,
         release_manifest: Mapping[str, Any],
@@ -136,6 +158,7 @@ class RuntimeTargetClient:
     ) -> Path:
         """指定された1 targetだけを取得し、検証付きextractorへ渡す。"""
 
+        self._check_layout()
         binding = _runtime_binding(release_manifest)
         target_name = str(binding["target_name"])
         if self.paths.staging.exists() or self.paths.staging.is_symlink():
@@ -152,8 +175,9 @@ class RuntimeTargetClient:
                 or not 0 < length <= RUNTIME_MAX_ARCHIVE_BYTES
             ):
                 raise RuntimeTargetError("runtime targetの圧縮サイズが許容範囲外です。")
-            expected_download = self.paths.cache / target_name
-            if expected_download.is_symlink():
+            # TUFの既存キャッシュ名を維持し、検査・保存・中断時の掃除を同じパスに固定する。
+            expected_download = self.paths.cache / quote(target_name, safe="")
+            if is_update_link(expected_download):
                 raise RuntimeTargetError("runtime target cacheの配置が不正です。")
             if expected_download.exists():
                 try:
@@ -162,13 +186,13 @@ class RuntimeTargetClient:
                     raise RuntimeTargetError("runtime target cacheを確認できません。") from exc
                 if not expected_download.is_file() or getattr(expected_stat, "st_nlink", 1) != 1:
                     raise RuntimeTargetError("runtime target cacheの配置が不正です。")
-            cached = self.client.find_cached_target(target)
+            cached = self.client.find_cached_target(target, filepath=str(expected_download))
             if cached:
                 archive = Path(cached)
             else:
                 existed_before = expected_download.exists() or expected_download.is_symlink()
                 try:
-                    archive = Path(self.client.download_target(target))
+                    archive = Path(self.client.download_target(target, filepath=str(expected_download)))
                 except Exception:
                     if (
                         not existed_before
@@ -180,7 +204,7 @@ class RuntimeTargetClient:
                         except OSError:
                             pass
                     raise
-            if archive.is_symlink() or not archive.is_file():
+            if archive != expected_download or is_update_link(archive) or not archive.is_file():
                 raise RuntimeTargetError("runtime target cacheを確認できません。")
             try:
                 if getattr(archive.stat(), "st_nlink", 1) != 1:
@@ -192,6 +216,17 @@ class RuntimeTargetClient:
             with archive.open("rb") as handle:
                 target.verify_length_and_hashes(handle)
             extractor(archive, self.paths.staging, release_manifest)
+        except RuntimeArchiveError as exc:
+            cause = exc.__context__
+            logging.getLogger(__name__).warning(
+                "Lite runtime: %s (winerror=%s, errno=%s)",
+                exc.safe_reason,
+                getattr(cause, "winerror", None) if isinstance(cause, OSError) else None,
+                cause.errno if isinstance(cause, OSError) else None,
+            )
+            raise RuntimeTargetError(
+                "runtime targetの取得または検証に失敗しました (RuntimeArchiveError)。"
+            ) from exc
         except RuntimeTargetError:
             raise
         except Exception as exc:
@@ -209,4 +244,5 @@ __all__ = [
     "RuntimeTargetClient",
     "RuntimeTargetError",
     "RuntimeTargetPaths",
+    "is_update_link",
 ]

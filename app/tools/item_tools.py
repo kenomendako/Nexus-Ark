@@ -29,6 +29,18 @@ def list_my_items(room_name: str) -> str:
         logger.error(f"Error in list_my_items: {e}")
         return f"エラー: アイテムリストの取得に失敗しました: {e}"
 
+def _food_recovery_scope(room_name):
+    from api.lite_runtime_controls import get_current_lite_request_scope
+
+    scope = get_current_lite_request_scope()
+    if scope and scope.food_recovery_context:
+        if scope.room_id != room_name:
+            raise ValueError("会話中のアイテム使用は同じルームだけが対象です。")
+        scope.checkpoint()
+        return scope.request_id, scope.food_recovery_context
+    return None
+
+
 @tool
 def consume_item(item_id: str, room_name: str) -> str:
     """
@@ -37,15 +49,11 @@ def consume_item(item_id: str, room_name: str) -> str:
     room_name: あなたが現在いるルームの名前。
     """
     try:
+        recovery = _food_recovery_scope(room_name)
         im = ItemManager(room_name)
-        # 自分のインベントリを取得
-        items = im.get_inventory(is_user=False)
-        target = next((it for it in items if it['id'] == item_id), None)
-        if not target:
-            return f"エラー: ID {item_id} のアイテムが見つかりません。\n【重要】存在しないアイテムを想像で作り出したり、食べたふりをしてはいけません。必ず list_my_items ツールを使って実際のインベントリにあるアイテムの正確な ID を確認したのち、再度この consume_item ツールを実行して処理を完了させてください。"
-        
-        success = im.consume_item(item_id, is_user=False)
-        if success:
+        target = (im.consume_item(item_id, is_user=False, recovery=recovery) if recovery
+                  else im.consume_item(item_id, is_user=False))
+        if target:
             res = f"【アイテム使用: {target.get('name')}】\n"
             res += f"フレーバー記述: {target.get('flavor_text', '')}\n\n"
             
@@ -58,7 +66,7 @@ def consume_item(item_id: str, room_name: str) -> str:
                 res += f"甘味:{taste.get('sweetness')} 塩味:{taste.get('saltiness')} 酸味:{taste.get('sourness')} 苦味:{taste.get('bitterness')} 旨味:{taste.get('umami')}\n"
                 res += f"説明: {taste.get('description', '')}\n\n"
                 res += f"--- 物理・共感覚 ---\n"
-                res += f"感触: 温度({phys.get('temperature')}), 渋み({phys.get('astringency')}), とろみ({phys.get('viscosity')}), 重み({phys.get('weight')})\n"
+                res += f"感触: 温度({phys.get('temperature')}), 渋み({phys.get('astringency')}), とろみ({phys.get('viscosity')}), 重み({phys.get('weight')}), 食感({phys.get('texture')})\n"
                 res += f"共感覚: 色({syn.get('color')}), 感情({syn.get('emotion')}), 風景({syn.get('landscape')})\n"
             
             # 通常アイテム（外見・質感データあり）の場合
@@ -80,7 +88,7 @@ def consume_item(item_id: str, room_name: str) -> str:
             res += "\nこれらの情報を元に、アイテムを使った感想や演出を相手に伝えてください。"
             return res
         else:
-            return "エラー: アイテムの使用に失敗しました（在庫不足など）。"
+            return f"エラー: ID {item_id} のアイテムが見つかりません、または在庫不足です。list_my_items で在庫を確認してください。"
     except Exception as e:
         logger.error(f"Error in consume_item: {e}")
         return f"エラー: 消費処理中に例外が発生しました: {e}"
@@ -150,10 +158,14 @@ def examine_item(item_id: str, room_name: str) -> str:
         
         # 2. なければ現在の場所から探す
         if not target:
-            current_inv = im._load_inventory(is_user=False)
-            current_loc = current_inv.get("current_location", "リビング") # フォールバック
-            items_at_loc = im.list_placed_items(room_name, current_loc)
-            target = next((it for it in items_at_loc if it["id"] == item_id), None)
+            from utils import get_current_location
+
+            current_loc = get_current_location(room_name)
+            if not current_loc:
+                current_loc = im._load_inventory(is_user=False).get("current_location", "リビング")
+            if current_loc:
+                items_at_loc = im.list_placed_items(room_name, current_loc)
+                target = next((item for item in items_at_loc if item["id"] == item_id), None)
             
         if not target:
             return f"エラー: ID {item_id} のアイテムが見つかりません。\n【重要】存在しないアイテムを想像で作り出したり、調査したふりをしてはいけません。必ず list_my_items や list_location_items ツールを使って実際の正確な ID を確認したのち、再度この examine_item ツールを実行してください。"
@@ -225,11 +237,16 @@ def consume_item_from_location(item_id: str, location_name: str, room_name: str,
     amount: 消費する数量 (デフォルト: 1)。
     """
     try:
+        recovery = _food_recovery_scope(room_name)
         im = ItemManager(room_name)
-        success_data = im.consume_item_at_location(item_id, room_name, location_name, furniture_name, amount=amount, is_user=False)
+        options = {"recovery": recovery} if recovery else {}
+        success_data = im.consume_item_at_location(
+            item_id, room_name, location_name, furniture_name, amount=amount, is_user=False, **options
+        )
         
         if success_data:
-            res = f"【場所で使用: {success_data.get('name')}】を {amount} 個消費しました。\n"
+            state = "取り置きました" if recovery else "消費しました"
+            res = f"【場所で使用: {success_data.get('name')}】を {amount} 個{state}。\n"
             res += f"フレーバー記述: {success_data.get('flavor_text', '')}\n\n"
             
             # 食べ物アイテムの場合
@@ -239,8 +256,9 @@ def consume_item_from_location(item_id: str, location_name: str, room_name: str,
                 syn = success_data.get('synesthesia', {})
                 res += f"--- 味覚詳細 ---\n"
                 res += f"甘味:{taste.get('sweetness')} 塩味:{taste.get('saltiness')} 酸味:{taste.get('sourness')} 苦味:{taste.get('bitterness')} 旨味:{taste.get('umami')}\n"
+                res += f"説明: {taste.get('description', '')}\n\n"
                 res += f"--- 物理・共感覚 ---\n"
-                res += f"感触: 温度({phys.get('temperature')}), 渋み({phys.get('astringency')}), とろみ({phys.get('viscosity')}), 重み({phys.get('weight')})\n"
+                res += f"感触: 温度({phys.get('temperature')}), 渋み({phys.get('astringency')}), とろみ({phys.get('viscosity')}), 重み({phys.get('weight')}), 食感({phys.get('texture')})\n"
                 res += f"共感覚: 色({syn.get('color')}), 感情({syn.get('emotion')}), 風景({syn.get('landscape')})\n"
             
             # 通常アイテムの場合

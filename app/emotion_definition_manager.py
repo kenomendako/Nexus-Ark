@@ -12,6 +12,7 @@ import uuid
 import constants
 from file_lock_utils import safe_json_read, safe_json_write
 from emotion_decay_policy import EmotionDecayPolicy
+from emotion_body_response import default_response, valid_response
 
 
 _UNSET = object()
@@ -82,6 +83,10 @@ class EmotionDefinitionManager:
         except ValueError:
             # 時間設定の破損で、以前の有効な申告まで無効化しない。
             policy_fields = {"decay_policy": None, "decay_policy_valid": False}
+        default = default_response(category)
+        body = raw.get("body_response", default) if isinstance(raw, dict) else None
+        policy_fields.update(body_response=body if valid_response(body) else None,
+                             body_response_default=default)
         try:
             if not cls.is_supported_id(category) or not isinstance(raw, dict):
                 raise ValueError("未対応の項目")
@@ -158,9 +163,47 @@ class EmotionDefinitionManager:
             safe_json_write(str(self.config_file), config)
             return result
 
-    def add(self, name: str, description: str = "", *, decay_policy=_UNSET):
+    @classmethod
+    def body_settings(cls, config):
+        overrides = config.get("override_settings", {}) if isinstance(config, dict) else {}
+        raw = overrides.get("body_response", {}) if isinstance(overrides, dict) else {}
+        return {"revision": cls._revision(raw),
+                "heartbeat_enabled": isinstance(raw, dict) and raw.get("heartbeat_enabled") is True,
+                "context_enabled": isinstance(raw, dict) and raw.get("context_enabled") is True,
+                "touch_enabled": isinstance(raw, dict) and raw.get("touch_enabled") is True}
+
+    def get_body_settings(self):
+        return self.body_settings(safe_json_read(str(self.config_file), default={}) if self.config_file.exists() else {})
+
+    def update_body_settings(self, *, revision, heartbeat_enabled=_UNSET, context_enabled=_UNSET, touch_enabled=_UNSET):
+        options = {"heartbeat_enabled": heartbeat_enabled, "context_enabled": context_enabled, "touch_enabled": touch_enabled}
+        changes = {key: value for key, value in options.items() if value is not _UNSET}
+        if not changes or not all(isinstance(value, bool) for value in changes.values()):
+            raise ValueError("身体反応の反映先を選択してください。")
+
+        def mutate(config, definitions):
+            current = self.body_settings(config)
+            if current["revision"] != revision:
+                raise ValueError("身体反応の設定が更新されています。最新revisionを取得してください。")
+            raw = config.get("override_settings", {}).get("body_response", {})
+            if not isinstance(raw, dict):
+                raise ValueError("身体反応の設定形式が不正です。")
+            if all(current[key] == value for key, value in changes.items()):
+                return current
+            config.setdefault("override_settings", {})["body_response"] = {
+                **raw, **changes, "revision": uuid.uuid4().hex}
+            return self.body_settings(config)
+        saved = self._update(mutate)
+        if touch_enabled is False:
+            from api.avatar_touch_feedback import clear
+            clear(self.room_name)
+        return saved
+
+    def add(self, name: str, description: str = "", *, decay_policy=_UNSET, body_response=_UNSET):
         """ユーザー用。意味が別物なら、このAPIで新IDを作る。感情の状態は作らない。"""
         name, description = self._text(name, name=True), self._text(description)
+        if body_response is not _UNSET and not valid_response(body_response):
+            raise ValueError("身体反応はバージョン1、興奮・鎮静とも0〜100の整数で指定してください。")
         if decay_policy is not _UNSET:
             decay_policy = EmotionDecayPolicy.validate(decay_policy)
         category = "custom_" + uuid.uuid4().hex
@@ -168,6 +211,8 @@ class EmotionDefinitionManager:
             self._check_duplicate(definitions, category, name, True)
             raw = {"name": name, "description": description, "enabled": True,
                    "revision": uuid.uuid4().hex, "created_at": datetime.now(timezone.utc).isoformat()}
+            if body_response is not _UNSET:
+                raw["body_response"] = deepcopy(body_response)
             if decay_policy is not _UNSET:
                 raw["decay_policy"] = deepcopy(decay_policy)
             config.setdefault("override_settings", {}).setdefault(self.CONFIG_KEY, {})[category] = raw
@@ -175,7 +220,7 @@ class EmotionDefinitionManager:
         return self._update(mutate)
 
     def update(self, category: str, *, expected_revision: str, name=None, description=None, enabled=None,
-               decay_policy=_UNSET):
+               decay_policy=_UNSET, body_response=_UNSET):
         """ユーザー用の差分更新。説明の整形・改名と、別の意味の新規追加を区別する。"""
         if not self.is_supported_id(category):
             raise ValueError("既存の感情項目IDを指定してください。")
@@ -185,6 +230,8 @@ class EmotionDefinitionManager:
             description = self._text(description)
         if enabled is not None and not isinstance(enabled, bool):
             raise ValueError("使用状態はbooleanで指定してください。")
+        if body_response is not _UNSET and not valid_response(body_response):
+            raise ValueError("身体反応はバージョン1、興奮・鎮静とも0〜100の整数で指定してください。")
         if decay_policy is not _UNSET:
             decay_policy = EmotionDecayPolicy.validate(decay_policy)
         def mutate(config, definitions):
@@ -198,6 +245,8 @@ class EmotionDefinitionManager:
             for key, value in (("name", name), ("description", description), ("enabled", enabled)):
                 if value is not None:
                     raw[key] = value
+            if body_response is not _UNSET:
+                raw["body_response"] = deepcopy(body_response)
             if decay_policy is not _UNSET:
                 raw["decay_policy"] = deepcopy(decay_policy)
             view = self._view(category, raw)

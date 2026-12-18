@@ -64,6 +64,7 @@ class MotivationManager:
     EMOTION_HALF_LIFE_HOURS = EmotionDecayPolicy.default()["half_life_hours"]
     EMOTION_MAX_AGE_HOURS = EmotionDecayPolicy.default()["max_age_hours"]
     EMOTION_MIN_CONTEXT_INTENSITY = 0.1
+    PERSISTENT_HISTORY_LIMIT = 50
     EMOTION_LABELS = EMOTION_LABELS
     EMOTION_STATE_KEYS = ("persona_emotion", "persona_intensity", "last_emotion_change", "emotion_anchor", "emotion_states")
 
@@ -74,6 +75,7 @@ class MotivationManager:
         self.state_file = self.memory_dir / "internal_state.json"
 
         self.emotion_log_file = self.memory_dir / "emotion_log.json"
+        self.persistent_emotion_log_file = self.memory_dir / "persistent_emotion_log.json"
         # 感情の内省ツールは読取・入力検証だけで旧状態の移行やログ初期化を行わない。
         if not initialize:
             self._state = self._get_empty_state()
@@ -1072,7 +1074,7 @@ class MotivationManager:
             nonlocal updated
             questions = state["drives"]["curiosity"].get("open_questions", [])
             for q in questions:
-                if q.get("topic") == topic:
+                if (q.get("topic") or q.get("question")) == topic:
                     q["resolved_at"] = datetime.datetime.now().isoformat()
                     q["resolution_state"] = "resolved"
                     if answer_summary:
@@ -1089,6 +1091,23 @@ class MotivationManager:
         if updated:
             print(f"  - [Motivation] 問い「{topic}」を解決済みとしてマークしました")
         return updated
+
+    def remove_open_question(self, topic: str) -> bool:
+        """同じ本文の問いを、内部状態の正規ロックで削除する。"""
+        removed = False
+
+        def mutate(state: Dict) -> Dict:
+            nonlocal removed
+            questions = state["drives"]["curiosity"].get("open_questions", [])
+            for index, question in enumerate(questions):
+                if (question.get("topic") or question.get("question")) == topic:
+                    questions.pop(index)
+                    removed = True
+                    break
+            return state
+
+        self._update_state(mutate)
+        return removed
 
     def record_question_progress(
         self,
@@ -1221,12 +1240,15 @@ class MotivationManager:
         return {"name": definition["name"], "description": definition["description"],
                 "enabled": definition["enabled"], "definition_valid": definition["valid"],
                 "definition_revision": definition["revision"],
+                "body_response": definition["body_response"],
+                "body_response_default": definition["body_response_default"],
                 "configured_decay_policy": deepcopy(definition["decay_policy"]),
                 "configured_decay_policy_valid": definition["decay_policy_valid"]}
 
-    def _emotion_views(self, definitions) -> List[Dict]:
+    def _emotion_views(self, definitions, *, entries=None) -> List[Dict]:
         now = self._emotion_now()
-        entries = self._emotion_entries(self._read_emotion_relatedness(), now)
+        if entries is None:
+            entries = self._emotion_entries(self._read_emotion_relatedness(), now)
         allowed = {category for category in definitions if EmotionDefinitionManager.is_supported_id(category)}
         views = []
         for category, raw in entries.items():
@@ -1263,6 +1285,79 @@ class MotivationManager:
                                        and current >= self.EMOTION_MIN_CONTEXT_INTENSITY})
         return views
 
+    @classmethod
+    def _initial_emotion_history(cls, views):
+        # 導入前の申告は元の日時と強度を使う。減衰値から申告を作らない。
+        return sorted([
+            {"timestamp": cls._emotion_datetime(row["started_at"]).isoformat(),
+             "category": row["category"], "name": row["name"],
+             "intensity": row["intensity"], "action": "initial"}
+            for row in views if row.get("presented")
+        ], key=lambda row: row["timestamp"])[-cls.PERSISTENT_HISTORY_LIMIT:]
+
+    def get_emotion_catalog_with_history(self):
+        """同じルーム設定ロックで申告と履歴を取得し、履歴だけの障害を区別する。"""
+        with EmotionDefinitionManager(self.room_name).locked_definitions() as definitions:
+            catalog = self._catalog_from_definitions(definitions)
+            try:
+                history = self.get_persistent_emotion_history(catalog=catalog)
+            except (OSError, ValueError, Timeout, RecursionError):
+                history = None
+            return catalog, history
+
+    def get_persistent_emotion_history(self, limit: int = 50, *, catalog=None) -> List[Dict]:
+        """最新50件までを古い順で返す。読取だけではログを作らない。"""
+        if limit <= 0:
+            return []
+        path = self.persistent_emotion_log_file
+        if path.is_symlink():
+            raise ValueError("持続感情の申告履歴の読取先が不正です。")
+        if not path.exists():
+            views = self.get_emotion_catalog() if catalog is None else catalog
+            return self._initial_emotion_history(views)[-limit:]
+        rows = safe_json_read(str(path))
+        if not isinstance(rows, list):
+            raise ValueError("持続感情の申告履歴の形式が不正です。")
+        points = []
+        now = self._emotion_now()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            category, name, action = row.get("category"), row.get("name"), row.get("action")
+            if (not EmotionDefinitionManager.is_supported_id(category)
+                    or not isinstance(name, str) or not name.strip()
+                    or len(name) > EmotionDefinitionManager.MAX_NAME_LENGTH
+                    or re.search(r"[\x00-\x1f\ud800-\udfff]", name)
+                    or action not in ("initial", "declare", "update", "settle")):
+                continue
+            record = self._parse_emotion_record(
+                {**row, "started_at": row.get("timestamp")}, now, {category})
+            if record is None or (action == "settle") != (record["intensity"] == 0):
+                continue
+            points.append({"timestamp": record["started_at"].isoformat(), "category": category,
+                           "name": name, "intensity": record["intensity"], "action": action})
+        points.sort(key=lambda row: row["timestamp"])
+        return points[-min(limit, self.PERSISTENT_HISTORY_LIMIT):]
+
+    def _append_persistent_emotion(self, event, previous_entries, definitions):
+        def append(rows):
+            if not isinstance(rows, list):
+                raise ValueError("持続感情の申告履歴の形式が不正です。")
+            return [*rows, event][-self.PERSISTENT_HISTORY_LIMIT:]
+
+        # 状態は確定済み。補助ログの障害で再申告を誘発したり、破損ファイルを消したりしない。
+        try:
+            path = self.persistent_emotion_log_file
+            if path.is_symlink() or not path.resolve().is_relative_to(self.room_dir.resolve()):
+                raise ValueError("持続感情の申告履歴の保存先が不正です。")
+            initial = []
+            if previous_entries and not path.exists():
+                views = self._emotion_views(definitions, entries=previous_entries)
+                initial = self._initial_emotion_history(views)
+            safe_json_update(str(path), append, default=initial)
+        except (OSError, ValueError, Timeout, RecursionError) as exc:
+            print(f"[MotivationManager] 持続感情の申告履歴を保存できませんでした: {type(exc).__name__}")
+
     def get_emotion_states(self) -> List[Dict]:
         """申告済み全件。未対応・停止・期限切れも残し、読取で状態を作らない。"""
         with EmotionDefinitionManager(self.room_name).locked_definitions() as definitions:
@@ -1271,22 +1366,48 @@ class MotivationManager:
     def get_emotion_catalog(self) -> List[Dict]:
         """定義と申告を同じ設定版で読む。未申告は0の申告と区別する。"""
         with EmotionDefinitionManager(self.room_name).locked_definitions() as definitions:
-            views = self._emotion_views(definitions)
-            reported = {entry["category"]: entry for entry in views}
-            result = []
-            for category, definition in definitions.items():
-                result.append(reported.pop(category, {"category": category, "status": "unreported",
-                    "presented": False, **self._emotion_definition_fields(definition)}))
-            result.extend(reported.values())
-            return result
+            return self._catalog_from_definitions(definitions)
+
+    def _catalog_from_definitions(self, definitions):
+        views = self._emotion_views(definitions)
+        reported = {entry["category"]: entry for entry in views}
+        result = []
+        for category, definition in definitions.items():
+            result.append(reported.pop(category, {"category": category, "status": "unreported",
+                "presented": False, **self._emotion_definition_fields(definition)}))
+        result.extend(reported.values())
+        return result
 
     def get_emotion_context_for_prompt(self) -> str:
         """独自項目の名前索引と、本人が見直した余韻の上位二件を読む。"""
-        with EmotionDefinitionManager(self.room_name).locked_definitions() as definitions:
+        return self.get_emotion_prompt_parts(include_body=False)[0]
+
+    def get_emotion_prompt_parts(self, *, include_body: bool) -> tuple[str, str]:
+        """同じ取得時点の余韻と、応答生成にだけ使う任意の身体感覚を分ける。"""
+        manager = EmotionDefinitionManager(self.room_name)
+        body = ""
+        with manager.locked_definitions() as definitions:
             names = [definition["name"] for definition in definitions.values()
                      if definition["kind"] == "custom" and definition["valid"]
                      and definition["enabled"] and definition["decay_policy_valid"]]
-            entries = [entry for entry in self._emotion_views(definitions) if entry["presented"]]
+            catalog = self._catalog_from_definitions(definitions)
+            entries = [entry for entry in catalog if entry["presented"]]
+            if entries and include_body:
+                try:
+                    settings = manager.get_body_settings()
+                    if settings["context_enabled"]:
+                        from emotion_body_response import calculate_body_response
+                        body_rows = entries
+                        if settings["touch_enabled"]:
+                            from api.avatar_touch_feedback import effective_rows
+                            # 未申告と終了・期限切れを区別し、同じ取得時点の全項目を渡す。
+                            body_rows = effective_rows(self.room_name, catalog, settings, "context_enabled")
+                        sentence = calculate_body_response(body_rows)["sentence"]
+                        if sentence:
+                            body = f"\n### 身体感覚の参考（受け止め方は本人に委ねる）\n{sentence}\n"
+                except Exception as exc:
+                    # 任意の補足を取得できなくても既存の余韻は残す。
+                    print(f"  - [Emotion] 身体感覚の参考を省略しました: {type(exc).__name__}")
         entries.sort(key=lambda item: (-item["current_intensity"], item["category"]))
         lines = []
         if names:
@@ -1299,11 +1420,17 @@ class MotivationManager:
                 lines.append(f"- {entry['name']}: 申告時{entry['intensity']:.2f}、"
                              f"{entry['elapsed_hours']:.1f}時間経過、時間減衰の参考値{entry['current_intensity']:.2f}。")
             lines.append("今の感情はあなた自身で見直せます。")
-        return "\n".join(lines) + "\n" if lines else ""
+        return ("\n".join(lines) + "\n" if lines else ""), body
 
     def review_emotion(self, category: str, action: str, *, intensity: Optional[float] = None,
-                       reason: str = "", expected_revision: Optional[str] = None) -> Dict:
-        """本人の明示判断だけで対象を見直す。別カテゴリや監視値は変更しない。"""
+                       reason: str = "", expected_revision: Optional[str] = None,
+                       expected_definition_revision: Optional[str] = None,
+                       skip_unchanged: bool = False) -> Dict:
+        """本人の明示判断だけで対象を見直す。別カテゴリや監視値は変更しない。
+
+        ``expected_definition_revision`` は定義と状態を同じ設定ロック内で照合する。
+        ``skip_unchanged`` は応答由来の差分適用向けで、同じ保存値の再申告を無書込で返す。
+        """
         if not EmotionDefinitionManager.is_supported_id(category):
             raise ValueError("既定のカテゴリまたはユーザーが追加した項目IDを指定してください。")
         if not isinstance(action, str) or action not in {"reassess", "settle"}:
@@ -1322,12 +1449,22 @@ class MotivationManager:
             raise ValueError("reasonは任意の200文字以内の説明です。")
         if action == "settle" and intensity is not None:
             raise ValueError("settleにintensityは指定しません。")
-        now = self._emotion_now()
+        if (expected_definition_revision is not None
+                and not isinstance(expected_definition_revision, str)):
+            raise ValueError("expected_definition_revisionは文字列で指定してください。")
+        if not isinstance(skip_unchanged, bool):
+            raise ValueError("skip_unchangedはbooleanで指定してください。")
         result = None
+        event = None
+        previous_entries = None
+
+        class _NoEmotionWrite(BaseException):
+            """safe_json_updateに書き込みをさせず、ロック内のno-opを返す。"""
 
         def mutate(state):
-            nonlocal result
+            nonlocal result, event, previous_entries
             relatedness = state["drives"]["relatedness"]
+            legacy_entries = "emotion_states" not in relatedness
             entries = self._emotion_entries(relatedness, now)
             current = entries.get(category)
             if category in entries:
@@ -1338,14 +1475,53 @@ class MotivationManager:
                 raise ValueError("対象が変わっています。listで最新状態を確認してください。")
             elif action == "settle":
                 raise ValueError("対象の感情記録がありません。listで確認してください。")
+
+            target_status = "active" if value > 0 else "settled"
+            if skip_unchanged and isinstance(current, dict):
+                # 壊れた状態を同値扱いして正常化を隠さない。通常の一覧表示と同じ
+                # category/intensity/started_at/statusの検証に加え、保存済みの時間条件も確認する。
+                parsed_current = self._parse_emotion_record(current, now, definitions)
+                current_policy_valid = True
+                if "decay_policy" in current:
+                    try:
+                        EmotionDecayPolicy.validate(current["decay_policy"])
+                    except ValueError:
+                        current_policy_valid = False
+                same_saved_value = (
+                    parsed_current is not None
+                    and parsed_current["category"] == category
+                    and parsed_current["intensity"] == value
+                    and current.get("status") == target_status
+                    and current_policy_valid
+                )
+                # 競合revisionを照合した後だけ、同値再申告の保存を省略する。
+                if same_saved_value:
+                    result = deepcopy(current)
+                    if legacy_entries:
+                        # 旧単一anchorの初回同値申告だけは、起点・強度・legacy revisionを
+                        # 保ったまま複数状態コンテナへ移行する。以後の監視タグで消えない
+                        # よう、ここは無書込no-opではなく一度だけ保存する。
+                        relatedness["emotion_states"] = entries
+                    else:
+                        self._state = deepcopy(state)
+                        raise _NoEmotionWrite()
+                    return
             result = {"category": category, "intensity": value, "started_at": now.isoformat(),
-                      "reviewed_at": now.isoformat(), "status": "active" if value > 0 else "settled",
+                      "reviewed_at": now.isoformat(), "status": target_status,
                       "revision": uuid.uuid4().hex, "reason": reason.strip()}
             if action == "reassess":
                 result["decay_policy"] = deepcopy(definition["decay_policy"])
             elif isinstance(current, dict) and "decay_policy" in current:
                 # settleは条件を採用する機会ではない。壊れた/未来の条件も勝手に変換しない。
                 result["decay_policy"] = deepcopy(current["decay_policy"])
+            # 旧単一アンカーは監視タグでも変化するため、専用ログへの一括転記は避ける。
+            if not legacy_entries:
+                previous_entries = entries.copy()
+            was_active = isinstance(current, dict) and current.get("status") == "active"
+            change = "update" if was_active else "declare"
+            event = {"timestamp": result["started_at"], "category": category,
+                     "name": definition["name"], "intensity": value,
+                     "action": "settle" if target_status == "settled" else change}
             entries[category] = result
             relatedness["emotion_states"] = entries
         # 設定→内部状態の順でロックし、使用停止/改名と申告の競合を防ぐ。
@@ -1353,11 +1529,20 @@ class MotivationManager:
             definition = definitions.get(category)
             if definition is None or not definition["valid"]:
                 raise ValueError("未登録または不正な項目です。list_definitionsで確認してください。")
+            if (expected_definition_revision is not None
+                    and expected_definition_revision != definition.get("revision")):
+                raise ValueError("感情項目の定義が更新されています。list_definitionsで最新revisionを確認してください。")
             if action == "reassess" and not definition["enabled"]:
                 raise ValueError("この項目は使用停止中です。状態の読取とsettleは利用できます。")
             if action == "reassess" and not definition["decay_policy_valid"]:
                 raise ValueError("この項目の時間設定が不正です。ユーザーによる設定の確認が必要です。")
-            self._update_state(mutate)
+            now = self._emotion_now()
+            try:
+                self._update_state(mutate)
+            except _NoEmotionWrite:
+                pass
+            if event is not None:
+                self._append_persistent_emotion(event, previous_entries, definitions)
         return deepcopy(result)
 
     def set_persona_emotion(self, category: str, intensity: float):
@@ -1911,4 +2096,6 @@ JSON配列のみを出力してください。説明文は不要です。
     def clear_internal_state(self):
         """内部状態を完全にリセット"""
         self._update_state(lambda _state: self._get_empty_state())
+        from api.avatar_touch_feedback import clear
+        clear(self.room_name)
         print(f"[MotivationManager] {self.room_name} の内部状態をリセットしました")

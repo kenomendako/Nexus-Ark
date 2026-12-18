@@ -1,0 +1,122 @@
+{
+  "476f947f1646e056c612f2d9ee7c160c758c1b098a529165bf80fa32a98c4082": {
+    "regions": {
+      "cheek": {
+        "x": 52,
+        "y": 26,
+        "width": 10,
+        "height": 9,
+        "enabled": true,
+        "name": "頬"
+      },
+      "hand": {
+        "x": 38,
+        "y": 77,
+        "width": 24,
+        "height": 14,
+        "enabled": true,
+        "name": "右手"
+      },
+      "6f19ec24-3990-41f6-bab1-5956c5e0365e": {
+        "x": 39,
+        "y": 90,
+        "width": 19,
+        "height": 12,
+        "enabled": true,
+        "name": "左手",
+        "reaction": "hand"
+      },
+      "abc42ede-1b01-4e67-8609-0679b5606269": {
+        "x": 46,
+        "y": 8,
+        "width": 33,
+        "height": 15,
+        "enabled": true,
+        "name": "頭"
+      },
+      "8ea6adce-6082-4374-9dca-5cc3c8d1c256": {
+        "x": 90,
+        "y": 70,
+        "width": 20,
+        "height": 53,
+        "enabled": true,
+        "name": "髪"
+      },
+      "9043a5a5-7c8c-4b63-bbf5-8d58dbb70efa": {
+        "x": 27,
+        "y": 52,
+        "width": 14,
+        "height": 13,
+        "enabled": true,
+        "name": "右肩"
+      },
+      "0a3d0aa4-58b1-42f9-9f4a-f9d5e8ac2e64": {
+        "x": 69,
+        "y": 51,
+        "width": 14,
+        "height": 15,
+        "enabled": true,
+        "name": "左肩"
+      },
+      "d3865b48-82f2-45fe-b187-524d8a8b41d2": {
+        "x": 43,
+        "y": 25,
+        "width": 6,
+        "height": 7,
+        "enabled": true,
+        "name": "鼻"
+      },
+      "695571e4-901a-4b93-8ac5-c05a38a5087f": {
+        "x": 45,
+        "y": 31,
+        "width": 10,
+        "height": 6,
+        "enabled": true,
+        "name": "唇"
+      },
+      "b3ba4dd0-6144-4e58-9772-3cc0f5904c88": {
+        "x": 57,
+        "y": 20,
+        "width": 7,
+        "height": 10,
+        "enabled": true,
+        "name": "耳"
+      },
+      "1f3f36d1-5610-44d4-9974-ca194e9e88b0": {
+        "x": 48,
+        "y": 56,
+        "width": 33,
+        "height": 23,
+        "enabled": true,
+        "name": "胸",
+        "reaction": "heartbeat"
+      },
+      "3eee22ff-a605-4e6e-b23e-56fd4119fe0e": {
+        "x": 53,
+        "y": 38,
+        "width": 14,
+        "height": 13,
+        "enabled": true,
+        "name": "首"
+      },
+      "fb34d49a-bec5-43d6-8413-bbe77ee7db5b": {
+        "x": 17,
+        "y": 77,
+        "width": 16,
+        "height": 30,
+        "enabled": true,
+        "name": "右腕"
+      },
+      "a5854def-19c6-4077-8c32-8d4274d0b93e": {
+        "x": 69,
+        "y": 80,
+        "width": 23,
+        "height": 38,
+        "enabled": true,
+        "name": "左腕"
+      }
+    },
+    "wording": {},
+    "two_finger": null
+  }
+}

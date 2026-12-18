@@ -15,6 +15,9 @@ import traceback
 import logging
 import json
 import hashlib
+
+import chat_latency
+import knowledge_files
 import math
 import re
 from collections import Counter
@@ -27,12 +30,24 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from google.api_core import exceptions as google_exceptions
 
 import constants
+from rag_status import classify_index_message
 import config_manager
+from chat_log_compat import RESTORE_INDEX_MARKER
+from file_lock_utils import locked_file, safe_json_write
 import utils
 import psutil
 
 # ロギング設定
 logger = logging.getLogger(__name__)
+
+
+def local_embedding_model_id(model: str) -> str:
+    """索引とエンティティ重複検出で同じローカルモデルを使う。"""
+    if model in {"multilingual-e5-small", "multilingual-e5-base", "multilingual-e5-large"}:
+        return f"intfloat/{model}"
+    if model == "paraphrase-multilingual-MiniLM-L12-v2":
+        return f"sentence-transformers/{model}"
+    return model
 
 
 class GeminiEmbedding2Embeddings(Embeddings):
@@ -597,14 +612,43 @@ def _dedupe_scored_rag_results(
     return unique_results, content_duplicate_count, episodic_duplicate_count, identity_stale_count
 
 
+def _current_knowledge_results(results, room_dir):
+    """古い索引を読む場合も、削除済み・差し替え済みの資料を返さない。"""
+    knowledge_dir = room_dir / "knowledge"
+    if knowledge_dir.is_symlink():
+        return []
+    revisions = {}
+    current = []
+    for doc, score in results:
+        source = str(doc.metadata.get("source") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        file = knowledge_dir / source
+        if file.suffix.lower() not in knowledge_files.SUFFIXES or file.is_symlink() or not file.is_file():
+            continue
+        expected = doc.metadata.get("knowledge_sha256")
+        key = (source, bool(expected))
+        if key not in revisions:
+            try:
+                revisions[key] = (
+                    knowledge_files.source_digest(file) if expected else file.read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeError):
+                revisions[key] = None
+        value = revisions[key]
+        if value is None or (value != expected if expected else doc.page_content.strip() not in value):
+            continue
+        current.append((doc, score))
+    return current
+
+
 class RotatingEmbeddings(Embeddings):
     """
     APIキーローテーションに対応したエンベディングラッパー。
     FAISSオブジェクト等に渡された後でも、RAGManagerの最新のAPIキーに基づく
     エンベディングモデルを動的に使用する。
     """
-    def __init__(self, manager: 'RAGManager'):
+    def __init__(self, manager: 'RAGManager', *, reject_missing=False):
         self.manager = manager
+        self.reject_missing = reject_missing
     
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         # [2026-04-28 安定化] 検索時と索引作成時のベクトル不一致を防ぐため task_type を統一
@@ -634,6 +678,8 @@ class RotatingEmbeddings(Embeddings):
                 results.append(emb)
             except Exception as ee:
                 print(f"      ! チャンク [{i}] のベクトル化に失敗しました (スキップ): {ee}")
+                if self.reject_missing:
+                    raise
                 # 失敗したチャンクには0ベクトルを詰め、インデックス全体の崩壊を防ぐ
                 # 次元数は既存の結果から取得するか、取得できなければ再度試行
                 dim = 768 # Gemini Embedding のデフォルト
@@ -644,13 +690,36 @@ class RotatingEmbeddings(Embeddings):
         return results
     
     def embed_query(self, text: str) -> List[float]:
-        perf_start = time.time()
-        # [2026-04-28 安定化] 検索時と索引作成時のベクトル不一致を防ぐため task_type を統一
-        result = self.manager._get_actual_embeddings(task_type="retrieval_document").embed_query(text)
-        print(f"--- [PERF] RotatingEmbeddings.embed_query took: {time.time() - perf_start:.4f}s ---")
-        return result
+        return self.query_vector(text, dimension=None)
 
+    def query_vector(self, text: str, *, dimension: Optional[int]) -> List[float]:
+        # 索引作成時と同じ task_type を保つ。入力の整形は各実装の embed_query に任せる。
+        task = "retrieval_document"
+        with chat_latency.span("embedding_setup"):
+            actual = self.manager._get_actual_embeddings(task_type=task)
+        provider, contract = getattr(self.manager, "_query_contracts", {}).get(task, ("unknown", None))
+        cache = chat_latency.embedding_cache() if dimension else None
+        key = None
+        if cache is not None and contract is not None:
+            key = (self.manager.room_dir, contract, task, dimension, text)
+            try:
+                hash(key)
+            except TypeError:
+                # SDK が複合設定を返しても通常検索は続ける。
+                key = None
+            if key is not None and key in cache:
+                with chat_latency.span("embedding_hit", model=provider):
+                    return list(cache[key])
 
+        with chat_latency.span("embedding", model=provider):
+            vector = actual.embed_query(text)
+            if key is not None and (
+                len(vector) != dimension or not all(math.isfinite(x) for x in vector)
+            ):
+                raise ValueError("Invalid query embedding")
+        if key is not None:
+            cache[key] = tuple(vector)
+        return vector
 
 
 class RAGManager:
@@ -762,6 +831,7 @@ class RAGManager:
 
         # エンベディングの初期化
         self.actual_embeddings = {}  # 実際のGoogle/Localインスタンス
+        self._query_contracts = {}
         self.wrapper_embeddings = RotatingEmbeddings(self) # FAISS等に渡す永続ラッパー
         print(f"[RAGManager] エンベディングモード: {self.embedding_mode} (遅延初期化待ち)")
 
@@ -1041,7 +1111,6 @@ class RAGManager:
 
     def _get_actual_embeddings(self, task_type="retrieval_document"):
         """実際のエンベディングインスタンスを取得（必要に応じて初期化/再生成）"""
-        perf_start = time.time()
         
         if task_type in self.actual_embeddings:
             return self.actual_embeddings[task_type]
@@ -1054,21 +1123,11 @@ class RAGManager:
                 settings = config_manager.get_internal_model_settings()
                 raw_model_name = settings.get("embedding_model", "multilingual-e5-small")
                 
-                # E5などの有名モデルはフルパスにマッピング
-                if raw_model_name == "multilingual-e5-small":
-                    hf_model_id = "intfloat/multilingual-e5-small"
-                elif raw_model_name == "multilingual-e5-base":
-                    hf_model_id = "intfloat/multilingual-e5-base"
-                elif raw_model_name == "multilingual-e5-large":
-                    hf_model_id = "intfloat/multilingual-e5-large"
-                elif raw_model_name == "paraphrase-multilingual-MiniLM-L12-v2":
-                    hf_model_id = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-                else:
-                    hf_model_id = raw_model_name
-                
-                print(f"[RAGManager] ローカルエンベディングモデルをロード中: {hf_model_id}")
+                hf_model_id = local_embedding_model_id(raw_model_name)
+
                 self.actual_embeddings[task_type] = HuggingFaceEmbeddings(model_name=hf_model_id)
-                print(f"[RAGManager] ローカルエンベディング ({self._get_embedding_model_id()}) を初期化しました")
+                provider, model_name = "local", hf_model_id
+                self._local_query_model = raw_model_name
             except Exception as e:
                 # 警告を強調
                 print(f"\n" + "!"*60)
@@ -1083,6 +1142,7 @@ class RAGManager:
                 settings = config_manager.get_internal_model_settings()
                 model_name = settings.get("embedding_model", constants.EMBEDDING_MODEL)
                 model_name = utils.sanitize_model_name(model_name)
+                provider = "google"
                 print(f"  - 処置: Google API ({model_name}) にフォールバックします。")
                 print(f"!"*60 + "\n")
                 
@@ -1120,11 +1180,9 @@ class RAGManager:
                             openai_api_key=openai_setting.get("api_key"),
                             openai_api_base=openai_setting.get("base_url")
                         )
-                        print(f"[RAGManager] OpenAI エンベディング ({self._get_embedding_model_id()}) を初期化しました (Profile: {openai_setting.get('name')})")
                     else:
                         raise ValueError("有効なOpenAIプロファイルが見つかりません。")
-                except Exception as e:
-                    print(f"[RAGManager] OpenAI エンベディングの初期化に失敗しました: {e}")
+                except Exception:
                     # フォールバック: Google
                     provider = "google"
 
@@ -1141,17 +1199,46 @@ class RAGManager:
                         google_api_key=self.api_key,
                         task_type=task_type
                     )
-                print(f"[RAGManager] Gemini API エンベディング ({self._get_embedding_model_id()}) を初期化しました (Task: {task_type}, Key: {config_manager.get_key_name_by_value(self.api_key)})")
             
-        print(f"--- [PERF] RAGManager._get_actual_embeddings took: {time.time() - perf_start:.4f}s ---")
         if task_type not in self.actual_embeddings:
             raise RuntimeError(
                 f"RAGエンベディングの初期化に失敗しました。"
                 f"task_type={task_type}, embedding_mode={self.embedding_mode}"
             )
-        return self.actual_embeddings[task_type]
+        # 初期化後の実効値を固定する。フォールバック先やプロファイル変更を
+        # 後から設定ファイルの値だけで推定しない。接続情報を計測に渡さない。
+        actual = self.actual_embeddings[task_type]
+        if provider == "openai":
+            secret = openai_setting.get("api_key")
+            endpoint = (openai_setting.get("name"), openai_setting.get("base_url"),
+                        getattr(actual, "openai_api_base", None))
+        elif provider == "google":
+            secret = self.api_key
+            client = getattr(actual, "client", None)
+            endpoint = (
+                getattr(client, "vertexai", None), getattr(actual, "base_url", None),
+                getattr(actual, "project", None), getattr(actual, "location", None),
+                os.getenv("GOOGLE_GEMINI_BASE_URL"), os.getenv("GOOGLE_VERTEX_BASE_URL"),
+            )
+            # ADC の資格情報はキーだけで同一性を証明できない。
+            if getattr(client, "vertexai", False) or getattr(actual, "credentials", None) is not None:
+                secret = None
+        else:
+            secret, endpoint = None, None
+        contract = None
+        if provider == "local" or (isinstance(secret, str) and secret):
+            credential = hashlib.sha256(secret.encode()).digest() if secret else None
+            # クラスでクエリの前処理（Gemini 2 の prefix 等）を区別する。
+            contract = (
+                provider, type(actual), model_name, credential, endpoint,
+                getattr(actual, "model", None), getattr(actual, "model_name", None),
+                getattr(actual, "task_type", None), getattr(actual, "dimensions", None),
+                getattr(actual, "OUTPUT_DIMENSIONALITY", None),
+                getattr(actual, "output_dimensionality", None),
+            )
+        self._query_contracts[task_type] = (provider, contract)
+        return actual
 
-        
     def _rotate_api_key(self, error_str: str) -> Union[str, bool]:
         """
         429エラー時にAPIキーをローテーションする。
@@ -1335,6 +1422,7 @@ class RAGManager:
         
         return filtered
 
+    @chat_latency.timed("intent")
     def classify_query_intent(self, query: str) -> dict:
         """
         クエリの意図を分類し、Intent-Aware Retrievalの重みを返す。
@@ -1394,7 +1482,6 @@ class RAGManager:
                         break
                 
                 weights = constants.INTENT_WEIGHTS.get(intent, constants.INTENT_WEIGHTS[constants.DEFAULT_INTENT])
-                print(f"  - [Intent] Query: '{query[:30]}...' -> {intent} (α={weights['alpha']}, β={weights['beta']}, γ={weights['gamma']})")
                 
                 return {"intent": intent, "weights": weights}
                 
@@ -1557,10 +1644,58 @@ class RAGManager:
         except Exception:
             pass
 
+    def _is_current_log_index_path(self, target_path: Path) -> bool:
+        """対象pathが、このroomの現行ログ索引かを判定する。"""
+        try:
+            return Path(target_path).resolve() == (self.rag_data_dir / "current_log_index").resolve()
+        except (OSError, RuntimeError, TypeError):
+            # 解決できないpathは現行ログ索引と断定せず、既存の通常ロードへ委ねる。
+            return False
+
+    def _restore_index_marker(self) -> Path:
+        return self.rag_data_dir / RESTORE_INDEX_MARKER
+
+    def _has_history_mutations_for_current_log(self, *, include_restore=True) -> bool:
+        """会話ログの編集・削除があれば現行ログ索引を保守的に保留する。
+
+        厳密なv2 mutationの判定は受領ログ側の正本へ委ねる。判定helperの
+        import／読取に失敗した場合も、古い本文を検索へ返さないためfail-closedにする。
+        この判定はcurrent_log_indexからの読取を抑止する用途に限定し、静的／知識索引
+        の利用や会話ログ原本の更新には影響させない。
+        """
+        try:
+            from api.chat_execution_log import has_history_mutations
+
+            if include_restore and self._restore_index_marker().exists():
+                return True
+            return bool(has_history_mutations(self.room_dir))
+        except Exception as exc:
+            logger.warning(
+                "現行ログ索引のmutation判定に失敗したため保留します (%s): %s",
+                self.room_name,
+                exc,
+            )
+            return True
+
+    def _should_hold_current_log_index(self, target_path: Path) -> bool:
+        """current_log_indexだけを、ログ改変検出時にロード対象から外す。"""
+        return (
+            self._is_current_log_index_path(target_path)
+            and self._has_history_mutations_for_current_log()
+        )
+
     def _safe_load_index(self, target_path: Path) -> Optional[FAISS]:
         """インデックスを安全に読み込む（キャッシュ対応）"""
-        perf_start = time.time()
         if not target_path or not target_path.exists():
+            return None
+
+        # current_log_indexは、編集／削除後に追記型FAISSへ残った旧本文を
+        # キャッシュ経由でも返さない。既存索引の移動・削除・再構築は行わず、
+        # 完全再構築が別工程で完了するまで検索側から保守的に保留する。
+        if self._should_hold_current_log_index(target_path):
+            print(
+                f"--- [RAG Guard] {Path(target_path).name} は会話ログ改変検出のため保留します ---"
+            )
             return None
 
         # キャッシュ済みでも設定変更後の旧モデル索引は使用しない。
@@ -1620,7 +1755,6 @@ class RAGManager:
             # キャッシュに保存（この時点で db はメモリ上に展開されている）
             with RAGManager._index_cache_lock:
                 RAGManager._index_cache[target_abs_path] = (db, mtime)
-            print(f"--- [PERF] RAGManager._safe_load_index({target_path.name}) took: {time.time() - perf_start:.4f}s ---")
             return db
                 
         except Exception as e:
@@ -1654,7 +1788,7 @@ class RAGManager:
             return None
 
     def _create_index_in_batches(self, splits: List[Document], existing_db: Optional[FAISS] = None, 
-                                   progress_callback=None, save_callback=None, status_callback=None) -> FAISS:
+                                   progress_callback=None, save_callback=None, status_callback=None, *, embeddings=None) -> FAISS:
         """
         大量のドキュメントをバッチ分割し、レート制限を回避しながらインデックスを作成/追記する。
         progress_callback: 進捗を報告するコールバック関数 (batch_num, total_batches) -> None
@@ -1697,7 +1831,7 @@ class RAGManager:
             while attempt < max_retries:
                 try:
                     if db is None:
-                        db = FAISS.from_documents(batch, self._get_embeddings())
+                        db = FAISS.from_documents(batch, embeddings or self._get_embeddings())
                     else:
                         db.add_documents(batch)
                     
@@ -2123,6 +2257,10 @@ class RAGManager:
         """
         知識用インデックスを更新する（knowledgeフォルダ内のドキュメントのみ）
         """
+        with knowledge_files.write_guard(self.room_name):
+            return self._update_knowledge_index(status_callback)
+
+    def _update_knowledge_index(self, status_callback):
         # [2026-02-11 FIX] 試行済みキーをリセット
         self._reset_rotation_session()
 
@@ -2138,50 +2276,60 @@ class RAGManager:
 
         report("知識索引を再構築中...")
         dynamic_docs = []
-        
-        knowledge_dir = self.room_dir / "knowledge"
-        if knowledge_dir.exists():
-            for f in list(knowledge_dir.glob("*.txt")) + list(knowledge_dir.glob("*.md")):
-                try:
-                    content = f.read_text(encoding="utf-8")
-                    dynamic_docs.append(Document(page_content=content, metadata={"source": f.name, "type": "knowledge"}))
-                except Exception: pass
+        unreadable = 0
+        knowledge_dir = knowledge_files.directory(self.room_name)
+        for row in knowledge_files.list_files(self.room_name):
+            file = knowledge_dir / row["name"]
+            try:
+                raw = file.read_bytes()
+                dynamic_docs.append(Document(page_content=raw.decode("utf-8"), metadata={
+                    "source": file.name, "type": "knowledge",
+                    "knowledge_sha256": hashlib.sha256(raw).hexdigest(),
+                }))
+            except (OSError, UnicodeError):
+                unreadable += 1
 
-        # 知識ドキュメントのみ処理（現行ログは別ボタンで処理）
-        if dynamic_docs:
-            text_splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=50)
-            dynamic_splits = text_splitter.split_documents(dynamic_docs)
-            dynamic_splits = self._filter_meaningful_chunks(dynamic_splits)  # [2026-01-09] 無意味なチャンクを除外
-            
-            # 途中保存用コールバック
-            def interim_save(db):
-                self._safe_save_index(db, self.dynamic_index_path)
-            
-            dynamic_db = self._create_index_in_batches(
-                dynamic_splits, 
-                existing_db=None,
-                save_callback=interim_save,
-                status_callback=status_callback
-            )
-            
-            if dynamic_db:
-                self._safe_save_index(dynamic_db, self.dynamic_index_path)
-                result_msg = f"知識索引: {len(dynamic_docs)}ファイルを更新"
-            else:
-                result_msg = "知識索引: 作成失敗"
-        else:
+        splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=50)
+        splits = self._filter_meaningful_chunks(splitter.split_documents(dynamic_docs))
+        if not splits:
+            if unreadable:
+                return f"知識索引: 作成失敗（読めないファイル {unreadable}件）"
             if self.dynamic_index_path.exists():
-                shutil.rmtree(str(self.dynamic_index_path))
-            result_msg = "知識索引: 対象なし"
+                shutil.rmtree(self.dynamic_index_path)
+            return "知識索引: 対象なし"
+
+        dynamic_db = self._create_index_in_batches(
+            splits, status_callback=status_callback, embeddings=RotatingEmbeddings(self, reject_missing=True),
+        )
+        if dynamic_db is None:
+            return "知識索引: 作成失敗（ベクトル化できたチャンクがありません）"
+        self._safe_save_index(dynamic_db, self.dynamic_index_path)
+        indexed = dynamic_db.index.ntotal
+        result_msg = f"知識索引: {indexed}/{len(splits)}チャンクを更新"
+        if unreadable or indexed != len(splits):
+            result_msg = f"知識索引: 部分完了（{indexed}/{len(splits)}チャンク、読めないファイル {unreadable}件）"
 
         print(f"--- [RAG Knowledge] 完了: {result_msg} ---")
         return result_msg
 
-    def update_current_log_index_with_progress(self):
+    def update_current_log_index_with_progress(self, *, rebuild_after_restore=False):
         """
         現行ログ（log.txt）のみをインデックス化する（進捗をyieldするジェネレーター版）
         yields: (batch_num, total_batches, status_message)
         """
+        # 編集／削除後の追記型索引へ増分追記すると、旧本文を残した不完全な
+        # 索引を作り直してしまう。完全再構築は別工程とし、ここではログ改変を
+        # 検出したroomの現行ログ索引を、読込・埋込・保存より前に保留する。
+        held = (self._has_history_mutations_for_current_log(include_restore=False)
+                if rebuild_after_restore else self._has_history_mutations_for_current_log())
+        if held:
+            yield (
+                0,
+                0,
+                "現行ログ索引: 会話ログの編集・削除・復元を検出したため保留中（完全再構築待ち）",
+            )
+            return
+
         # [2026-02-11 FIX] 試行済みキーをリセット
         self._reset_rotation_session()
         
@@ -2254,6 +2402,26 @@ class RAGManager:
             db = None
             if current_index_dir.exists():
                 db = self._safe_load_index(current_index_dir)
+
+            # バッチ単位で成功したチャンクだけを進捗として記録する。途中で
+            # 失敗したバッチを最後にまとめて「完了」と扱うと、次回実行時に
+            # そのチャンクが差分から消え、索引とメタデータの対応が壊れる。
+            successful_hashes = []
+            failed_batches = []
+            saved_count = 0
+
+            def save_successful_progress():
+                """今回成功したチャンクだけを索引とメタデータへ保存する。"""
+                nonlocal saved_count
+                if len(successful_hashes) == saved_count:
+                    return
+                self._safe_save_index(db, current_index_dir)
+                meta["processed_hashes"] = list(dict.fromkeys(
+                    meta.get("processed_hashes", []) + successful_hashes[saved_count:]
+                ))
+                if not safe_json_write(str(meta_path), meta):
+                    raise OSError("現行ログ索引の処理済み記録を保存できませんでした")
+                saved_count = len(successful_hashes)
             
             for i in range(0, len(splits), BATCH_SIZE):
                 batch = splits[i : i + BATCH_SIZE]
@@ -2261,6 +2429,7 @@ class RAGManager:
                 
                 max_retries = 3
                 attempt = 0
+                batch_succeeded = False
                 while attempt < max_retries:
                     try:
                         if db is None:
@@ -2268,6 +2437,12 @@ class RAGManager:
                         else:
                             db.add_documents(batch)
                         
+                        batch_succeeded = True
+                        successful_hashes.extend(
+                            split.metadata["chunk_hash"]
+                            for split in batch
+                            if split.metadata.get("chunk_hash")
+                        )
                         yield (batch_num, total_batches, f"処理中: {batch_num}/{total_batches} バッチ完了")
                         if self.embedding_mode == "api":
                             # [2026-04-28] 待機時間を延長 (2s->5s)
@@ -2292,19 +2467,11 @@ class RAGManager:
                             if is_daily:
                                 print(f"      ! [CurrentLog] 日次上限到達（ローテーション不可）。処理を中断します。")
                                 yield (batch_num, total_batches, "APIの日次上限に達したため処理を中断しました")
-                                # 現在までの db を保存して終了
-                                if db:
-                                    current_log_index_path = self.room_dir / "rag_data" / "current_log_index"
-                                    self._safe_save_index(db, current_log_index_path)
-                                    
-                                    # 今回の実行で成功したチャンクのハッシュを保存
-                                    for split in splits[:i]:
-                                        if "chunk_hash" in split.metadata:
-                                            meta["processed_hashes"].append(split.metadata["chunk_hash"])
-                                    with open(meta_path, "w", encoding="utf-8") as f:
-                                        json.dump(meta, f, ensure_ascii=False)
-                                        
-                                    yield (total_batches, total_batches, f"⚠️ 現行ログ: 日次上限のため途中保存 ({batch_num}/{total_batches}バッチ)")
+                                save_successful_progress()
+                                if saved_count:
+                                    yield (batch_num, total_batches, f"⚠️ 現行ログ: 日次上限のため途中保存（{saved_count}/{len(splits)}チャンク）")
+                                else:
+                                    yield (batch_num, total_batches, "❌ 現行ログ: 日次上限に達したため索引化失敗")
                                 return
 
                             wait_time = 10 * (attempt + 1)
@@ -2329,22 +2496,35 @@ class RAGManager:
                             break
                         attempt += 1
 
+                if not batch_succeeded:
+                    failed_batches.append(batch_num)
+
                 # 20バッチごとに途中保存
-                if db and batch_num % 20 == 0:
-                    current_log_index_path = self.room_dir / "rag_data" / "current_log_index"
-                    self._safe_save_index(db, current_log_index_path)
+                if db is not None and batch_num % 20 == 0:
+                    save_successful_progress()
                     gc.collect()
             
-            if db:
-                self._safe_save_index(db, current_index_dir)
-                for split in splits:
-                    if "chunk_hash" in split.metadata:
-                        meta["processed_hashes"].append(split.metadata["chunk_hash"])
-                        del split.metadata["chunk_hash"]
-                with open(meta_path, "w", encoding="utf-8") as f:
-                    json.dump(meta, f, ensure_ascii=False, indent=2)
+            # 失敗したバッチが一つでもあれば、成功分を保存したうえで完了扱い
+            # にしない。呼出し側は「部分完了」と「全失敗」を区別して表示する。
+            save_successful_progress()
+            if failed_batches:
+                failed_label = ", ".join(str(batch_num) for batch_num in failed_batches)
+                if successful_hashes:
+                    yield (
+                        total_batches,
+                        total_batches,
+                        f"⚠️ 現行ログ: 部分完了（{len(successful_hashes)}/{len(splits)}チャンク、失敗バッチ: {failed_label}）",
+                    )
+                else:
+                    yield (
+                        total_batches,
+                        total_batches,
+                        f"❌ 現行ログ: 索引化失敗（失敗バッチ: {failed_label}）",
+                    )
+                return
 
-                yield (total_batches, total_batches, f"✅ 現行ログ: {len(splits)}チャンクを索引化完了")
+            if successful_hashes:
+                yield (total_batches, total_batches, f"✅ 現行ログ: {len(successful_hashes)}チャンクを索引化完了")
             else:
                 yield (0, total_batches, "現行ログ: 索引化失敗")
                 
@@ -2363,6 +2543,27 @@ class RAGManager:
         print(f"--- [RAG] 処理完了: {final_msg} ---")
         return final_msg
 
+    @chat_latency.timed("similarity")
+    def _search_index(self, db, query: str, k: int):
+        # 共有するのは生ベクトルだけ。索引キャッシュや距離計算・正規化には触れない。
+        if (chat_latency.embedding_cache() is None or type(db) is not FAISS
+                or not isinstance(db.embedding_function, RotatingEmbeddings)):
+            return db.similarity_search_with_score(query, k=k)
+
+        # FAISS の embedding_function は以前の検索者を指し得る。今回の接続を使い、
+        # 共有インスタンスを変更しない。接続を確認できた既存クライアントのみ再利用する。
+        wrapper = self.wrapper_embeddings
+        owner = db.embedding_function.manager
+        # クラウド接続はクライアント作成時に解決するため、古い索引の接続を継承しない。
+        # 重いローカルモデルだけは初期化済みで設定が一致する場合に限り再利用する。
+        if (self.embedding_mode == "local" and owner.room_dir == self.room_dir
+                and owner.embedding_mode == "local"
+                and owner._query_contracts.get("retrieval_document", (None,))[0] == "local"
+                and self._get_embedding_model_id() == f"local:{owner._local_query_model}"):
+            wrapper = db.embedding_function
+        vector = wrapper.query_vector(query, dimension=db.index.d)
+        return db.similarity_search_with_score_by_vector(vector, k=k)
+
     def search(
         self,
         query: str,
@@ -2371,6 +2572,8 @@ class RAGManager:
         enable_intent_aware: bool = True,
         intent: str = None,
         scope: str = "all",
+        *,
+        include_scores: bool = False,
     ) -> List[Document]:
         """
         静的・動的インデックスの両方を検索し、複合スコアでリランキングして結果を統合する。
@@ -2404,45 +2607,30 @@ class RAGManager:
         # 2. それ以外はLLMで分類
         if intent and intent in constants.INTENT_WEIGHTS:
             weights = constants.INTENT_WEIGHTS[intent]
-            print(
-                f"--- [RAG Search Debug] Query: '{query}' "
-                f"(Intent: {intent} [pre-classified], Threshold: {score_threshold}) ---",
-                flush=True,
-            )
         elif enable_intent_aware and self.api_key:
-            intent_start = time.time()
             intent_info = self.classify_query_intent(query)
-            print(f"--- [PERF] RAGManager.search: classify_query_intent took: {time.time() - intent_start:.4f}s ---")
             intent = intent_info["intent"]
             weights = intent_info["weights"]
-            print(
-                f"--- [RAG Search Debug] Query: '{query}' "
-                f"(Intent: {intent}, Threshold: {score_threshold}) ---",
-                flush=True,
-            )
         else:
             intent = constants.DEFAULT_INTENT
             weights = constants.INTENT_WEIGHTS[constants.DEFAULT_INTENT]
-            print(
-                f"--- [RAG Search Debug] Query: '{query}' "
-                f"(Intent: disabled, Threshold: {score_threshold}) ---",
-                flush=True,
-            )
 
-        load_start = time.time()
-        dynamic_db = (
-            self._safe_load_index(self.dynamic_index_path)
-            if normalized_scope in {"all", "knowledge"}
-            else None
-        )
-        static_db = (
-            self._safe_load_index(self.static_index_path)
-            if normalized_scope in {"all", "memory"}
-            else None
-        )
+        with chat_latency.span("index_load"):
+            dynamic_db = (
+                self._safe_load_index(self.dynamic_index_path)
+                if normalized_scope in {"all", "knowledge"}
+                else None
+            )
+            static_db = (
+                self._safe_load_index(self.static_index_path)
+                if normalized_scope in {"all", "memory"}
+                else None
+            )
         legacy_results = []
         if normalized_scope in {"all", "knowledge"} and dynamic_db is None:
-            legacy_knowledge = self._legacy_keyword_results(self.dynamic_index_path, query, k)
+            legacy_knowledge = _current_knowledge_results(
+                self._legacy_keyword_results(self.dynamic_index_path, query, k), self.room_dir,
+            )
             if intent in {"temporal", "relational", "emotional"}:
                 system_specs = {
                     "memory_system_specification.md", "nexus_ark_specification.md",
@@ -2460,11 +2648,6 @@ class RAGManager:
                 for doc, score in self._legacy_keyword_results(self.static_index_path, query, k)
                 if not _is_legacy_unprovenanced_creative_document(doc)
             )
-        print(
-            f"--- [PERF] RAGManager.search: safe_load_index "
-            f"(scope={normalized_scope}) took: {time.time() - load_start:.4f}s ---"
-        )
-
         # [2026-02-03 Fix] 429エラー時のリトライ & ローテーションロジック
         max_retries = 5
         attempt = 0
@@ -2475,9 +2658,9 @@ class RAGManager:
             # 1. 動的インデックス検索
             if dynamic_db:
                 try:
-                    search_start = time.time()
-                    dynamic_results = dynamic_db.similarity_search_with_score(query, k=k)
-                    print(f"--- [PERF] RAGManager.search: dynamic similarity_search took: {time.time() - search_start:.4f}s ---")
+                    dynamic_results = _current_knowledge_results(
+                        self._search_index(dynamic_db, query, k), self.room_dir,
+                    )
                     
                     # [2026-06-10 改善] インテントが日常会話、時間軸、関係性、感情的な会話（temporal, relational, emotional）の場合、
                     # システム仕様書やマニュアルなどの開発ドキュメントが混入してコンテキストを汚染するのを防ぐため、
@@ -2525,8 +2708,7 @@ class RAGManager:
             # 2. 静的インデックス検索
             if static_db:
                 try:
-                    search_start = time.time()
-                    static_results = static_db.similarity_search_with_score(query, k=k)
+                    static_results = self._search_index(static_db, query, k)
                     # 旧索引の創作ノート全文チャンクは日時を持たず、過去の創作を現在の事実・予定へ
                     # 誤変換させるため除外する。新形式creative_noteは日時と創作区分を保持する。
                     static_results = [
@@ -2534,7 +2716,6 @@ class RAGManager:
                         for doc, score in static_results
                         if not _is_legacy_unprovenanced_creative_document(doc)
                     ]
-                    print(f"--- [PERF] RAGManager.search: static similarity_search took: {time.time() - search_start:.4f}s ---")
                     results_with_scores.extend(static_results)
                 except Exception as e:
                     err_str = str(e)
@@ -2568,6 +2749,12 @@ class RAGManager:
         beta = weights["beta"]
         gamma = weights["gamma"]
         
+        # 静的索引の旧会話アーカイブにも改訂前の複製が残り得る。
+        if (any(doc.metadata.get("type") == "log_archive" for doc, _ in results_with_scores)
+                and self._has_history_mutations_for_current_log()):
+            results_with_scores = [(doc, score) for doc, score in results_with_scores
+                                   if doc.metadata.get("type") != "log_archive"]
+
         scored_results = []
         for doc, similarity_score in results_with_scores:
             arousal = doc.metadata.get("arousal", 0.5)  # デフォルト0.5（中立）
@@ -2617,25 +2804,11 @@ class RAGManager:
             # comp_score（再ランキング後の総合スコア）が十分に良い場合は救済する（0.6以下なら採用など）
             # または sim_score が閾値を僅かに超えても(閾値+0.15以内)、重要度が高ければ採用
             is_relevant = (sim_score <= score_threshold) or (comp_score <= 0.6 and sim_score <= score_threshold + 0.15)
-            clean_content = doc.page_content.replace('\n', ' ')[:50]
-            status_icon = "✅" if is_relevant else "❌"
-            
-            # Arousalが高い場合は★マーク、Decayが高い場合は🆕マーク
-            markers = ""
             if arousal > 0.6:
-                markers += " ★"
                 arousal_boost_count += 1
-            if decay > 0.9:
-                markers += " 🆕"
-            
-            print(
-                f"  - {status_icon} Sim: {sim_score:.3f} | Arousal: {arousal:.2f} "
-                f"| Decay: {decay:.2f} | Comp: {comp_score:.3f}{markers} "
-                f"| {clean_content}...",
-                flush=True,
-            )
-            
             if is_relevant:
+                if include_scores:
+                    doc = doc.model_copy(update={"metadata": {**doc.metadata, "score": float(comp_score)}})
                 filtered_docs.append(doc)
         
         if arousal_boost_count > 0:
@@ -2653,6 +2826,7 @@ class RAGManager:
         message = "完全再構築に失敗しました: " + " / ".join(details)
         self.last_rebuild_result = {
             "success": False,
+            "status": "failure",
             "message": message,
             "errors": details,
             "backup_path": str(backup_dir) if backup_dir is not None else None,
@@ -2760,12 +2934,39 @@ class RAGManager:
 
     def rebuild_all_indices_with_progress(self):
         """全索引を削除・各1回再構築し、モデル整合性確認まで進捗を返す。"""
-        self._reset_rotation_session()
         self.last_rebuild_result = {
             "success": False,
+            "status": "running",
             "message": "完全再構築を開始しました。",
             "errors": [],
         }
+        # 復元は元ログ全体の読直しで解消できる。編集・削除の保留は従来どおり。
+        restore_marker = self._restore_index_marker()
+        restore_revision = None
+        if restore_marker.exists():
+            try:
+                with locked_file(restore_marker):
+                    restore_revision = restore_marker.read_bytes() if restore_marker.exists() else None
+            except OSError:
+                message = "復元された会話ログの状態を確認できないため、索引再構築を保留しています。"
+                self.last_rebuild_result.update(status="held", message=message)
+                yield (0, 4, message)
+                return
+        held = (self._has_history_mutations_for_current_log(include_restore=False)
+                if restore_revision is not None else self._has_history_mutations_for_current_log())
+        # 未移行の旧アーカイブから復元前の本文を再導入しない。
+        older_archives = restore_revision is not None and any((self.room_dir / "log_archives").glob("*.txt"))
+        if held or older_archives:
+            self.last_rebuild_result = {
+                "success": False,
+                "status": "held",
+                "message": "完全再構築を保留しました。現行ログ索引は会話の編集・削除に対応する再構築待ちです。索引は変更していません。",
+                "errors": [],
+                "results": {"current_log": "現行ログ索引: 保留中（完全再構築待ち）"},
+            }
+            yield (0, 4, self.last_rebuild_result["message"])
+            return
+        self._reset_rotation_session()
         yield (0, 4, "旧索引を保護中...")
 
         # FAISS参照を先に解放し、Windowsでも削除できる状態へ寄せる。
@@ -2833,7 +3034,9 @@ class RAGManager:
 
             yield (3, 4, "現行ログ索引を再構築中...")
             current_log_result = "現行ログ索引: 対象なし"
-            for current, total, status_message in self.update_current_log_index_with_progress():
+            current_progress = (self.update_current_log_index_with_progress(rebuild_after_restore=True)
+                                if restore_revision is not None else self.update_current_log_index_with_progress())
+            for current, total, status_message in current_progress:
                 current_log_result = status_message
                 yield (3, 4, f"現行ログ索引: {status_message}")
 
@@ -2850,10 +3053,9 @@ class RAGManager:
             return
 
         verification_errors = self.validate_existing_index_models()
-        failure_markers = ("失敗", "エラー", "中止", "中断", "日次上限", "途中保存")
-        result_messages = [memory_result, knowledge_result, current_log_result]
-        for result_message in result_messages:
-            if any(marker in result_message for marker in failure_markers):
+        results = {"memory": memory_result, "knowledge": knowledge_result, "current_log": current_log_result}
+        for result_message in results.values():
+            if classify_index_message(result_message) == "failure":
                 verification_errors.append(result_message)
 
         expected_paths = []
@@ -2876,6 +3078,30 @@ class RAGManager:
             yield (4, 4, self.last_rebuild_result["message"])
             return
 
+        if any(classify_index_message(message) in {"held", "partial"} for message in results.values()):
+            message = "完全再構築は部分完了です。保留・未完了の索引が残っています。" + " / ".join(results.values())
+            if backup_dir is not None:
+                message += f"。旧索引はrag_data/backups/{backup_dir.name}に保持しました。"
+            self.last_rebuild_result = {
+                "success": False, "status": "partial", "message": message,
+                "errors": [], "results": results,
+                "backup_path": str(backup_dir) if backup_dir is not None else None,
+            }
+            yield (4, 4, message)
+            return
+
+        if restore_revision is not None or restore_marker.exists():
+            try:
+                with locked_file(restore_marker):
+                    if restore_revision is None or restore_marker.read_bytes() != restore_revision:
+                        raise ValueError("再構築中に会話ログが再度復元されました。")
+                    restore_marker.unlink()
+            except (OSError, ValueError):
+                message = "再構築後も復元された会話ログの索引を保留しています。"
+                self.last_rebuild_result.update(status="held", message=message)
+                yield (4, 4, message)
+                return
+
         current_model_id = self._get_embedding_model_id()
         RAGManager._model_mismatch_notices = {
             signature
@@ -2887,6 +3113,7 @@ class RAGManager:
             message += f"。旧索引はrag_data/backups/{backup_dir.name}に保持しました。"
         self.last_rebuild_result = {
             "success": True,
+            "status": "success",
             "message": message,
             "errors": [],
             "backup_path": str(backup_dir) if backup_dir is not None else None,

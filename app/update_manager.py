@@ -8,17 +8,20 @@ import subprocess
 import urllib.parse
 import uuid
 import hashlib
+import threading
 from pathlib import Path
 from filelock import Timeout
 from tuf.api.exceptions import BadVersionNumberError
 from secure_tuf_client import SecureTufClient
 from file_lock_utils import get_file_lock
-from runtime_tuf import RuntimeTargetClient
+from runtime_tuf import RuntimeTargetClient, is_update_link
 from update_host.contracts import is_python_bytecode_cache, validate_release_tree
 from update_host.runtime import validate_bound_runtime
 from version_manager import VersionManager
 
 logger = logging.getLogger(__name__)
+
+UPDATE_OPERATION_LOCK = threading.Lock()
 
 
 LEGACY_MIGRATION_HOST_FILES = (
@@ -527,14 +530,14 @@ class UpdateManager:
             raise
 
     def _ensure_staging_root(self):
-        if self.staging_dir.is_symlink():
-            raise RuntimeError("更新staging rootの配置を確認できません。")
+        if is_update_link(self.staging_dir):
+            raise RuntimeError("更新staging rootの配置を確認できません。update_staging はリンクのない通常フォルダーを使用してください。")
         try:
             self.staging_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise RuntimeError("更新staging rootを準備できません。") from exc
-        if self.staging_dir.is_symlink() or not self.staging_dir.is_dir():
-            raise RuntimeError("更新staging rootの配置を確認できません。")
+        if is_update_link(self.staging_dir) or not self.staging_dir.is_dir():
+            raise RuntimeError("更新staging rootの配置を確認できません。update_staging はリンクのない通常フォルダーを使用してください。")
 
     def _remove_generated_app_bytecode(self):
         """署名検証前に既知のPython生成物だけをapp treeから除く。"""
@@ -549,7 +552,23 @@ class UpdateManager:
                 if is_python_bytecode_cache(relative):
                     candidate.unlink()
 
-    def _install_windows_update(self, *, src_dir, dst_dir, require_runtime=False, **_kwargs):
+    def _inspect_windows_stage(self):
+        """runtime待ちの本体だけを識別し、完成済み・復旧中の更新は置換しない。"""
+        if is_update_link(self.app_staging_dir):
+            raise RuntimeError("更新app stagingの配置を確認できません。")
+        staged = validate_release_tree(
+            self.app_staging_dir, expected_platform="windows", expected_cpu="x86_64",
+        )
+        if (staged["manifest"]["components"]["runtime"]["present"] is not True
+                or os.path.lexists(self.staging_dir / "runtime")):
+            return staged, False
+        blocked = self._runtime_repair_block_reason()
+        if blocked:
+            raise RuntimeError(blocked)
+        return staged, True
+
+    def _install_windows_update(self, *, src_dir, dst_dir, require_runtime=False,
+                                superseded_digest=None, **_kwargs):
         """app archiveを検証後に完成stagingへ原子確定する。"""
 
         self._ensure_staging_root()
@@ -568,6 +587,14 @@ class UpdateManager:
             ) from exc
         if require_runtime and exact["manifest"]["components"]["runtime"].get("present") is not True:
             raise RuntimeError("Lite runtime修復にはruntime付きの署名済み更新が必要です。")
+        if superseded_digest is not None:
+            # 新しい本体を取得・検証できてから、未完成の旧候補だけを退避する。
+            current, incomplete = self._inspect_windows_stage()
+            if not incomplete or current["manifest_digest"] != superseded_digest:
+                raise RuntimeError("更新準備の状態が変わりました。もう一度更新を確認してください。")
+            backup = self.project_root / ("update_staging.superseded-" + uuid.uuid4().hex)
+            self.app_staging_dir.rename(backup)
+            logger.info("Preserved incomplete app staging for a superseded release.")
         if self.app_staging_dir.exists() or self.app_staging_dir.is_symlink():
             raise RuntimeError("完成済みapp stagingがあるため再起動または復旧確認が必要です。")
         os.replace(source, self.app_staging_dir)
@@ -956,7 +983,11 @@ class UpdateManager:
         if new_archive_meta:
             version = str(new_archive_meta.version)
             logger.info("New version found: %s", version)
-            return {"state": "available", "version": version}
+            result = {"state": "available", "version": version}
+            details = getattr(new_archive_meta, "custom", None)
+            if isinstance(details, dict) and isinstance(details.get("release_notes"), str):
+                result["release_notes"] = details["release_notes"][:16000]
+            return result
         logger.info("No updates found.")
         return {"state": "no_update", "version": None}
 
@@ -982,7 +1013,8 @@ class UpdateManager:
             return "前回の更新データが残っています。Nexus Arkを再起動してください。"
         return None
 
-    def download_and_apply(self, progress_hook=None, *, require_runtime=False):
+    def download_and_apply(self, progress_hook=None, *, require_runtime=False,
+                           expected_version=None, applying_hook=None):
         """
         更新パッケージをダウンロードし、現在のインストール環境に適用します。
         適用後はアプリケーションの再起動が必要です。
@@ -1007,36 +1039,53 @@ class UpdateManager:
                 return False, blocked
 
         try:
+            # 取得途中の候補は配信撤回後も残る。再開前に署名済み更新先を一度だけ確認する。
+            new_archive_meta = self.client.check_for_updates()
+            if not new_archive_meta:
+                return False, "適用可能な更新が見つかりませんでした。"
+            selected_version = str(new_archive_meta.version)
+            if expected_version is not None and selected_version != expected_version:
+                return False, "更新先が変わりました。もう一度更新を確認してください。"
+
+            superseded_digest = None
             if platform.system() == "Windows":
                 self._ensure_staging_root()
                 if self.app_staging_dir.is_dir():
-                    self._complete_windows_staging(
-                        src_dir=self.app_staging_dir,
-                        dst_dir=self.install_dir,
-                        require_runtime=require_runtime,
-                    )
-                    return True, "準備済みの更新データを確認し、再起動を開始しました。"
-
-            # 適用前に必ず最新のメタデータを再チェックして状態を更新する
-            # (UIハンドラが毎回インスタンスを作り直すため、tufup側の状態を復元する必要がある)
-            logger.info("Refreshing update state before application...")
-            new_archive_meta = self.client.check_for_updates()
-            if not new_archive_meta:
-                 # すでに最新か、確認エラー
-                 return False, "適用可能な更新が見つかりませんでした。"
+                    staged, incomplete = self._inspect_windows_stage()
+                    if staged["manifest"]["release_version"] != selected_version:
+                        if not incomplete:
+                            return False, "準備済み更新と確認したバージョンが一致しません。"
+                        superseded_digest = staged["manifest_digest"]
+                    if superseded_digest is None:
+                        if applying_hook:
+                            applying_hook()
+                        self._complete_windows_staging(
+                            src_dir=self.app_staging_dir,
+                            dst_dir=self.install_dir,
+                            require_runtime=require_runtime,
+                        )
+                        return True, "準備済みの更新データを確認し、再起動を開始しました。"
 
             logger.info(f"Downloading update (Version: {new_archive_meta.version})...")
             
             if platform.system() == "Windows":
                 if self.app_download_dir.exists() or self.app_download_dir.is_symlink():
-                    if self.app_download_dir.is_symlink() or not self.app_download_dir.is_dir():
+                    if is_update_link(self.app_download_dir) or not self.app_download_dir.is_dir():
                         return False, "更新download stagingの配置を確認できません。"
                     shutil.rmtree(self.app_download_dir)
                 completed = False
 
                 def install(**kwargs):
                     nonlocal completed
-                    self._install_windows_update(require_runtime=require_runtime, **kwargs)
+                    if expected_version is not None or superseded_digest is not None:
+                        extracted = validate_release_tree(Path(kwargs["src_dir"]), expected_platform="windows", expected_cpu="x86_64")
+                        if extracted["manifest"]["release_version"] != selected_version:
+                            raise RuntimeError("検証した更新と確認したバージョンが一致しません。")
+                    if applying_hook:
+                        applying_hook()
+                    self._install_windows_update(
+                        require_runtime=require_runtime, superseded_digest=superseded_digest, **kwargs,
+                    )
                     completed = True
 
                 self.client.download_and_apply_update(
@@ -1048,6 +1097,28 @@ class UpdateManager:
                     return False, "更新データを完全に準備できませんでした。再試行してください。"
                 return True, "更新データの準備が完了しました。再起動を開始します。"
             else:
+                if expected_version is not None:
+                    # Integrate the existing platform installer with the launcher restart.
+                    from tufup.utils.platform_specific import install_update
+
+                    completed = False
+
+                    def install(**kwargs):
+                        nonlocal completed
+                        if VersionManager.get_dir_version(kwargs["src_dir"]) != expected_version:
+                            raise RuntimeError("検証した更新と確認したバージョンが一致しません。")
+                        if applying_hook:
+                            applying_hook()
+                        try:
+                            install_update(**kwargs)
+                        except SystemExit as exc:
+                            if exc.code not in (None, 0):
+                                raise
+                        completed = True
+
+                    self.client.download_and_apply_update(progress_hook=progress_hook,
+                                                          skip_confirmation=True, install=install)
+                    return completed, "更新の適用結果を再起動後に確認します。"
                 # Linux/macOS では通常通り同期実行を試みる
                 if self.client.download_and_apply_update(progress_hook=progress_hook, skip_confirmation=True):
                     logger.info("Update applied successfully.")

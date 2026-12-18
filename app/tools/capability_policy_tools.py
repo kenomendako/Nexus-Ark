@@ -5,6 +5,7 @@ import json
 from langchain_core.tools import tool
 
 from capability_policy_manager import CapabilityPolicyManager
+import project_read_policy
 
 
 @tool
@@ -17,6 +18,7 @@ def read_capability_policy(room_name: str) -> str:
     """
     try:
         policy = CapabilityPolicyManager(room_name).read_policy()
+        policy["project_read"] = project_read_policy.settings(room_name)[1]
         return json.dumps(policy, ensure_ascii=False, indent=2)
     except Exception as e:
         return f"【エラー】Capability Policyの読み込みに失敗しました: {e}"
@@ -29,13 +31,24 @@ def request_capability_approval(
     intent: str,
     details: str = "",
     risk_acknowledgement: str = "",
+    project_tool: str = "",
+    relative_path: str = "",
 ) -> str:
     """
     外部副作用やPC操作を伴う能力カテゴリについて、実行前の承認状態を確認します。
 
+    プロジェクトを読む場合は category=project_read とし、project_tool に list_project_files または read_project_file、本文には relative_path も指定します。
+
     status が approved の場合だけ実行に進んでよいです。
     status が pending または denied の場合は、その行動を実行せず、ユーザーの承認や指示を待ってください。
     """
+    if category.strip().lower() == "project_read" or (category.strip().lower() in {"developer","filesystem"} and project_tool):
+        try:
+            project_read_policy.authorize(room_name,project_tool,relative_path or None)
+            status, decision = "approved", "この場面と対象パスの読み取りが許可されています。"
+        except (ValueError, OSError, RuntimeError) as exc:
+            status, decision = "denied", str(exc)
+        return json.dumps({"category":"project_read","status":status,"decision":decision},ensure_ascii=False)
     try:
         request = CapabilityPolicyManager(room_name).request_approval(
             category=category,

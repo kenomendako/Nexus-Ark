@@ -1,0 +1,55 @@
+#user-guide {
+  inline-size: min(1080px, calc(100vw - 36px));
+  block-size: min(820px, calc(100dvh - 36px));
+  max-block-size: none;
+  padding: 0;
+  overflow: hidden;
+}
+.user-guide-shell {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(14rem, 29%) minmax(0, 1fr);
+  block-size: 100%;
+}
+.user-guide-header {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  padding: .7rem 1.1rem;
+  border-block-end: 1px solid var(--line);
+}
+.user-guide-header h2 { flex: 1; margin: 0; font-size: 1.15rem; }
+#guide-tools { display: none; }
+#guide-sidebar, #guide-body { min-block-size: 0; overflow: auto; overscroll-behavior: contain; }
+#guide-sidebar { border-inline-end: 1px solid var(--line); padding: 1rem; }
+#guide-query { inline-size: 100%; margin-block: .35rem; font-size: 16px; }
+#guide-toc details { border-block-end: 1px solid var(--line); padding: .4rem 0; }
+#guide-toc summary { cursor: pointer; padding: .35rem 0; }
+#guide-toc summary[aria-current] { font-weight: 700; }
+#guide-toc ul, #guide-results { list-style: none; margin: 0; padding: 0; }
+#guide-toc button, #guide-results button {
+  text-align: start;
+  inline-size: 100%;
+  padding: .5rem;
+  color: inherit;
+  background: transparent;
+  border: 0;
+}
+#guide-toc button:hover, #guide-results button:hover { text-decoration: underline; }
+#guide-toc button.guide-subheading { padding-inline-start: 1.1rem; }
+#guide-results li { border-block-end: 1px solid var(--line); }
+#guide-results span { display: block; margin-block-start: .25rem; font-size: .9rem; }
+#guide-body { padding: clamp(.9rem, 3vw, 2rem); overflow-wrap: anywhere; }
+#guide-body :is(h1,h2,h3,h4,h5,h6) { line-height: 1.35; }
+#guide-body p, #guide-body li { line-height: 1.7; }
+#guide-body pre, #guide-body table { display: block; overflow-x: auto; }
+#guide-body :is(th,td) { padding: .5rem; border: 1px solid var(--line); }
+#guide-body a[href] { text-decoration: underline; }
+@media (max-width: 820px) {
+  #user-guide { inline-size: calc(100vw - 12px); block-size: calc(100dvh - 12px); }
+  .user-guide-shell { grid-template-columns: minmax(0, 1fr); }
+  #guide-tools { display: inline-block; }
+  #guide-sidebar { display: none; border: 0; }
+  .guide-tools-open #guide-sidebar { display: block; }
+  .guide-tools-open #guide-body { display: none; }
+}

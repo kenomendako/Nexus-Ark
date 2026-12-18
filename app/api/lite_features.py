@@ -59,6 +59,7 @@ class LiteApiKeySelectionResponse(LiteApiKeyOptionsResponse):
 class LiteAutonomySettingsResponse(BaseModel):
     room_id: str
     enabled: bool = False
+    allow_schedule_tool: bool = True
     inactivity_minutes: int = 120
     schedule_cooldown_minutes: int = 60
     quiet_hours_start: str = "00:00"
@@ -67,13 +68,18 @@ class LiteAutonomySettingsResponse(BaseModel):
 
 
 class LiteAutonomySettingsUpdateRequest(BaseModel):
+    enabled: Optional[bool] = None
+    allow_schedule_tool: Optional[bool] = None
     inactivity_minutes: Optional[int] = Field(default=None, ge=1, le=7 * 24 * 60)
     schedule_cooldown_minutes: Optional[int] = Field(default=None, ge=1, le=7 * 24 * 60)
 
+    quiet_hours_start: Optional[str] = Field(default=None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    quiet_hours_end: Optional[str] = Field(default=None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
     @model_validator(mode="after")
     def _require_one_value(self) -> "LiteAutonomySettingsUpdateRequest":
-        if self.inactivity_minutes is None and self.schedule_cooldown_minutes is None:
-            raise ValueError("at least one autonomy interval is required")
+        if not self.model_dump(exclude_none=True):
+            raise ValueError("at least one autonomy setting is required")
         return self
 
 
@@ -286,6 +292,7 @@ def _autonomy_payload(room_id: str, *, status: str = "ok") -> LiteAutonomySettin
     return LiteAutonomySettingsResponse(
         room_id=room_id,
         enabled=bool(settings.get("enabled", False)),
+        allow_schedule_tool=bool(settings.get("allow_schedule_tool", True)),
         inactivity_minutes=max(1, int(settings.get("inactivity_minutes", 120) or 120)),
         schedule_cooldown_minutes=max(1, int(settings.get("schedule_cooldown_minutes", 60) or 60)),
         quiet_hours_start=str(settings.get("quiet_hours_start", "00:00") or "00:00"),
@@ -304,7 +311,7 @@ def update_autonomy_settings(room_id: str, request: LiteAutonomySettingsUpdateRe
     _ensure_main_mutation_allowed(room_id)
     updates = request.model_dump(exclude_none=True)
     if not updates:
-        raise ValueError("at least one autonomy interval is required")
+        raise ValueError("at least one autonomy setting is required")
     result = room_manager.update_room_override_nested(room_id, "autonomous_settings", updates)
     if result is False:
         raise ValueError("failed to save autonomy settings")
@@ -374,6 +381,7 @@ def _read_json_records(
     *,
     predicate: Optional[Any] = None,
     latest_only: bool = False,
+    strict_read: bool = False,
 ) -> tuple[List[Dict[str, Any]], List[Path]]:
     """月次正本を優先し、正本が空のときだけレガシーを読む。
 
@@ -384,11 +392,27 @@ def _read_json_records(
 
     records: List[Dict[str, Any]] = []
     paths: List[Path] = []
+    def read_records(path):
+        if not strict_read:
+            return safe_json_read(path.as_posix(), default=[])
+        from api.record_notes import within, RecordNotesError
+        from file_lock_utils import get_file_lock
+        within(primary_dir.parent.parent, path)
+        try:
+            with get_file_lock(path.as_posix()):
+                value = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+                raise ValueError("invalid record shape")
+            return value
+        except Exception as exc:
+            raise RecordNotesError("record_read_failed", "記録を読み取れません。空の記録として扱わず保留します。") from exc
     if primary_dir.is_dir():
         for path in sorted(primary_dir.glob("*.json"), key=lambda item: item.name, reverse=True):
             try:
-                data = safe_json_read(path.as_posix(), default=[])
+                data = read_records(path)
             except Exception as exc:
+                if strict_read:
+                    raise
                 logger.warning("Lite memory read failed: %s (%s)", path, exc)
                 continue
             if not isinstance(data, list):
@@ -407,8 +431,10 @@ def _read_json_records(
 
     if legacy_path.is_file():
         try:
-            data = safe_json_read(legacy_path.as_posix(), default=[])
+            data = read_records(legacy_path)
         except Exception as exc:
+            if strict_read:
+                raise
             logger.warning("Lite legacy memory read failed: %s (%s)", legacy_path, exc)
             return [], []
         if isinstance(data, list):
@@ -489,6 +515,7 @@ def _memory_json_response(
     headings_only: bool,
     heading: str,
     latest: bool,
+    strict_read: bool = False,
 ) -> NoteResponse:
     visible = [record for record in records if _is_real_dream(record)] if note_type == "dream" else [record for record in records if _is_visible_episode(record)]
     visible.sort(key=lambda record: _record_sort_key(record, note_type), reverse=True)
@@ -527,7 +554,9 @@ def _memory_json_response(
         content = f"指定されたエントリ「{heading}」が見つかりませんでした。"
     else:
         # 全件本文は明示的に headings_only=False で要求された場合だけ返す。
-        content = "\n\n".join(render_record(record) for record in visible)
+        content = "\n\n".join(
+            (f"【{label}】\n\n" if strict_read else "") + render_record(record)
+            for label, record in zip(headings, visible))
 
     updated_at = None
     size = 0
@@ -561,8 +590,15 @@ def _get_json_memory_note(
     headings_only: bool,
     heading: str,
     latest: bool,
+    strict_read: bool = False,
 ) -> NoteResponse:
     base = _room_dir(room_id) / "memory"
+    if strict_read:
+        from api.record_notes import room_root, within
+        root = room_root(room_id)
+        within(root, base)
+        within(root, base / ("dreaming" if note_type == "dream" else "episodic"))
+        within(root, base / ("insights.json" if note_type == "dream" else "episodic_memory.json"))
     if note_type == "dream":
         predicate = _is_real_dream
         records, paths = _read_json_records(
@@ -570,6 +606,7 @@ def _get_json_memory_note(
             base / "insights.json",
             predicate=predicate,
             latest_only=latest and not heading,
+            strict_read=strict_read,
         )
     else:
         predicate = _is_visible_episode
@@ -578,6 +615,7 @@ def _get_json_memory_note(
             base / "episodic_memory.json",
             predicate=predicate,
             latest_only=latest and not heading,
+            strict_read=strict_read,
         )
     return _memory_json_response(
         room_id,
@@ -587,6 +625,7 @@ def _get_json_memory_note(
         headings_only=headings_only,
         heading=heading,
         latest=latest,
+        strict_read=strict_read,
     )
 
 
@@ -597,6 +636,7 @@ def get_memory_note(
     headings_only: bool = False,
     heading: str = "",
     latest: bool = False,
+    strict_read: bool = False,
 ) -> NoteResponse:
     """本体のNoteResponse契約でノート・夢日記・エピソードを読む。
 
@@ -622,7 +662,12 @@ def get_memory_note(
             headings_only=headings_only,
             heading=heading,
             latest=latest,
+            strict_read=strict_read,
         )
+
+    if strict_read:
+        from api.record_notes import read_text_note
+        return read_text_note(room_id, normalized, headings_only=headings_only, heading=heading, latest=latest)
 
     from api import service
 

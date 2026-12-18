@@ -49,16 +49,16 @@ def _get_tailscale_serve_status() -> str:
     return _run_tailscale_command(["serve", "status"], timeout=5)
 
 
-def _get_tailscale_serve_status_json() -> dict:
-    """Tailscale ServeのJSON状態を取得する。未対応/失敗時は空dictを返す。"""
+def _get_tailscale_serve_status_json(*, strict: bool = False) -> dict | None:
+    """ServeのJSONを読む。設定操作では空のルートと取得失敗を区別する。"""
     output = _run_tailscale_command(["serve", "status", "--json"], timeout=5)
-    if not output:
-        return {}
     try:
         parsed = json.loads(output)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+        if isinstance(parsed, dict):
+            return parsed
+    except (ValueError, TypeError):
+        pass
+    return None if strict else {}
 
 
 def _tailscale_serve_target_patterns(port: int) -> list[str]:

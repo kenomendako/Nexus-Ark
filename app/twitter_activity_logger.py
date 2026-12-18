@@ -11,11 +11,13 @@ import os
 import json
 import datetime
 import logging
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 import constants
 from filelock import FileLock
+from file_lock_utils import _atomic_json_write
 
 logger = logging.getLogger("twitter_activity_logger")
 
@@ -54,14 +56,30 @@ def _load_monthly_file(room_name: str, year_month: str) -> List[Dict]:
         return []
 
 
+def read_activity_log(directory: Path) -> List[Dict]:
+    """月次の活動ログを新しい順で返す。ディレクトリがなければ作らない。"""
+    events = []
+    for path in sorted(directory.glob("*.json"), reverse=True):
+        if not re.fullmatch(r"\d{4}-\d{2}\.json", path.name) or path.is_symlink():
+            continue
+        try:
+            with path.open(encoding="utf-8") as f:
+                entries = json.load(f)
+        except (OSError, ValueError):
+            logger.warning("Twitterの月次活動ログを読み込めませんでした。")
+            continue
+        if isinstance(entries, list):
+            events.extend(entry for entry in entries if isinstance(entry, dict))
+    return sorted(events, key=lambda event: str(event.get("timestamp") or ""), reverse=True)
+
+
 def _save_monthly_file(room_name: str, year_month: str, data: List[Dict]):
     """月次ファイルに保存する（排他制御付き）"""
     path = _get_monthly_file_path(room_name, year_month)
     lock_path = str(path) + ".lock"
     try:
         with FileLock(lock_path, timeout=5):
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _atomic_json_write(str(path), data)
     except Exception as e:
         logger.error(f"Twitter活動ログの保存エラー ({path}): {e}")
 

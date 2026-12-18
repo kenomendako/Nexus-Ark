@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from functools import wraps
 from typing import Any
 
 import constants
-from file_lock_utils import safe_json_read, safe_json_write
+from file_lock_utils import locked_file, safe_json_read, safe_json_write
 
 READ_SCOPES = {
     "read_chat", "read_memory", "read_notes", "read_calendar", "read_twitter", "read_items",
@@ -161,6 +162,15 @@ def granted_scopes(room_name: str, app_id: str) -> list[str]:
     return sorted(scope for scope in GRANTABLE_SCOPES if grant_active(grants.get(scope)))
 
 
+def _serialize_updates(action):
+    @wraps(action)
+    def update(room_name, *args, **kwargs):
+        with locked_file(str(grants_path(room_name))):
+            return action(room_name, *args, **kwargs)
+    return update
+
+
+@_serialize_updates
 def update_manifest_requests(room_name: str, app_id: str, requested_scopes: list[dict[str, str]]) -> tuple[list[str], list[str]]:
     app = normalize_app_id(app_id)
     normalized_manifest: list[dict[str, str]] = []
@@ -186,12 +196,14 @@ def update_manifest_requests(room_name: str, app_id: str, requested_scopes: list
         if scope not in denied and not grant_active(grants.get(scope))
     ]
     record["pending"] = pending
-    write_store(room_name, store)
+    if not write_store(room_name, store):
+        raise OSError("アトリエアプリの権限を保存できませんでした。")
     if pending:
         record_audit(room_name, "manifest_pending", app, status="pending", details=",".join(pending))
     return granted_scopes(room_name, app), pending
 
 
+@_serialize_updates
 def grant_scope(room_name: str, app_id: str, scope: str, expires_at: str | None = None) -> dict[str, Any]:
     app = normalize_app_id(app_id)
     scope = _valid_scope(scope)
@@ -201,11 +213,13 @@ def grant_scope(room_name: str, app_id: str, scope: str, expires_at: str | None 
     grants[scope] = {"mode": "allow", "granted_at": _now_iso(), "expires_at": expires_at}
     record["pending"] = [item for item in record.get("pending", []) if item != scope]
     record["denied"] = [item for item in record.get("denied", []) if item != scope]
-    write_store(room_name, store)
+    if not write_store(room_name, store):
+        raise OSError("アトリエアプリの権限を保存できませんでした。")
     record_audit(room_name, "grant", app, scope, "allowed")
     return grants[scope]
 
 
+@_serialize_updates
 def deny_scope(room_name: str, app_id: str, scope: str) -> None:
     app = normalize_app_id(app_id)
     scope = _valid_scope(scope)
@@ -214,10 +228,12 @@ def deny_scope(room_name: str, app_id: str, scope: str) -> None:
     record["pending"] = [item for item in record.get("pending", []) if item != scope]
     if scope not in record.get("denied", []):
         record["denied"].append(scope)
-    write_store(room_name, store)
+    if not write_store(room_name, store):
+        raise OSError("アトリエアプリの権限を保存できませんでした。")
     record_audit(room_name, "deny", app, scope, "denied")
 
 
+@_serialize_updates
 def revoke_scope(room_name: str, app_id: str, scope: str) -> None:
     app = normalize_app_id(app_id)
     scope = _valid_scope(scope)
@@ -226,7 +242,8 @@ def revoke_scope(room_name: str, app_id: str, scope: str) -> None:
     grants = record.get("grants", {}) if isinstance(record.get("grants"), dict) else {}
     grants.pop(scope, None)
     record["grants"] = grants
-    write_store(room_name, store)
+    if not write_store(room_name, store):
+        raise OSError("アトリエアプリの権限を保存できませんでした。")
     record_audit(room_name, "revoke", app, scope, "revoked")
 
 

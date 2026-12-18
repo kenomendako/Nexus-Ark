@@ -9,10 +9,12 @@ ongoing topics with explicit next actions, open questions, and related context.
 import json
 import re
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import constants
+from file_lock_utils import get_file_lock, safe_append_text, safe_json_write, safe_text_write
 from utils import normalized_text_similarity
 
 
@@ -20,6 +22,14 @@ VALID_THREAD_STATUSES = {"active", "paused", "archived"}
 VALID_RELATION_TYPES = {"CONTINUE", "DEEPEN", "NEW", "CONTRADICT", "EVIDENCE"}
 THREAD_DEDUP_SIMILARITY_THRESHOLD = 0.85
 MAX_THREAD_OPEN_QUESTIONS = 10
+
+
+def _index_write(method):
+    @wraps(method)
+    def write(self, *args, **kwargs):
+        with get_file_lock(str(self.index_path)):
+            return method(self, *args, **kwargs)
+    return write
 
 
 class ResearchThreadManager:
@@ -36,6 +46,7 @@ class ResearchThreadManager:
         now = self._now()
         return {"version": 1, "created_at": now, "updated_at": now, "threads": []}
 
+    @_index_write
     def ensure_index(self) -> Dict[str, Any]:
         if not self.index_path.exists():
             index = self.default_index()
@@ -56,6 +67,7 @@ class ResearchThreadManager:
         data.setdefault("updated_at", self._now())
         return data
 
+    @_index_write
     def save_index_from_ui(self, index: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(index, dict):
             raise ValueError("Research Threads index はJSONオブジェクトである必要があります。")
@@ -89,6 +101,7 @@ class ResearchThreadManager:
                 return thread
         return None
 
+    @_index_write
     def create_or_update_thread(
         self,
         thread_id: str,
@@ -207,13 +220,14 @@ class ResearchThreadManager:
             raise FileNotFoundError(f"Research Threadが見つかりません: {thread_id}")
         return path.read_text(encoding="utf-8")
 
+    @_index_write
     def write_thread(self, thread_id: str, content: str) -> None:
         thread_id = self._safe_thread_id(thread_id)
         if not thread_id:
             raise ValueError("thread_id が必要です。")
         path = self._thread_path(thread_id)
         self.threads_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(content or ""), encoding="utf-8")
+        safe_text_write(str(path), str(content or ""))
         index = self.ensure_index()
         for thread in index.get("threads", []):
             if thread.get("thread_id") == thread_id:
@@ -222,9 +236,26 @@ class ResearchThreadManager:
         index["updated_at"] = self._now()
         self._save_index(index)
 
+    @_index_write
+    def edit_thread(self, thread_id: str, fields: Dict[str, Any], body: str | None = None):
+        """既存スレッドの所有者編集。索引に含まれる他項目とスレッドを保持する。"""
+        index = self.load_index()
+        thread = next((item for item in index["threads"] if item.get("thread_id") == thread_id), None)
+        if thread is None:
+            raise KeyError(thread_id)
+        old_status = thread.get("status", "active")
+        thread.update(fields)
+        thread["updated_at"] = index["updated_at"] = self._now()
+        if body is not None:
+            safe_text_write(str(self._thread_path(thread_id)), body)
+        self._save_index(index)
+        if old_status == "active" and thread.get("status") in {"paused", "archived"}:
+            self._sync_purpose_profile_on_deactivate(thread)
+
     def to_pretty_index_json(self) -> str:
         return json.dumps(self.ensure_index(), ensure_ascii=False, indent=2)
 
+    @_index_write
     def append_thread_note(
         self,
         thread_id: str,
@@ -258,8 +289,8 @@ class ResearchThreadManager:
         if next_action:
             block.extend(["", "### Next Action", next_action.strip()])
 
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("\n".join(block).rstrip() + "\n")
+        if not safe_append_text(str(path), "\n".join(block).rstrip() + "\n"):
+            raise OSError("研究スレッドの本文に追記できません。")
 
         index = self.ensure_index()
         for item in index.get("threads", []):
@@ -346,15 +377,15 @@ class ResearchThreadManager:
         if thread.get("next_action"):
             content += f"- {thread['next_action']}\n"
         self.threads_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        safe_text_write(str(path), content)
 
     def _thread_path(self, thread_id: str) -> Path:
         return self.threads_dir / f"{self._safe_thread_id(thread_id)}.md"
 
     def _save_index(self, index: Dict[str, Any]) -> None:
         self.threads_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.index_path, "w", encoding="utf-8") as f:
-            json.dump(index, f, ensure_ascii=False, indent=2)
+        if not safe_json_write(str(self.index_path), index):
+            raise OSError("研究スレッドの索引を保存できません。")
 
     def _safe_thread_id(self, value: str) -> str:
         text = str(value or "").strip().lower()

@@ -9,7 +9,6 @@ import json
 import datetime
 import time
 import httpx
-import traceback
 import wave
 import struct
 import shutil
@@ -2150,66 +2149,70 @@ class NexusDiscordClient(discord.Client):
 
 
 def _start_single_bot(room_name: Optional[str], settings: dict, scope: str):
-    global _bot_thread, _bot_client, _loop
+    global _bot_thread
     token = settings.get("token")
     if not token:
         return
     key = _session_key(scope, room_name, token)
-    with _sessions_lock:
-        session = _bot_sessions.get(key)
-        if session and session.get("thread") and session["thread"].is_alive():
-            print(f"--- [Discord Bot] 既に実行中です ({key}) ---")
-            return
+    stop_requested = threading.Event()
+    session = {
+        "client": None, "loop": None, "task": None, "room_name": room_name,
+        "settings": settings, "scope": scope, "stop_requested": stop_requested,
+    }
 
     def run_event_loop():
-        global _bot_thread, _bot_client, _loop
+        global _bot_client, _loop
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        client = NexusDiscordClient(room_name=room_name, settings=settings, scope=scope)
-        with _sessions_lock:
-            _bot_sessions[key] = {"client": client, "loop": loop, "thread": threading.current_thread(), "room_name": room_name, "settings": settings, "scope": scope}
-            if scope == "global":
-                _bot_client = client
-                _loop = loop
+        client = None
         try:
+            if stop_requested.is_set():
+                return
+            client = NexusDiscordClient(room_name=room_name, settings=settings, scope=scope)
+            with _sessions_lock:
+                session.update(client=client, loop=loop)
+                if scope == "global":
+                    _bot_client = client
+                    _loop = loop
             max_retries = 3
             for attempt in range(max_retries):
+                with _sessions_lock:
+                    if stop_requested.is_set():
+                        break
+                    task = loop.create_task(client.start(token))
+                    session["task"] = task
                 try:
-                    loop.run_until_complete(client.start(token))
+                    loop.run_until_complete(task)
+                    break
+                except asyncio.CancelledError:
                     break
                 except discord.LoginFailure:
-                    print("--- [Discord Bot] ログイン失敗: トークンが無効です ---")
+                    logger.warning("Discord Botのログインに失敗しました。")
                     break
-                except Exception as e:
-                    error_msg = str(e)
-                    if "sequence" in error_msg and "NoneType" in error_msg:
-                        print(f"--- [Discord Bot] ネットワーク接続エラーを検知。再試行します... ({attempt + 1}/{max_retries}) ---")
-                    else:
-                        print(f"--- [Discord Bot] 起動時エラー: {e}。再試行します... ({attempt + 1}/{max_retries}) ---")
-                    if attempt < max_retries - 1:
-                        import time
-                        time.sleep(5)
-                    else:
-                        print("--- [Discord Bot] 最大再試行回数に達したため、起動を一時放棄しました ---")
-                        traceback.print_exc()
+                except Exception:
+                    logger.warning("Discord Botの起動に失敗しました（%d/%d）。", attempt + 1, max_retries)
+                    if attempt < max_retries - 1 and stop_requested.wait(5):
+                        break
         finally:
-            with _sessions_lock:
-                _bot_sessions.pop(key, None)
             try:
-                # start() may fail before discord.py enters its session
-                # cleanup path. Close this thread's own client before its
-                # event loop disappears, including an early TLS connector.
-                loop.run_until_complete(client.close())
+                if client is not None:
+                    # ログイン前に接続が失敗した場合も、開いたクライアントを閉じる。
+                    loop.run_until_complete(client.close())
             finally:
                 loop.close()
+                with _sessions_lock:
+                    _bot_sessions.pop(key, None)
 
-    thread = threading.Thread(target=run_event_loop, daemon=True)
     with _sessions_lock:
-        _bot_sessions[key] = {"client": None, "loop": None, "thread": thread, "room_name": room_name, "settings": settings, "scope": scope}
+        current = _bot_sessions.get(key)
+        if current and current["thread"].is_alive():
+            return
+        thread = threading.Thread(target=run_event_loop, daemon=True)
+        session["thread"] = thread
+        _bot_sessions[key] = session
         if scope == "global":
             _bot_thread = thread
-    thread.start()
-    print(f"--- [Discord Bot] 起動スレッドを開始しました ({key}) ---")
+        thread.start()
 
 
 def start_bot(room_name: Optional[str] = None):
@@ -2236,41 +2239,44 @@ def start_bot(room_name: Optional[str] = None):
         _start_single_bot(cfg.get("room_name"), cfg.get("settings", {}), cfg.get("scope", "global"))
 
 
-def stop_bot(room_name: Optional[str] = None):
-    targets = []
+def bot_status(room_name: str) -> str:
+    """ルームのBotの接続状態を認証情報を含めずに返す。"""
     with _sessions_lock:
-        for key, session in list(_bot_sessions.items()):
-            if room_name and session.get("room_name") != room_name:
-                continue
-            targets.append((key, session))
-    for key, session in targets:
-        client = session.get("client")
-        loop = session.get("loop")
-        if client and loop:
-            future = asyncio.run_coroutine_threadsafe(client.close(), loop)
-            try:
-                future.result(timeout=10)
-            except Exception:
-                pass
-        print(f"--- [Discord Bot] 停止しました ({key}) ---")
+        session = _bot_sessions.get(_session_key("room", room_name, ""))
+        if session is None or not session["thread"].is_alive():
+            return "stopped"
+        if session["stop_requested"].is_set():
+            return "stopping"
+        client = session["client"]
+        return "running" if client and client.is_ready() else "starting"
 
 
-def stop_global_bot():
-    targets = []
+def _stop_sessions(matches) -> bool:
     with _sessions_lock:
-        for key, session in list(_bot_sessions.items()):
-            if session.get("scope") == "global":
-                targets.append((key, session))
-    for key, session in targets:
-        client = session.get("client")
-        loop = session.get("loop")
-        if client and loop:
-            future = asyncio.run_coroutine_threadsafe(client.close(), loop)
-            try:
-                future.result(timeout=10)
-            except Exception:
-                pass
-        print(f"--- [Discord Bot] 停止しました ({key}) ---")
+        targets = [session for session in _bot_sessions.values() if matches(session)]
+        for session in targets:
+            session["stop_requested"].set()
+            loop, task = session["loop"], session["task"]
+            if task is not None and loop is not None:
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    # 既に自身の終了処理に入ったループは、そのスレッドの完了を待つ。
+                    pass
+    for session in targets:
+        if session["thread"] is not threading.current_thread():
+            session["thread"].join(timeout=10)
+    return all(not session["thread"].is_alive() for session in targets)
+
+
+def stop_bot(room_name: Optional[str] = None) -> bool:
+    return _stop_sessions(
+        lambda session: not room_name or (session["scope"] == "room" and session["room_name"] == room_name)
+    )
+
+
+def stop_global_bot() -> bool:
+    return _stop_sessions(lambda session: session["scope"] == "global")
 
 
 def send_message_to_room(room_name: str, message_text: str, channel_id: Optional[str] = None, image_paths: Optional[List[str]] = None) -> Dict[str, Any]:

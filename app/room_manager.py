@@ -9,8 +9,11 @@ import filecmp
 import traceback
 import datetime
 import threading
+import tempfile
+import unicodedata
 import time
 from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Optional, List, Tuple
 from filelock import Timeout
 from send2trash import send2trash
@@ -18,6 +21,8 @@ import constants
 import file_lock_utils
 from file_lock_utils import locked_file
 from settings_backup_manager import create_layered_settings_backup
+from settings_snapshot import assert_expected_value_hashes, read_settings_json
+from chat_log_compat import LegacyChatWriteBlocked, assert_room_rewrite_allowed, restore_legacy_log
 
 # スレッドセーフなファイル操作のためのロック
 # 版照合を保持したまま既存保存処理へ再入する呼び出しも排他する。
@@ -69,16 +74,20 @@ def _infer_month_from_log_backup(backup_path: str) -> Optional[str]:
         return filename_match.group(1)
 
     try:
-        # 巨大ログでも起動時の負荷を抑えるため、末尾側だけ読む。通常ログは各発言末尾に日付を持つ。
+        # 巨大ログでも起動時の負荷を抑えるため、まず末尾64KBを読み、見つからない時だけ1MBへ広げる。
         with open(backup_path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            f.seek(max(0, size - 1024 * 1024))
-            sample = f.read().decode("utf-8", errors="ignore")
-        date_matches = re.findall(r"(\d{4})[-/](\d{2})[-/]\d{2}", sample)
-        if date_matches:
-            year, month = date_matches[-1]
-            return f"{year}-{month}"
+            for window in (64 * 1024, 1024 * 1024):
+                read_from = max(0, size - window)
+                f.seek(read_from)
+                sample = f.read().decode("utf-8", errors="ignore")
+                date_matches = re.findall(r"(\d{4})[-/](\d{2})[-/]\d{2}", sample)
+                if date_matches:
+                    year, month = date_matches[-1]
+                    return f"{year}-{month}"
+                if read_from == 0:
+                    break
     except Exception as e:
         print(f"--- [REPAIR_LOG] バックアップ月推定に失敗: {backup_path} ({e}) ---")
 
@@ -98,6 +107,28 @@ def restore_missing_monthly_logs_from_backups(room_name: str) -> List[str]:
     base_path = os.path.abspath(os.path.join(constants.ROOMS_DIR, room_name))
     return _restore_missing_monthly_logs_from_backups(base_path)
 
+_BACKUP_RESTORE_CHECK_LOCK = threading.Lock()
+_BACKUP_RESTORE_CHECK_CACHE: Dict[str, Tuple[Tuple[Any, ...], Tuple[Any, ...]]] = {}
+
+
+def _dir_signature(directory: str) -> Tuple[Any, ...]:
+    if not os.path.isdir(directory):
+        return ()
+    entries = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((entry.name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return ()
+    entries.sort()
+    return tuple(entries)
+
+
 def _restore_missing_monthly_logs_from_backups(abs_base: str) -> List[str]:
     logs_dir = os.path.join(abs_base, constants.LOGS_DIR_NAME)
     backup_logs_dir = os.path.join(abs_base, "backups", "logs")
@@ -105,6 +136,11 @@ def _restore_missing_monthly_logs_from_backups(abs_base: str) -> List[str]:
 
     if not os.path.isdir(backup_logs_dir):
         return restored
+
+    sig = (_dir_signature(logs_dir), _dir_signature(backup_logs_dir))
+    with _BACKUP_RESTORE_CHECK_LOCK:
+        if _BACKUP_RESTORE_CHECK_CACHE.get(abs_base) == sig:
+            return restored
 
     os.makedirs(logs_dir, exist_ok=True)
     latest_backup_by_month: Dict[str, str] = {}
@@ -133,18 +169,22 @@ def _restore_missing_monthly_logs_from_backups(abs_base: str) -> List[str]:
         if os.path.exists(target_path) and os.path.getsize(target_path) > 0:
             continue
 
-        if os.path.exists(target_path):
-            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            empty_backup_path = f"{target_path}.empty_before_restore_{timestamp}.bak"
-            try:
-                shutil.copy2(target_path, empty_backup_path)
-            except Exception:
-                pass
-
-        shutil.copy2(backup_path, target_path)
+        def backup_empty():
+            if os.path.exists(target_path):
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                shutil.copy2(target_path, f"{target_path}.empty_before_restore_{timestamp}.bak")
+        try:
+            if not restore_legacy_log(backup_path, target_path, before_replace=backup_empty, only_if_empty=True):
+                continue
+        except LegacyChatWriteBlocked as exc:
+            print(f"--- [REPAIR_LOG] {exc} ---")
+            continue
         restored.append(target_path)
         print(f"--- [REPAIR_LOG] 月次ログをバックアップから自動復元: {os.path.basename(backup_path)} -> {target_path} ---")
 
+    final_sig = (_dir_signature(logs_dir), _dir_signature(backup_logs_dir)) if restored else sig
+    with _BACKUP_RESTORE_CHECK_LOCK:
+        _BACKUP_RESTORE_CHECK_CACHE[abs_base] = final_sig
     return restored
 
 def generate_safe_folder_name(room_name: str) -> str:
@@ -173,6 +213,193 @@ def generate_safe_folder_name(room_name: str) -> str:
         counter += 1
 
     return final_name
+
+class RoomNameConflict(ValueError):
+    """表示名が既に登録されている。"""
+
+
+class RoomProfileConflict(ValueError):
+    """読込後にプロフィールが変わった。"""
+
+
+PROFILE_FIELDS = ("room_name", "user_display_name", "agent_display_name", "description")
+
+
+def _validated_room_name(name: str) -> str:
+    name = name.strip()
+    folder = re.sub(r'[\\/:*?"<>|]', '', name.replace(" ", "_"))
+    if (not folder or folder.endswith(".") or ".." in folder or is_system_room_dir(folder)
+            or PureWindowsPath(folder).is_reserved() or len(folder.encode("utf-8")) > 240
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)):
+        raise ValueError("ルーム名を確認してください。")
+    return name
+
+
+def _room_name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name.strip()).casefold()
+
+
+def _assert_unique_room_name(name: str, *, except_room: str = "") -> None:
+    key = _room_name_key(name)
+    for display_name, room_id in get_room_list_for_ui():
+        if room_id != except_room and isinstance(display_name, str) and _room_name_key(display_name) == key:
+            raise RoomNameConflict("同じ名前のルームがあります。別の名前を入力してください。")
+
+
+def create_room_with_content(
+    room_name: str, user_display_name: str = "", agent_display_name: str = "",
+    description: str = "", system_prompt: str = "", *, make_log=None,
+    allow_duplicate: bool = False, migrate_log: bool = True,
+) -> str:
+    """旧画面と独自UIで初期化を共有し、完成したルームだけを公開する。"""
+    name = _validated_room_name(room_name)
+    root = Path(constants.ROOMS_DIR)
+    root.mkdir(parents=True, exist_ok=True)
+    with file_lock_utils.get_file_lock(str(root / ".room-catalog")):
+        if not allow_duplicate:
+            _assert_unique_room_name(name)
+        room_id = generate_safe_folder_name(name)
+        target = root / room_id
+        if os.path.lexists(target):
+            raise RoomNameConflict("同じフォルダ名のルームがあります。別の名前を入力してください。")
+        # 準備中のフォルダは旧画面・APIの一覧からも見えない。
+        with tempfile.TemporaryDirectory(prefix=".room-creation-", dir=root) as directory:
+            staged = Path(directory)
+            log = make_log(room_id) if make_log is not None else None
+            if make_log is not None and (not isinstance(log, str) or not log.strip()):
+                raise ValueError("取り込める発言がありません。")
+            if not ensure_room_files(staged.name):
+                raise OSError("ルームの初期化に失敗しました。")
+            config_path = staged / "room_config.json"
+            config = read_settings_json(config_path)
+            config.update(room_name=name, user_display_name=user_display_name.strip() or "ユーザー",
+                          agent_display_name=agent_display_name.strip(), description=description.strip())
+            file_lock_utils._atomic_json_write(str(config_path), config, durable=True)
+            if system_prompt.strip():
+                file_lock_utils._atomic_text_write(str(staged / "SystemPrompt.txt"), system_prompt, durable=True)
+            if log is not None:
+                file_lock_utils._atomic_text_write(str(staged / "log.txt"), log, durable=True)
+            if log is not None and migrate_log:
+                from utils import _migrate_chat_logs, invalidate_log_migration_cache
+                try:
+                    _migrate_chat_logs(str(staged))
+                finally:
+                    invalidate_log_migration_cache(str(staged.resolve()))
+                if not (staged / "log.txt.migrated").is_file():
+                    raise OSError("会話ログの移行を確認できません。")
+                if not any((staged / constants.LOGS_DIR_NAME).glob("????-??.txt")):
+                    raise ValueError("取り込める発言がありません。")
+            if os.path.lexists(target):
+                raise RoomNameConflict("同じフォルダ名のルームがあります。別の名前を入力してください。")
+            staged.rename(target)
+        return room_id
+
+
+def save_imported_room(room_name, user_display_name, description, messages, *, system_prompt="", desktop=False):
+    """話者と本文から旧形式のログを組み立て、共通の作成経路で保存する。"""
+    if not messages:
+        raise ValueError("取り込める発言がありません。")
+
+    def make_log(room_id):
+        entries = [f"## USER:user\n{text}" if role == "user" else f"## AGENT:{room_id}\n{text}"
+                   for role, text in messages]
+        return "\n\n".join(entries) + "\n\n"
+
+    return create_room_with_content(
+        room_name, user_display_name or "", description=description, system_prompt=system_prompt,
+        make_log=make_log, allow_duplicate=not desktop, migrate_log=desktop,
+    )
+
+
+def _room_profile_path(room_id: str) -> Path:
+    if (not room_id or room_id != Path(room_id).name or "\\" in room_id
+            or ".." in room_id or is_system_room_dir(room_id)):
+        raise FileNotFoundError("対象のルームを確認できません。")
+    root = Path(constants.ROOMS_DIR).resolve()
+    directory = root / room_id
+    path = directory / "room_config.json"
+    if directory.is_symlink() or path.is_symlink() or not path.is_file():
+        raise FileNotFoundError("対象のルームを確認できません。")
+    return path
+
+
+def _room_profile(room_id: str, config: dict) -> dict:
+    fields = {key: config.get(key, "") for key in PROFILE_FIELDS}
+    fields = {key: value if isinstance(value, str) else "" for key, value in fields.items()}
+    data = json.dumps(fields, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return {"room_id": room_id, **fields, "revision": hashlib.sha256(data).hexdigest()}
+
+
+def read_room_profile(room_id: str) -> dict:
+    return _room_profile(room_id, read_settings_json(_room_profile_path(room_id)))
+
+
+def save_room_profile(room_id: str, values: dict, *, revision: str | None = None) -> dict:
+    name = _validated_room_name(values["room_name"])
+    path = _room_profile_path(room_id)
+    with file_lock_utils.get_file_lock(str(path.parent.parent / ".room-catalog")):
+        with room_config_write_guard(room_id):
+            config = read_settings_json(_room_profile_path(room_id))
+            previous = _room_profile(room_id, config)
+            if revision is not None and previous["revision"] != revision:
+                raise RoomProfileConflict("別の画面で更新されました。入力内容を保持しています。")
+            if revision is not None and _room_name_key(name) != _room_name_key(previous["room_name"]):
+                _assert_unique_room_name(name, except_room=room_id)
+            new = {key: values[key].strip() for key in PROFILE_FIELDS}
+            new["room_name"] = name
+            if any(config.get(key, "") != value for key, value in new.items()):
+                config.update(new)
+                file_lock_utils._atomic_json_write(str(path), config, durable=True)
+            return _room_profile(room_id, config)
+
+
+_PERSONA_FILES = {"system_prompt": "SystemPrompt.txt", "core_memory": "core_memory.txt"}
+
+
+class PersonaTextConflict(ValueError):
+    """読み込んだ内容が既に更新されている。"""
+
+
+def _persona_text_path(room_id: str, kind: str) -> Path:
+    path = _room_profile_path(room_id).with_name(_PERSONA_FILES[kind])
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise FileNotFoundError("ペルソナ設定の保存先を確認できません。")
+    return path
+
+
+def _persona_snapshot(path: Path, room_id: str, kind: str) -> dict:
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raw = None
+    identity = f"{room_id}\0{kind}\0".encode()
+    revision = hashlib.sha256(identity + (b"missing" if raw is None else b"file\0" + raw)).hexdigest()
+    body = (raw or b"").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return {"room_id": room_id, "kind": kind, "body": body, "revision": revision}
+
+
+def read_persona_text(room_id: str, kind: str) -> dict:
+    path = _persona_text_path(room_id, kind)
+    with locked_file(str(path)):
+        return _persona_snapshot(_persona_text_path(room_id, kind), room_id, kind)
+
+
+def save_persona_text(room_id: str, kind: str, body: str, *, revision: str | None = None) -> dict:
+    if "\x00" in body or (kind == "core_memory" and body.strip() == "None"):
+        raise ValueError("保存できない文字や内容が含まれています。")
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
+    path = _persona_text_path(room_id, kind)
+    with locked_file(str(path)):
+        path = _persona_text_path(room_id, kind)
+        previous = _persona_snapshot(path, room_id, kind)
+        if revision is not None and revision != previous["revision"]:
+            raise PersonaTextConflict("別の画面や処理で更新されました。入力を保持しています。")
+        if body != previous["body"]:
+            if path.exists():
+                create_backup(room_id, kind, strict=True)
+            file_lock_utils._atomic_text_write(str(path), body, durable=True)
+        return _persona_snapshot(path, room_id, kind)
+
 
 def is_system_room_dir(folder_name: str) -> bool:
     """ユーザーが切り替える通常ルームではない管理用ディレクトリかを判定する。"""
@@ -525,7 +752,7 @@ def ensure_room_files(room_name: str) -> bool:
                         
                         target_path = os.path.join(logs_dir if target_name != "log.txt" else abs_base, target_name)
                         print(f"--- [REPAIR_LOG] 復元実行: {fname} -> {target_path} ---")
-                        shutil.copy2(latest, target_path)
+                        restore_legacy_log(latest, target_path, only_if_empty=True)
                         if target_name == "log.txt":
                             try:
                                 import utils
@@ -885,8 +1112,8 @@ def archive_large_note(room_name: str, filename: str) -> bool:
         print(f"!!! アーカイブ処理失敗: {e}")
         return False
 
-def get_world_settings_path(room_name: str):
-    if not room_name or not ensure_room_files(room_name): return None
+def get_world_settings_path(room_name: str, *, ensure_files: bool = True):
+    if not room_name or (ensure_files and not ensure_room_files(room_name)): return None
     return os.path.join(constants.ROOMS_DIR, room_name, "spaces", "world_settings.txt")
 
 def get_all_personas_in_log(main_room_name: str, api_history_limit_key: str) -> list[str]:
@@ -931,7 +1158,13 @@ def get_all_personas_in_log(main_room_name: str, api_history_limit_key: str) -> 
 
 
 # ▼▼▼【ここから下のブロックを、ファイルの末尾にまるごと追加してください】▼▼▼
-def create_backup(room_name: str, file_type: str, new_data: Any = None) -> Optional[str]:
+def create_backup(
+    room_name: str,
+    file_type: str,
+    new_data: Any = None,
+    *,
+    strict: bool = False,
+) -> Optional[str]:
     """
     指定されたファイルタイプのバックアップを作成し、古いバックアップをローテーションする汎用関数。
     成功した場合はバックアップパスを、失敗した場合はNoneを返す。
@@ -940,27 +1173,40 @@ def create_backup(room_name: str, file_type: str, new_data: Any = None) -> Optio
     if not room_name:
         return None
 
-    # 現行の主要ファイルパスを取得（月次ログ対応を含む）
-    current_paths = get_room_files_paths(room_name)
-    if not current_paths:
-        return None
-    
-    log_path_current, system_prompt_path, _, memory_identity_path, memory_diary_path, notepad_path, research_notes_path = current_paths
+    if strict and file_type in {"room_config", "diary", *_PERSONA_FILES}:
+        # CAS保存時はget_room_files_paths()/ensure_room_files()を通さず、
+        # 対象の既存ファイルだけをバックアップする（修復・初期化なし）。
+        room_dir = os.path.join(constants.ROOMS_DIR, room_name)
+        if not os.path.isdir(room_dir):
+            return None
+        filename = _PERSONA_FILES.get(file_type, "room_config.json")
+        source = os.path.join(room_dir, filename)
+        if file_type == "diary":
+            filename = constants.DIARY_FILENAME
+            source = os.path.join(room_dir, "memory", filename)
+        file_map = {file_type: (filename, source)}
+    else:
+        # 現行の主要ファイルパスを取得（月次ログ対応を含む）
+        current_paths = get_room_files_paths(room_name)
+        if not current_paths:
+            return None
 
-    file_map = {
-        'log': ("log.txt", log_path_current),
-        'memory': (constants.IDENTITY_FILENAME, memory_identity_path),
-        'diary': (constants.DIARY_FILENAME, memory_diary_path),
-        'notepad': (constants.NOTEPAD_FILENAME, notepad_path),
-        'world_setting': ("world_settings.txt", get_world_settings_path(room_name)),
-        'system_prompt': ("SystemPrompt.txt", system_prompt_path),
-        'core_memory': ("core_memory.txt", os.path.join(constants.ROOMS_DIR, room_name, "core_memory.txt")),
-        'secret_diary': ("secret_diary.txt", os.path.join(constants.ROOMS_DIR, room_name, "private", "secret_diary.txt")),
-        'room_config': ("room_config.json", os.path.join(constants.ROOMS_DIR, room_name, "room_config.json")),
-        'creative_notes': (constants.CREATIVE_NOTES_FILENAME, get_creative_notes_path(room_name)),
-        'research_notes': (constants.RESEARCH_NOTES_FILENAME, research_notes_path),
-        'working_memory': (constants.WORKING_MEMORY_FILENAME, os.path.join(constants.ROOMS_DIR, room_name, constants.NOTES_DIR_NAME, constants.WORKING_MEMORY_FILENAME))
-    }
+        log_path_current, system_prompt_path, _, memory_identity_path, memory_diary_path, notepad_path, research_notes_path = current_paths
+
+        file_map = {
+            'log': ("log.txt", log_path_current),
+            'memory': (constants.IDENTITY_FILENAME, memory_identity_path),
+            'diary': (constants.DIARY_FILENAME, memory_diary_path),
+            'notepad': (constants.NOTEPAD_FILENAME, notepad_path),
+            'world_setting': ("world_settings.txt", get_world_settings_path(room_name)),
+            'system_prompt': ("SystemPrompt.txt", system_prompt_path),
+            'core_memory': ("core_memory.txt", os.path.join(constants.ROOMS_DIR, room_name, "core_memory.txt")),
+            'secret_diary': ("secret_diary.txt", os.path.join(constants.ROOMS_DIR, room_name, "private", "secret_diary.txt")),
+            'room_config': ("room_config.json", os.path.join(constants.ROOMS_DIR, room_name, "room_config.json")),
+            'creative_notes': (constants.CREATIVE_NOTES_FILENAME, get_creative_notes_path(room_name)),
+            'research_notes': (constants.RESEARCH_NOTES_FILENAME, research_notes_path),
+            'working_memory': (constants.WORKING_MEMORY_FILENAME, os.path.join(constants.ROOMS_DIR, room_name, constants.NOTES_DIR_NAME, constants.WORKING_MEMORY_FILENAME))
+        }
     folder_map = {
         'log': "logs", 'memory': "memories", 'diary': "memories", 'notepad': "notepads",
         'world_setting': "world_settings", 'system_prompt': "system_prompts",
@@ -981,6 +1227,10 @@ def create_backup(room_name: str, file_type: str, new_data: Any = None) -> Optio
     backup_dir = os.path.join(constants.ROOMS_DIR, room_name, "backups", backup_subdir)
 
     try:
+        if strict and (file_type in _PERSONA_FILES or file_type == "diary") and (
+            Path(backup_dir).is_symlink() or Path(backup_dir).parent.is_symlink()
+        ):
+            raise OSError("バックアップの保存先を確認できません。")
         # ディレクトリの存在を確認・作成
         os.makedirs(backup_dir, exist_ok=True)
 
@@ -1005,7 +1255,7 @@ def create_backup(room_name: str, file_type: str, new_data: Any = None) -> Optio
                 else:
                     # 変更検知: 最新のバックアップと内容が同一ならスキップ
                     existing_backups = sorted(
-                        [f for f in os.listdir(backup_dir) if f.endswith(".bak")],
+                        [f for f in os.listdir(backup_dir) if f.endswith(f"_{original_filename}.bak" if strict and file_type == "diary" else ".bak")],
                         key=lambda f: os.path.getmtime(os.path.join(backup_dir, f))
                     )
                     if existing_backups:
@@ -1020,9 +1270,16 @@ def create_backup(room_name: str, file_type: str, new_data: Any = None) -> Optio
                     backup_filename = f"{timestamp}_{original_filename}.bak"
                     backup_path = os.path.join(backup_dir, backup_filename)
 
+                    if strict and (file_type in _PERSONA_FILES or file_type == "diary"):
+                        suffix = 1
+                        while os.path.lexists(backup_path):
+                            backup_path = os.path.join(backup_dir, f"{timestamp}_{suffix:03d}_{original_filename}.bak")
+                            suffix += 1
                     # バックアップの実行
                     shutil.copy2(source_path, backup_path)
         except Timeout:
+            if strict and (file_type in _PERSONA_FILES or file_type == "diary"):
+                raise
             print(f"警告: バックアップ対象ファイルのロック取得に失敗したためスキップします: {source_path}")
             return None
 
@@ -1037,7 +1294,7 @@ def create_backup(room_name: str, file_type: str, new_data: Any = None) -> Optio
 
         # バックアップ一覧を再取得（新規作成分を含む）
         existing_backups = sorted(
-            [f for f in os.listdir(backup_dir) if f.endswith(".bak")],
+            [f for f in os.listdir(backup_dir) if f.endswith(f"_{original_filename}.bak" if strict and file_type == "diary" else ".bak")],
             key=lambda f: os.path.getmtime(os.path.join(backup_dir, f))
         )
 
@@ -1054,7 +1311,11 @@ def create_backup(room_name: str, file_type: str, new_data: Any = None) -> Optio
         traceback.print_exc()
         raise IOError(error_msg) from e
 
-def update_room_config(room_name: str, updates: dict) -> bool:
+def update_room_config(
+    room_name: str,
+    updates: dict,
+    expected_value_hashes: Dict[str, str] | None = None,
+) -> bool:
     """
     ルーム設定ファイル(room_config.json)を安全に更新する。
     - 既存ルームはthreading.LockとFileLockによる排他制御
@@ -1064,15 +1325,25 @@ def update_room_config(room_name: str, updates: dict) -> bool:
     """
     if not room_name: return False
 
+    strict_cas = expected_value_hashes is not None
     with room_config_write_guard(room_name):
-        config = get_room_config(room_name)
-        if not config:
-            # Configがない場合（または破損して復旧不能な場合）のフォールバック
-            if not ensure_room_files(room_name):
-                print(f"エラー: ルーム '{room_name}' の初期化に失敗しました。")
-                return False
+        if strict_cas:
+            # CAS経路は欠損時の初期化・破損時のバックアップ復元を行わない。
+            config_file = os.path.join(constants.ROOMS_DIR, room_name, "room_config.json")
+            config = read_settings_json(config_file)
+            current_overrides = config.get("override_settings", {})
+            if not isinstance(current_overrides, dict):
+                raise ValueError(f"ルーム '{room_name}' のoverride_settingsが辞書ではありません")
+            assert_expected_value_hashes(current_overrides, expected_value_hashes)
+        else:
             config = get_room_config(room_name)
-            if not config: return False
+            if not config:
+                # Configがない場合（または破損して復旧不能な場合）のフォールバック
+                if not ensure_room_files(room_name):
+                    print(f"エラー: ルーム '{room_name}' の初期化に失敗しました。")
+                    return False
+                config = get_room_config(room_name)
+                if not config: return False
 
         # 変更検知のために元の状態をコピー
         import copy
@@ -1098,6 +1369,7 @@ def update_room_config(room_name: str, updates: dict) -> bool:
                 else:
                     target[k] = v
                     
+        touched_override_keys = set()
         for k, v in updates.items():
             if k == EMOTION_DEFINITIONS_KEY:
                 # 感情定義は専用の差分+revision経路だけが更新する。
@@ -1107,8 +1379,10 @@ def update_room_config(room_name: str, updates: dict) -> bool:
             elif k == "override_settings" and isinstance(v, dict):
                 safe_updates = _sanitize_room_override_updates(room_name, v)
                 safe_updates.pop(EMOTION_DEFINITIONS_KEY, None)
+                touched_override_keys.update(safe_updates)
                 deep_merge(overrides, safe_updates)
             else:
+                touched_override_keys.add(k)
                 if k in ROOM_OVERRIDE_STRING_OR_NONE_KEYS and v is not None and not isinstance(v, str):
                     print(
                         f"[room_manager.update_room_config] Warning: ルーム '{room_name}' の "
@@ -1116,6 +1390,9 @@ def update_room_config(room_name: str, updates: dict) -> bool:
                     )
                     continue
                 if isinstance(v, dict) and k in overrides and isinstance(overrides[k], dict):
+                    if k == "discord_bot_settings" and "channel_response_modes" in v:
+                        # フォームから送られた一覧は全体。省かれたチャンネルの設定も削除する。
+                        overrides[k].pop("channel_response_modes", None)
                     deep_merge(overrides[k], v)
                 else:
                     overrides[k] = v
@@ -1123,7 +1400,8 @@ def update_room_config(room_name: str, updates: dict) -> bool:
         # [Defensive] None値のキーを個別設定から削除（共通設定への不本意な固定化を防ぐ）
         # Deep Merge に合わせて再帰的に削除するかは別途検討の余地があるが、
         # まずは直下の None のみ削除する従来の挙動を維持
-        config["override_settings"] = {k: v for k, v in overrides.items() if v is not None}
+        config["override_settings"] = {k: v for k, v in overrides.items()
+                                       if v is not None or (strict_cas and k not in touched_override_keys)}
         overrides = config["override_settings"] # 以降の参照用に更新
         if has_emotion_definitions:
             config["override_settings"][EMOTION_DEFINITIONS_KEY] = preserved_emotion_definitions
@@ -1137,12 +1415,20 @@ def update_room_config(room_name: str, updates: dict) -> bool:
 
         # 保存前にバックアップを作成
         try:
-            create_backup(room_name, 'room_config', new_data=config)
+            if strict_cas:
+                create_backup(room_name, 'room_config', new_data=config, strict=True)
+            else:
+                create_backup(room_name, 'room_config', new_data=config)
         except Exception as e:
+            if strict_cas:
+                raise
             print(f"Warning: Backup creation failed for room_config: {e}")
 
         # アトミックな書き込み処理 (ユニークな一時ファイル名を使用)
         config_file = os.path.join(constants.ROOMS_DIR, room_name, "room_config.json")
+        if strict_cas:
+            file_lock_utils._atomic_text_write(config_file, json.dumps(config, indent=2, ensure_ascii=False), durable=True)
+            return True
         # thread_id と pid を含めて衝突を避ける
         temp_file = f"{config_file}.{os.getpid()}.{threading.get_ident()}.tmp"
         
@@ -1164,6 +1450,8 @@ def update_room_config(room_name: str, updates: dict) -> bool:
                 if os.path.exists(temp_file):
                     try: os.remove(temp_file)
                     except: pass
+                if strict_cas:
+                    raise
                 return False
         return False
 
@@ -1174,15 +1462,29 @@ def save_room_override_settings(room_name: str, settings: dict) -> bool:
     """
     return update_room_config(room_name, {"override_settings": settings})
 
-def update_room_override_key(room_name: str, key: str, value: Any) -> bool:
+def update_room_override_key(
+    room_name: str,
+    key: str,
+    value: Any,
+    expected_value_hashes: Dict[str, str] | None = None,
+) -> bool:
     """ルーム個別設定の指定キーだけを差分保存する。"""
-    return update_room_config(room_name, {key: value})
+    if expected_value_hashes is None:
+        return update_room_config(room_name, {key:value})
+    return update_room_config(room_name, {key: value}, expected_value_hashes=expected_value_hashes)
 
-def update_room_override_nested(room_name: str, parent_key: str, updates: Dict[str, Any]) -> bool:
+def update_room_override_nested(
+    room_name: str,
+    parent_key: str,
+    updates: Dict[str, Any],
+    expected_value_hashes: Dict[str, str] | None = None,
+) -> bool:
     """ルーム個別設定のネスト辞書に対して、指定された子キーだけを差分マージ保存する。"""
     if not isinstance(updates, dict):
         return False
-    return update_room_config(room_name, {parent_key: updates})
+    if expected_value_hashes is None:
+        return update_room_config(room_name, {parent_key:updates})
+    return update_room_config(room_name, {parent_key:updates}, expected_value_hashes=expected_value_hashes)
 
 def get_active_working_memory_slot(room_name: str) -> str:
     """現在アクティブなワーキングメモリスロット名を取得する"""
@@ -1475,6 +1777,7 @@ def restore_log_from_backup(room_name: str, backup_path: str) -> bool:
     if not room_name or not backup_path or not os.path.exists(backup_path):
         return False
 
+    assert_room_rewrite_allowed(os.path.join(constants.ROOMS_DIR, room_name))
     current_paths = get_room_files_paths(room_name)
     if not current_paths:
         return False
@@ -1482,21 +1785,20 @@ def restore_log_from_backup(room_name: str, backup_path: str) -> bool:
     log_path_current = current_paths[0]
     
     try:
-        # 安全策: 復元する前に現在の状態を強制バックアップ（ファイル名を変えて退避）
-        if os.path.exists(log_path_current):
-            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            pre_restore_backup = f"{log_path_current}.pre_restore_{timestamp}.bak"
-            shutil.copy2(log_path_current, pre_restore_backup)
-            print(f"--- 復元前の安全バックアップを作成しました: {pre_restore_backup} ---")
-
-        # 復元の実行
-        shutil.copy2(backup_path, log_path_current)
+        def backup_current():
+            if os.path.exists(log_path_current):
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                pre_restore_backup = f"{log_path_current}.pre_restore_{timestamp}.bak"
+                shutil.copy2(log_path_current, pre_restore_backup)
+        restore_legacy_log(backup_path, log_path_current, before_replace=backup_current)
         # 手動復元は明示的な操作なので、全削除マーカーを解除する。
         import utils
         utils.clear_chat_log_month_marker(log_path_current)
         utils.invalidate_chat_log_cache(log_path_current)
         print(f"--- ログをバックアップから復元しました: {backup_path} -> {log_path_current} ---")
         return True
+    except LegacyChatWriteBlocked:
+        raise
     except Exception as e:
         print(f"致命的エラー: ログの復元に失敗しました: {e}")
         traceback.print_exc()

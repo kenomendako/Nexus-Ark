@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import hashlib
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -297,8 +298,8 @@ def delete_archived_atelier_work(room_name: str, selector: str) -> dict[str, Any
     return deleted_record
 
 
-def list_atelier_works(room_name: str | None = None) -> list[dict[str, Any]]:
-    works = [work for work in _load_atelier_index().get("works", []) if isinstance(work, dict)]
+def list_atelier_works(room_name: str | None = None, *, strict: bool = False) -> list[dict[str, Any]]:
+    works = [work for work in _load_atelier_index(strict=strict).get("works", []) if isinstance(work, dict)]
     if room_name:
         works = [work for work in works if work.get("room") == room_name]
     works.sort(key=lambda work: str(work.get("created_at") or work.get("last_referenced_at") or ""), reverse=True)
@@ -309,6 +310,11 @@ def format_atelier_work_for_display(room_name: str, selector: str) -> str:
     record = _find_work(list_atelier_works(room_name), room_name=room_name, selector=selector)
     if record is None:
         return "アトリエ作品を選択してください。"
+    return format_atelier_work_record(record)
+
+
+def format_atelier_work_record(record: dict[str, Any]) -> str:
+    """正本から特定した作品を、旧画面と同じ閲覧制限で整形する。"""
     state = str(record.get("state") or "locked")
     title = _display_title(record)
     header = [
@@ -352,8 +358,19 @@ def _index_path() -> Path:
     return _metadata_dir() / "index.json"
 
 
-def _load_atelier_index() -> dict[str, Any]:
-    data = safe_json_read(str(_index_path()), default={"works": []})
+def _load_atelier_index(*, strict: bool = False) -> dict[str, Any]:
+    if strict:
+        try:
+            with _index_path().open(encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return {"works": []}
+        if not isinstance(data, list) and not (
+            isinstance(data, dict) and isinstance(data.get("works"), list)
+        ):
+            raise ValueError("アトリエ作品の公開状態を確認できません。")
+    else:
+        data = safe_json_read(str(_index_path()), default={"works": []})
     if isinstance(data, list):
         return {"works": [item for item in data if isinstance(item, dict)]}
     if not isinstance(data, dict):

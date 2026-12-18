@@ -646,12 +646,13 @@ def _agent_delegation_task_detail_header(task: dict) -> str:
     return "\n".join(lines)
 
 
-def load_agent_delegation_task_log(task_id: str) -> str:
+def load_agent_delegation_task_log(task_id: str, *, task: dict | None = None) -> str:
     """選択された委任タスクの状態要約＋ JSONL 実行ログを表示用に整形する。"""
     task_id = str(task_id or "").strip()
     if not task_id:
         return "タスクを選択してください。"
-    task = next((t for t in _load_agent_delegation_tasks() if str(t.get("id") or "") == task_id), None)
+    if task is None:
+        task = next((t for t in _load_agent_delegation_tasks() if str(t.get("id") or "") == task_id), None)
     header = f"{_agent_delegation_task_detail_header(task)}\n\n――― 実行ログ ―――\n" if task else ""
     path = _agent_delegation_log_path(task_id)
     if not path.exists():

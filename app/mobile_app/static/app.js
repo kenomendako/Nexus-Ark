@@ -1,6 +1,7 @@
-import { travelAdapter, withConnectionTimeout, LITE_CONNECTION_TIMEOUT_MS } from "./travel-adapter.js?v=116";
-import { parsePairingHandoff } from "./pairing-handoff.js?v=116";
-import { liteContinuityState, readableApiError, normalizeHomeApiBase } from "./lite-continuity-state.js?v=116";
+import { splitChatImageDetails } from "./chat-image-details.js?v=118";
+import { travelAdapter, withConnectionTimeout, LITE_CONNECTION_TIMEOUT_MS } from "./travel-adapter.js?v=118";
+import { parsePairingHandoff } from "./pairing-handoff.js?v=118";
+import { liteContinuityState, readableApiError, normalizeHomeApiBase } from "./lite-continuity-state.js?v=118";
 import {
   LITE_UPDATE_RESUME_THROTTLE_MS,
   LITE_UPDATE_TIMEOUT_MS,
@@ -10,9 +11,9 @@ import {
   liteBuildMetadataUrl,
   liteServiceWorkerPaths,
   liteUpdateBlockers,
-} from "./lite-update-state.js?v=116";
+} from "./lite-update-state.js?v=118";
 
-const LITE_UI_BUILD = "v116";
+const LITE_UI_BUILD = "v118";
 
 function isCloudHostedLite() {
   return !window.location.pathname.startsWith("/lite");
@@ -3370,21 +3371,139 @@ async function sendTravelMessage(message) {
   }
 }
 
-async function loadAttachmentImage(img, attachmentPath) {
+function attachmentExtension(name) {
+  const value = String(name || "").toLowerCase();
+  const dot = value.lastIndexOf(".");
+  return dot >= 0 ? value.slice(dot) : "";
+}
+
+function attachmentDescriptor(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  return { path: raw, name: raw.split(/[\\/]/).pop() || "添付ファイル" };
+}
+
+function attachmentIsImage(descriptor) {
+  return [".png", ".jpg", ".jpeg", ".webp", ".gif", ".apng", ".bmp", ".avif", ".tif", ".tiff", ".heic", ".heif"]
+    .includes(attachmentExtension(descriptor?.name));
+}
+
+async function loadAttachmentBlob(attachmentPath, roomId) {
+  const assetPath = roomId ? "/api/v1/rooms/" + encodeURIComponent(roomId) + "/assets" : "/api/v1/assets";
+  const response = await fetch(state.apiBase + assetPath + "?path=" + encodeURIComponent(attachmentPath), {
+    headers: authHeaders()
+  });
+  if (!response.ok) throw new Error(response.statusText);
+  const blob = await response.blob();
+  return { blob, objectUrl: URL.createObjectURL(blob), mediaType: response.headers.get("content-type") || blob.type };
+}
+
+async function loadAttachmentImage(img, attachmentPath, roomId) {
   try {
-    const response = await fetch(`${state.apiBase}/api/v1/assets?path=${encodeURIComponent(attachmentPath)}`, {
-      headers: authHeaders()
-    });
-    if (!response.ok) {
-      throw new Error(response.statusText);
-    }
-    const blob = await response.blob();
-    const objectUrl = URL.createObjectURL(blob);
-    img.src = objectUrl;
-    img.dataset.fullSrc = objectUrl;
+    const loaded = await loadAttachmentBlob(attachmentPath, roomId);
+    img.src = loaded.objectUrl;
+    img.dataset.fullSrc = loaded.objectUrl;
   } catch {
     img.replaceWith(document.createTextNode("画像を読み込めませんでした。"));
   }
+}
+
+function appendLoadedAttachmentContent(card, descriptor, loaded) {
+  const type = String(loaded.mediaType || loaded.blob.type || "application/octet-stream").toLowerCase();
+  const media = document.createElement("div");
+  media.className = "message-attachment-media";
+  if (type.startsWith("audio/")) {
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.preload = "metadata";
+    audio.src = loaded.objectUrl;
+    media.appendChild(audio);
+  } else if (type.startsWith("video/")) {
+    const video = document.createElement("video");
+    video.controls = true;
+    video.preload = "metadata";
+    video.src = loaded.objectUrl;
+    media.appendChild(video);
+  } else if (type.startsWith("text/") || [
+    ".md", ".markdown", ".txt", ".py", ".json", ".html", ".htm", ".css",
+    ".js", ".ts", ".tsx", ".jsx", ".csv", ".xml", ".yaml", ".yml"
+  ].includes(attachmentExtension(descriptor.name))) {
+    const preview = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "本文を表示";
+    const pre = document.createElement("pre");
+    pre.textContent = "読み込み中…";
+    preview.append(summary, pre);
+    media.appendChild(preview);
+    loaded.blob.text().then((content) => {
+      if (pre.isConnected) pre.textContent = content;
+    }).catch(() => {
+      if (pre.isConnected) pre.textContent = "本文を表示できません。";
+    });
+  }
+  if (media.childElementCount) card.appendChild(media);
+  const actions = document.createElement("span");
+  actions.className = "message-attachment-actions";
+  const download = document.createElement("a");
+  download.href = loaded.objectUrl;
+  download.download = descriptor.name;
+  download.textContent = "保存";
+  download.setAttribute("aria-label", descriptor.name + "を保存");
+  actions.appendChild(download);
+  card.appendChild(actions);
+}
+
+function appendAttachmentFiles(item, attachments, roomId = state.roomId) {
+  for (const raw of attachments || []) {
+    const descriptor = attachmentDescriptor(raw);
+    if (!descriptor) continue;
+    const card = document.createElement("div");
+    card.className = "message-attachment";
+    const label = document.createElement("span");
+    label.className = "message-attachment-label";
+    label.textContent = descriptor.name;
+    card.appendChild(label);
+    if (attachmentIsImage(descriptor)) {
+      const img = document.createElement("img");
+      img.className = "message-image";
+      img.alt = descriptor.name;
+      img.addEventListener("click", () => openImageDialog(img.dataset.fullSrc || img.src));
+      card.appendChild(img);
+      if (roomId) loadAttachmentImage(img, descriptor.path, roomId);
+      item.appendChild(card);
+      continue;
+    }
+    const status = document.createElement("span");
+    status.className = "message-attachment-status";
+    const fetchButton = document.createElement("button");
+    fetchButton.type = "button";
+    fetchButton.className = "message-attachment-fetch";
+    fetchButton.textContent = "取得";
+    fetchButton.setAttribute("aria-label", descriptor.name + "を取得");
+    fetchButton.addEventListener("click", async () => {
+      if (fetchButton.disabled || !roomId) return;
+      fetchButton.disabled = true;
+      fetchButton.textContent = "取得中…";
+      try {
+        const loaded = await loadAttachmentBlob(descriptor.path, roomId);
+        if (!card.isConnected) {
+          URL.revokeObjectURL(loaded.objectUrl);
+          return;
+        }
+        status.remove();
+        fetchButton.remove();
+        card.dataset.attachmentObjectUrl = loaded.objectUrl;
+        appendLoadedAttachmentContent(card, descriptor, loaded);
+      } catch {
+        status.textContent = "この添付を取得できませんでした。";
+        if (!status.isConnected) card.insertBefore(status, fetchButton);
+        fetchButton.disabled = false;
+        fetchButton.textContent = "再取得";
+      }
+    });
+    card.appendChild(fetchButton);
+    item.appendChild(card);
+  }
+  return item;
 }
 
 async function uploadSelectedImage(file, roomId, options = {}) {
@@ -3871,7 +3990,7 @@ function renderMusicCard(text) {
   return card;
 }
 
-function renderMessageContent(item, text) {
+function renderMessageContent(item, text, imageDetails) {
   if (/^\s*(?:🛠️\s*)?#{1,6}\s*音楽推薦カード\s*$/m.test(String(text || ""))) {
     item.classList.add("music-message");
     item.appendChild(renderMusicCard(redactedPlainText(text)));
@@ -3879,7 +3998,17 @@ function renderMessageContent(item, text) {
   }
   const content = document.createElement("div");
   content.className = "message-markdown";
-  renderBasicMarkdown(content, String(text || ""));
+  renderBasicMarkdown(content, text);
+  for (const {label, description} of imageDetails) {
+    const details = document.createElement("details");
+    details.className = "chat-image-caption";
+    const summary = document.createElement("summary");
+    summary.textContent = label;
+    const body = document.createElement("p");
+    body.textContent = description;
+    details.append(summary, body);
+    content.appendChild(details);
+  }
   // マスクは書式化後のテキストだけに適用し、HTMLやリンク先へ置換しない。
   const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
   const nodes = [];
@@ -4069,15 +4198,16 @@ function appendMessage(role, text, metadata = {}) {
   if (role === "agent" && state.mode === "home") {
     appendThoughtDetails(item, metadata.thoughts);
   }
-  renderMessageContent(item, text);
-  if (role === "agent" && String(text || "").trim()) {
+  const {body, details} = splitChatImageDetails(text);
+  renderMessageContent(item, body, details);
+  if (role === "agent" && body.trim()) {
     const actions = document.createElement("div");
     actions.className = "message-actions";
     const speakButton = document.createElement("button");
     speakButton.className = "speak-button";
     speakButton.type = "button";
     speakButton.textContent = "再生";
-    speakButton.addEventListener("click", () => playMessageAudio(text, speakButton));
+    speakButton.addEventListener("click", () => playMessageAudio(body, speakButton));
     actions.appendChild(speakButton);
     const copyButton = document.createElement("button");
     copyButton.className = "speak-button copy-button";
@@ -4086,7 +4216,7 @@ function appendMessage(role, text, metadata = {}) {
     copyButton.addEventListener("click", async () => {
       copyButton.disabled = true;
       try {
-        await copyMessageText(redactedPlainText(text));
+        await copyMessageText(redactedPlainText(body));
         copyButton.textContent = "コピー済み";
       } catch {
         setSyncStatus("コピーできませんでした。本文を選択してコピーしてください。", "warn");
@@ -4134,16 +4264,8 @@ function appendHistoryMessage(message, regeneratable = false) {
   return item;
 }
 
-function appendAttachmentImages(item, attachments) {
-  for (const attachmentPath of attachments || []) {
-    const img = document.createElement("img");
-    img.className = "message-image";
-    img.alt = "添付画像";
-    img.addEventListener("click", () => openImageDialog(img.dataset.fullSrc || img.src));
-    item.appendChild(img);
-    loadAttachmentImage(img, attachmentPath);
-  }
-  return item;
+function appendAttachmentImages(item, attachments, roomId = state.roomId) {
+  return appendAttachmentFiles(item, attachments, roomId);
 }
 
 function openImageDialog(src) {
@@ -4154,13 +4276,21 @@ function openImageDialog(src) {
   els.imageDialog.showModal();
 }
 
+function revokeAttachmentUrls(container) {
+  for (const card of container.querySelectorAll("[data-attachment-object-url]")) {
+    URL.revokeObjectURL(card.dataset.attachmentObjectUrl);
+  }
+}
+
 function removeMessage(item) {
   if (item && item.parentElement) {
+    revokeAttachmentUrls(item);
     item.parentElement.removeChild(item);
   }
 }
 
 function clearMessages() {
+  revokeAttachmentUrls(els.messages);
   els.messages.replaceChildren();
 }
 
@@ -5556,7 +5686,7 @@ async function sendMessage(event) {
         timestamp: response.timestamp,
         model: response.model
       });
-      appendAttachmentImages(agentMessage, response.attachments || []);
+      appendAttachmentImages(agentMessage, response.attachments || [], roomId);
       showHistoryReloadNotice();
     }
     await refreshStatus().catch(() => {

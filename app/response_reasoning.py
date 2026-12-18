@@ -84,6 +84,8 @@ _ANTHROPIC_MANUAL_BUDGET_LIMITS = {
 }
 
 _GEMINI_EFFORTS_BY_MODEL = {
+    # Hydrogenのminimalは非対応。現行のChatGoogleGenerativeAIはxhighを受け取れない。
+    "gemini-4-hydrogen": ["low", "medium", "high"],
     "gemini-4-argon": ["low", "medium", "high"],
     "gemini-3.8-flash": ["low", "medium", "high"],
     "gemini-3.6-flash": ["minimal", "low", "medium", "high"],

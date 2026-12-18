@@ -19,6 +19,7 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping
 
@@ -49,11 +50,15 @@ _REGULAR_TAR_TYPES = {tarfile.REGTYPE, tarfile.AREGTYPE}
 class RuntimeArchiveError(ValueError):
     """runtime archiveを安全にstagingできない場合の例外。"""
 
+    safe_reason = "runtime archive validation failed"
+
 
 def _error(message: str) -> RuntimeArchiveError:
     """例外文を固定し、入力のpath・内容・秘密を含めない。"""
 
-    return RuntimeArchiveError(message)
+    error = RuntimeArchiveError(message)
+    error.safe_reason = message
+    return error
 
 
 def _is_lexists(path: Path) -> bool:
@@ -536,18 +541,25 @@ def extract_runtime_archive(
             raise _error("runtime staging temporary directory cannot be created") from None
 
         _write_archive(archive_path, temporary_root, inventory)
-        try:
-            validate_bound_runtime(release_manifest, temporary_root)
-        except Exception:
-            raise _error("runtime archive release/runtime binding mismatch") from None
-
-        _fsync_directory(temporary_root)
-        if _is_lexists(target):
-            raise _error("runtime staging destination already exists")
-        try:
-            os.replace(os.fspath(temporary_root), os.fspath(target))
-        except OSError:
-            raise _error("runtime staging destination cannot be committed") from None
+        # Windowsの共有違反時のみ短時間待つ。再試行でも内容と競合を再確認する。
+        delays = (0, 0.1, 0.3, 0.6)
+        for attempt, delay in enumerate(delays):
+            if delay:
+                time.sleep(delay)
+                _assert_no_reparse_ancestors(temporary_root)
+            try:
+                validate_bound_runtime(release_manifest, temporary_root)
+            except Exception:
+                raise _error("runtime archive release/runtime binding mismatch") from None
+            _fsync_directory(temporary_root)
+            if _is_lexists(target):
+                raise _error("runtime staging destination already exists")
+            try:
+                os.replace(os.fspath(temporary_root), os.fspath(target))
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == len(delays) - 1:
+                    raise _error("runtime staging destination cannot be committed") from None
         temporary_root = None
         _fsync_directory(parent)
         return Path(destination)

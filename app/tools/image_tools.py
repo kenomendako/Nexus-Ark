@@ -237,9 +237,11 @@ def _generate_with_gemini(
     room_name: str,
     api_key_name: str = "Unknown",
     reference_image_paths: Optional[List[str]] = None,
+    *, http_options: types.HttpOptions | None = None,
 ) -> str:
     """Gemini (google.genai) で画像を生成する"""
-    client = genai.Client(api_key=api_key)
+    client_options = {"http_options": http_options, "vertexai": False} if http_options is not None else {}
+    client = genai.Client(api_key=api_key, **client_options)
     reference_images = []
     
     try:

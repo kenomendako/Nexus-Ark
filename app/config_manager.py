@@ -15,6 +15,7 @@ import constants
 import file_lock_utils
 import requests
 from settings_backup_manager import create_layered_settings_backup
+from settings_snapshot import SettingsConflictError, assert_expected_value_hashes, read_settings_json
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,11 @@ DISCORD_BOT_ENABLED = False
 DISCORD_BOT_TOKEN = ""
 DISCORD_AUTHORIZED_USER_IDS = []
 DISCORD_BOT_LINKED_ROOM = None
+LINE_BOT_ENABLED = False
+LINE_CHANNEL_ACCESS_TOKEN = ""
+LINE_CHANNEL_SECRET = ""
+LINE_AUTHORIZED_USER_IDS = []
+LINE_BOT_LINKED_ROOM = None
 AVAILABLE_MODELS_GLOBAL = []
 DEFAULT_MODEL_GLOBAL = "gemini-3.1-flash-lite"
 NOTIFICATION_SERVICE_GLOBAL = "discord"
@@ -281,8 +287,16 @@ def tts_provider_display_from_key(value: Any) -> str:
 
 
 def get_tts_model_choices(provider: Any) -> List[str]:
-    """TTSモデルの選択肢を返す。OpenAI互換プロファイルの場合も共通のTTSモデルリストを返す。"""
-    return TTS_MODELS.get(tts_provider_key_from_display(provider), TTS_MODELS["gemini"])
+    """TTSモデルの選択肢を返す。Geminiはキャッシュ済み一覧を優先して既定候補と統合する。"""
+    provider_key = tts_provider_key_from_display(provider)
+    base = list(TTS_MODELS.get(provider_key, TTS_MODELS["gemini"]))
+    if provider_key == "gemini":
+        cached = CONFIG_GLOBAL.get("gemini_tts_models_cache")
+        if isinstance(cached, list) and cached:
+            valid = [str(m).strip() for m in cached if isinstance(m, str) and str(m).strip()]
+            if valid:
+                return list(dict.fromkeys([*valid, *base]))
+    return base
 
 
 def get_tts_voice_map(provider: Any) -> Dict[str, str]:
@@ -329,6 +343,16 @@ def save_tts_speakers_cache(provider: str, speakers_map: Dict[str, str]) -> bool
     CONFIG_GLOBAL["tts_speakers_cache"][provider_key] = config["tts_speakers_cache"][provider_key]
     
     return save_config_if_changed("tts_speakers_cache", CONFIG_GLOBAL["tts_speakers_cache"])
+
+
+def save_gemini_tts_models_cache(models: List[str]) -> bool:
+    """取得したGemini TTSモデル一覧のキャッシュをconfig.jsonとCONFIG_GLOBALに保存する。"""
+    cleaned = list(dict.fromkeys(str(m).strip() for m in (models or []) if isinstance(m, str) and str(m).strip()))
+    if not cleaned:
+        return False
+    CONFIG_GLOBAL["gemini_tts_models_cache"] = cleaned
+    save_config_if_changed("gemini_tts_models_cache", cleaned)
+    return True
 
 
 def get_tts_voice_choices(provider: Any) -> List[str]:
@@ -736,13 +760,17 @@ def _load_config_file_unlocked(file_path: str | None = None) -> dict:
     return {}
 
 
-def _write_config_file_unlocked(config_data: dict):
+def _write_config_file_unlocked(config_data: dict, *, raise_on_error: bool = False):
     """
     設定データを一時ファイルに書き込んでからリネームする、堅牢な保存処理。
     呼び出し元がconfigロックを保持している前提。
     """
     # ステップ1: まず現在の設定をバックアップ
     _create_config_backup(config_data)
+
+    if raise_on_error:
+        file_lock_utils._atomic_text_write(constants.CONFIG_FILE, json.dumps(config_data, indent=2, ensure_ascii=False), durable=True)
+        return
 
     # ステップ2: アトミックな書き込み処理
     temp_file_path = constants.CONFIG_FILE + ".tmp"
@@ -765,6 +793,8 @@ def _write_config_file_unlocked(config_data: dict):
                         os.remove(temp_file_path)
                     except OSError:
                         pass
+                if raise_on_error:
+                    raise
         except Exception as e:
             print(f"'{constants.CONFIG_FILE}' 保存エラー: {e}")
             if os.path.exists(temp_file_path):
@@ -772,6 +802,8 @@ def _write_config_file_unlocked(config_data: dict):
                     os.remove(temp_file_path)
                 except OSError:
                     pass
+            if raise_on_error:
+                raise
             return
 
 
@@ -808,7 +840,7 @@ def save_zhipu_models(models: list[str]) -> bool:
         return True
     return False
 
-def save_config_if_changed(key: str, value: Any) -> bool:
+def save_config_if_changed(key: str, value: Any, *, replace_owner_token: bool = False) -> bool:
     """
     現在の設定値と比較し、変更があった場合のみconfig.jsonに安全に保存する。
     変更があった場合は True を、変更がなかった場合は False を返す。
@@ -826,6 +858,10 @@ def save_config_if_changed(key: str, value: Any) -> bool:
         config = _load_config_file_unlocked()
 
         current_value = config.get(key)
+        # 通知・アトリエが保持する古い設定で再発行済みの所有者Tokenを復活させない。
+        if (key == "api_gateway_settings" and not replace_owner_token
+                and isinstance(current_value, dict) and "auth_token" in current_value):
+            value = {**value, "auth_token": current_value["auth_token"]}
         # print(f"[config_manager] save_config_if_changed: key={key}")  # DEBUG
         # print(f"[config_manager]   current_value: {current_value}")  # DEBUG
         # print(f"[config_manager]   new_value: {value}")  # DEBUG
@@ -838,6 +874,13 @@ def save_config_if_changed(key: str, value: Any) -> bool:
 
         # 変更があれば保存
         config[key] = value
+        if key == "api_gateway_settings":
+            # 再発行と同じロック内で認証に使うメモリ上の値も同期する。
+            _write_config_file_unlocked(config, raise_on_error=True)
+            if CONFIG_GLOBAL is None:
+                CONFIG_GLOBAL = {}
+            CONFIG_GLOBAL[key] = value
+            return True
         _write_config_file_unlocked(config)
         print(f"[config_manager]   -> Saved to file")  # DEBUG
     
@@ -848,7 +891,38 @@ def save_config_if_changed(key: str, value: Any) -> bool:
     
     return True
 
-def update_config_keys(updates: Dict[str, Any]) -> bool:
+def desktop_launch_mode(config: dict, override: str = "") -> str:
+    mode = override if override in ("desktop", "gradio") else config.get("desktop_ui_launch_mode")
+    return "gradio" if mode == "gradio" else "desktop"
+
+
+def gateway_launch_host(settings: dict, desktop: bool) -> str | None:
+    if desktop and not settings.get("enabled"):
+        return "127.0.0.1"
+    if settings.get("enabled") or os.getenv("NEXUS_ARK_API_ENABLED") == "1":
+        return os.getenv("NEXUS_ARK_API_HOST") or settings.get("host") or "0.0.0.0"
+    return None
+
+
+def prepare_desktop_gateway() -> None:
+    """保存済みの公開範囲は変えず、初回のみ所有者認証を準備する。"""
+    import secrets
+    from settings_snapshot import value_revision
+
+    cfg = read_settings_json(constants.CONFIG_FILE)
+    key = "api_gateway_settings"
+    gateway = dict(cfg.get(key) or {})
+    if not str(gateway.get("auth_token") or "").strip():
+        gateway["auth_token"] = secrets.token_urlsafe(32)
+    gateway["require_auth"] = True
+    if update_config_keys({key: gateway}, expected_value_hashes={key: value_revision(cfg, key)}) is False:
+        raise OSError("所有者認証を保存できませんでした。")
+
+
+def update_config_keys(
+    updates: Dict[str, Any],
+    expected_value_hashes: Dict[str, str] | None = None,
+) -> bool:
     """
     config.jsonを最新状態から読み直し、指定されたキーだけを差分更新する。
     複数端末で設定画面を開いている場合でも、未変更キーを古いUI値で巻き戻さないための保存API。
@@ -858,9 +932,15 @@ def update_config_keys(updates: Dict[str, Any]) -> bool:
     if not updates:
         return "no_change"
 
+    strict_cas = expected_value_hashes is not None
     applied_updates = {}
     with file_lock_utils.locked_file(constants.CONFIG_FILE, timeout=CONFIG_LOCK_TIMEOUT):
-        config = _load_config_file_unlocked()
+        if strict_cas:
+            # CAS経路は自己修復・初期化を行わず、同じconfigロック内で正本を読む。
+            config = read_settings_json(constants.CONFIG_FILE)
+            assert_expected_value_hashes(config, expected_value_hashes)
+        else:
+            config = _load_config_file_unlocked()
         changed = False
         for key, value in updates.items():
             if key == "last_api_key_name":
@@ -874,9 +954,18 @@ def update_config_keys(updates: Dict[str, Any]) -> bool:
             applied_updates[key] = value
 
         if not changed:
+            if strict_cas:
+                if CONFIG_GLOBAL is None: CONFIG_GLOBAL = {}
+                CONFIG_GLOBAL.update(applied_updates)
             return "no_change"
 
-        _write_config_file_unlocked(config)
+        if strict_cas:
+            _write_config_file_unlocked(config, raise_on_error=True)
+            if CONFIG_GLOBAL is None: CONFIG_GLOBAL = {}
+            CONFIG_GLOBAL.update(applied_updates)
+            return True
+        else:
+            _write_config_file_unlocked(config)
 
     if CONFIG_GLOBAL is None:
         CONFIG_GLOBAL = {}
@@ -884,7 +973,12 @@ def update_config_keys(updates: Dict[str, Any]) -> bool:
     return True
 
 
-def update_nested_config_keys(parent_key: str, updates: Dict[str, Any]) -> bool:
+def update_nested_config_keys(
+    parent_key: str,
+    updates: Dict[str, Any],
+    *,
+    expected_value_hashes: Dict[str, str] | None = None,
+) -> bool:
     """最新configのネスト辞書へ指定した子キーだけを差分保存する。"""
     global CONFIG_GLOBAL
 
@@ -893,7 +987,11 @@ def update_nested_config_keys(parent_key: str, updates: Dict[str, Any]) -> bool:
         return "no_change"
 
     with file_lock_utils.locked_file(constants.CONFIG_FILE, timeout=CONFIG_LOCK_TIMEOUT):
-        config = _load_config_file_unlocked()
+        if expected_value_hashes is None:
+            config = _load_config_file_unlocked()
+        else:
+            config = read_settings_json(constants.CONFIG_FILE)
+            assert_expected_value_hashes(config, expected_value_hashes)
         current = config.get(parent)
         merged = dict(current) if isinstance(current, dict) else {}
         merged.update(updates)
@@ -964,40 +1062,92 @@ def upsert_nested_config_list_item(
 
 
 # --- 公開APIキー管理関数 ---
-def add_or_update_gemini_key(key_name: str, key_value: str):
-    global GEMINI_API_KEYS
-    config = load_config_file()
-    if "gemini_api_keys" not in config or not isinstance(config.get("gemini_api_keys"), dict):
-        config["gemini_api_keys"] = {}
+def get_registered_gemini_key_names(config: dict) -> list[str]:
+    keys = config.get("gemini_api_keys")
+    if not isinstance(keys, dict):
+        return []
+    return [name for name, value in keys.items()
+            if isinstance(value, str) and value.strip() and not value.startswith("YOUR_API_KEY")]
 
-    existing_keys = config["gemini_api_keys"]
-    if len(existing_keys) == 1 and "your_key_name" in existing_keys:
-        del existing_keys["your_key_name"]
 
-    config["gemini_api_keys"][key_name] = key_value
-    _save_config_file(config)
-    GEMINI_API_KEYS = config["gemini_api_keys"]
+def add_or_update_gemini_key(key_name: str, key_value: str, *, replace: bool | None = None) -> list[str]:
+    """旧画面と独自UIで共通の保存。独自UIは追加と差し替えを明示する。"""
+    global GEMINI_API_KEYS, CONFIG_GLOBAL, initial_api_key_name_global
+    with file_lock_utils.locked_file(constants.CONFIG_FILE, timeout=CONFIG_LOCK_TIMEOUT):
+        try:
+            config = read_settings_json(constants.CONFIG_FILE)
+        except FileNotFoundError:
+            config = {}
+        registered = get_registered_gemini_key_names(config)
+        exists = key_name in registered
+        if replace is not None and replace != exists:
+            raise SettingsConflictError("キーの登録状態が変わりました。")
+        keys = config.get("gemini_api_keys")
+        if not isinstance(keys, dict):
+            keys = {}
+        if keys == {"your_key_name": "YOUR_API_KEY_HERE"}:
+            keys = {}
+        keys[key_name] = key_value
+        config["gemini_api_keys"] = keys
+        if not registered:
+            config["last_api_key_name"] = key_name
+        _write_config_file_unlocked(config, raise_on_error=True)
+        GEMINI_API_KEYS = keys
+        if CONFIG_GLOBAL is None:
+            CONFIG_GLOBAL = {}
+        CONFIG_GLOBAL["gemini_api_keys"] = keys
+        if not registered:
+            CONFIG_GLOBAL["last_api_key_name"] = key_name
+            initial_api_key_name_global = key_name
+        return get_registered_gemini_key_names(config)
 
-def delete_gemini_key(key_name: str):
-    global GEMINI_API_KEYS
-    config = load_config_file()
-    if "gemini_api_keys" in config and isinstance(config.get("gemini_api_keys"), dict) and key_name in config["gemini_api_keys"]:
-        del config["gemini_api_keys"][key_name]
 
-        if not config["gemini_api_keys"]:
+def set_gemini_key_paid(key_name: str, paid: bool) -> dict:
+    """個別キーの有料指定だけを正本と稼働中の設定へ反映する。"""
+    with file_lock_utils.locked_file(constants.CONFIG_FILE, timeout=CONFIG_LOCK_TIMEOUT):
+        config = read_settings_json(constants.CONFIG_FILE)
+        if key_name not in get_registered_gemini_key_names(config):
+            raise SettingsConflictError("キーの登録状態が変わりました。")
+        names = config.get("paid_api_key_names")
+        names = names if isinstance(names, list) else []
+        updated = [name for name in names if name != key_name]
+        if paid:
+            updated = names if key_name in names else [*names, key_name]
+        if updated != names:
+            config["paid_api_key_names"] = updated
+            _write_config_file_unlocked(config, raise_on_error=True)
+        CONFIG_GLOBAL["paid_api_key_names"] = updated
+        return config
+
+
+def delete_gemini_key(key_name: str, *, check=None):
+    global GEMINI_API_KEYS, initial_api_key_name_global, _CURRENT_STARTING_KEY_NAME
+    with file_lock_utils.locked_file(constants.CONFIG_FILE, timeout=CONFIG_LOCK_TIMEOUT):
+        config = read_settings_json(constants.CONFIG_FILE) if check else _load_config_file_unlocked()
+        if check is not None:
+            check(config)
+        keys = config.get("gemini_api_keys")
+        if not isinstance(keys, dict) or key_name not in keys:
+            return
+        del keys[key_name]
+        if not keys:
             config["gemini_api_keys"] = {"your_key_name": "YOUR_API_KEY_HERE"}
 
-        # paid_api_key_names が存在すれば、削除する
-        if "paid_api_key_names" in config and key_name in config["paid_api_key_names"]:
-            try:
-                config["paid_api_key_names"].remove(key_name)
-            except ValueError:
-                pass
-
+        paid = config.get("paid_api_key_names")
+        if isinstance(paid, list) and key_name in paid:
+            paid.remove(key_name)
         if config.get("last_api_key_name") == key_name:
             config["last_api_key_name"] = None
-        _save_config_file(config)
-        GEMINI_API_KEYS = config.get("gemini_api_keys", {})
+        _write_config_file_unlocked(config, raise_on_error=True)
+        GEMINI_API_KEYS = config["gemini_api_keys"]
+        if _CURRENT_STARTING_KEY_NAME == key_name:
+            _CURRENT_STARTING_KEY_NAME = None
+        if initial_api_key_name_global == key_name:
+            initial_api_key_name_global = next(iter(GEMINI_API_KEYS))
+        for field in ("gemini_api_keys", "last_api_key_name", "paid_api_key_names"):
+            if field in config:
+                CONFIG_GLOBAL[field] = config[field]
+
 
 def update_pushover_config(user_key: str, app_token: str, preserve_blank: bool = False):
     config = load_config_file()
@@ -1205,7 +1355,7 @@ def _hydrate_model_reasoning_metadata_registry(profiles: Any) -> None:
 
 
 # --- モデルリスト取得（API経由） ---
-def fetch_models_from_api(base_url: str, api_key: str = "", free_only: bool = False) -> list[str]:
+def fetch_models_from_api(base_url: str, api_key: str = "", free_only: bool = False, *, catalog_only: bool = False) -> list[str]:
     """
     OpenAI互換API (/v1/models) からモデルリストを取得する。
     Groq, Ollama, OpenRouter など全てに対応。
@@ -1228,7 +1378,12 @@ def fetch_models_from_api(base_url: str, api_key: str = "", free_only: bool = Fa
         headers["Authorization"] = f"Bearer {api_key}"
     
     try:
-        response = requests.get(models_url, headers=headers, timeout=30)
+        if catalog_only:
+            response = requests.get(models_url, headers=headers, timeout=25, allow_redirects=False)
+            if response.status_code != 200:
+                return []
+        else:
+            response = requests.get(models_url, headers=headers, timeout=30)
         # エラー詳細確認のため、raise_for_statusの前に内容をチェック
         if response.status_code != 200:
             print(f"[config_manager] モデルリスト取得失敗: Status={response.status_code}, Body={response.text}")
@@ -1245,12 +1400,13 @@ def fetch_models_from_api(base_url: str, api_key: str = "", free_only: bool = Fa
             model_id = model_info.get("id", "")
             if model_id:
                 models.append(model_id)
-                model_metadata = _reasoning_metadata_from_model_info(model_info)
-                # metadataの無い応答も負のcacheとして記録し、以前の取得で
-                # 推論対応だった値を再利用し続けない。
-                reasoning_metadata[model_id] = model_metadata or {"reasoning": {}}
+                if not catalog_only:
+                    model_metadata = _reasoning_metadata_from_model_info(model_info)
+                    # metadataの無い応答も負のcacheとして記録する。
+                    reasoning_metadata[model_id] = model_metadata or {"reasoning": {}}
 
-        _cache_model_reasoning_metadata(base_url, reasoning_metadata)
+        if not catalog_only:
+            _cache_model_reasoning_metadata(base_url, reasoning_metadata)
         
         if free_only:
             if "openrouter.ai" in base_url.lower():
@@ -1259,64 +1415,110 @@ def fetch_models_from_api(base_url: str, api_key: str = "", free_only: bool = Fa
         
         return sorted(models)
     except Exception as e:
-        print(f"[config_manager] モデルリスト取得エラー: {e}")
+        if not catalog_only:
+            print(f"[config_manager] モデルリスト取得エラー: {e}")
         return []
 
 
-def fetch_gemini_models(api_key: str, free_only: bool = False, exclude_special: bool = False) -> list[str]:
-    """Gemini API から利用可能なモデルリストを取得する"""
+def _fetch_model_catalog_pages(url, headers, limit_name, rows_name, cursor_name, cursor_param):
+    """認証ヘッダーを固定し、同一エンドポイントの一覧ページを短い期限内で読む。"""
+    import requests
+    from time import monotonic
+
+    params = {limit_name: 1000}
+    deadline = monotonic() + 25
+    rows, cursors = [], set()
+    while (remaining := deadline - monotonic()) > 0:
+        response = requests.get(url, headers=headers, params=params, timeout=remaining, allow_redirects=False)
+        if response.status_code != 200:
+            return []
+        page = response.json()
+        entries = page.get(rows_name)
+        if not isinstance(entries, list):
+            return []
+        rows.extend(entries)
+        cursor = page.get(cursor_name)
+        if rows_name == "data" and page.get("has_more") is not True:
+            return rows
+        if not cursor and rows_name == "models":
+            return rows
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            return []
+        cursors.add(cursor)
+        params[cursor_param] = cursor
+    return []
+
+
+def fetch_gemini_models(api_key: str, free_only: bool = False, exclude_special: bool = False, *,
+                        catalog_only: bool = False, embedding_only: bool = False) -> list[str]:
+    """Gemini API から利用可能なモデルリストを取得する。"""
     import requests
     if not api_key:
         return []
-    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
     try:
-        response = requests.get(url, timeout=30)
-        response.raise_for_status()
-        data = response.json()
+        if catalog_only:
+            entries = _fetch_model_catalog_pages(url, {"x-goog-api-key": api_key}, "pageSize", "models",
+                                                 "nextPageToken", "pageToken")
+        else:
+            response = requests.get(f"{url}?key={api_key}", timeout=30)
+            response.raise_for_status()
+            entries = response.json().get("models", [])
         models = []
-        for m in data.get("models", []):
-            name = m.get("name", "")
-            if name.startswith("models/"):
-                model_id = name.replace("models/", "")
-                # 有効なモデルのみ抽出 (gemini, learnlm, gemma など)
-                if any(kw in model_id.lower() for kw in ["gemini", "learnlm", "gemma"]):
-                    # [2026-06-23] 廃止済みだが models.list にまだ列挙されるモデルを除外
-                    # （一覧には出るが generateContent すると 404 になるもの）。
-                    if model_id in getattr(constants, "DEPRECATED_GEMINI_MODELS", set()):
-                        continue
-                    # [2026-04-28] 特殊用途モデル（embedding, tts, computer, image, customtools, robotics）の除外オプション
-                    if exclude_special:
-                        if is_image_generation_model(model_id) or any(
-                            kw in model_id.lower()
-                            for kw in ["embedding", "tts", "computer", "customtools", "robotics"]
-                        ):
-                            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name", "")
+            if not isinstance(name, str) or not name.startswith("models/"):
+                continue
+            model_id = name.removeprefix("models/")
+            lowered = model_id.lower()
+            if model_id in getattr(constants, "DEPRECATED_GEMINI_MODELS", set()):
+                continue
+            if embedding_only:
+                if "embedContent" in (item.get("supportedGenerationMethods") or []):
                     models.append(model_id)
+                continue
+            if not any(kw in lowered for kw in ("gemini", "learnlm", "gemma")):
+                continue
+            if exclude_special and (is_image_generation_model(model_id) or any(
+                    kw in lowered for kw in ("embedding", "tts", "computer", "customtools", "robotics"))):
+                continue
+            if catalog_only and "generateContent" not in (item.get("supportedGenerationMethods") or []):
+                continue
+            models.append(model_id)
         return sorted(models)
     except Exception as e:
-        print(f"[config_manager] Gemini モデルリスト取得エラー: {e}")
+        if not catalog_only:
+            print(f"[config_manager] Gemini モデルリスト取得エラー: {e}")
         return []
 
 
-def fetch_anthropic_models(api_key: str) -> list[str]:
-    """Anthropic API から利用可能なモデルリストを取得する"""
+def fetch_gemini_tts_models(api_key: str, *, catalog_only: bool = True) -> list[str]:
+    """Gemini API から利用可能なTTSモデル一覧を取得し、新しい世代を先頭にして返す。"""
+    all_models = fetch_gemini_models(api_key, exclude_special=False, catalog_only=catalog_only)
+    tts_models = [model_id for model_id in all_models if "tts" in model_id.lower()]
+    return sorted(dict.fromkeys(tts_models), reverse=True)
+
+
+def fetch_anthropic_models(api_key: str, *, catalog_only: bool = False) -> list[str]:
+    """Anthropic API から利用可能なモデルリストを取得する。"""
     import requests
     if not api_key:
         return []
     url = "https://api.anthropic.com/v1/models"
-    headers = {
-        "x-api-key": api_key,
-        "anthropic-version": "2023-06-01"
-    }
+    headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
     try:
-        response = requests.get(url, headers=headers, timeout=30)
-        response.raise_for_status()
-        data = response.json()
-        # Anthropic のレスポンス形式: {"data": [{"type": "model", "id": "...", "display_name": "..."}, ...]}
-        models = [m.get("id") for m in data.get("data", []) if m.get("id")]
-        return sorted(models)
+        if catalog_only:
+            entries = _fetch_model_catalog_pages(url, headers, "limit", "data", "last_id", "after_id")
+        else:
+            response = requests.get(url, headers=headers, timeout=30)
+            response.raise_for_status()
+            entries = response.json().get("data", [])
+        return sorted(item["id"] for item in entries if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"])
     except Exception as e:
-        print(f"[config_manager] Anthropic モデルリスト取得エラー: {e}")
+        if not catalog_only:
+            print(f"[config_manager] Anthropic モデルリスト取得エラー: {e}")
         return []
 
 
@@ -1538,7 +1740,6 @@ def load_config():
     global ZHIPU_API_KEY, GROQ_API_KEY, MOONSHOT_API_KEY, LOCAL_MODEL_PATH
     global ANTHROPIC_API_KEY, CLAUDE_SUBSCRIPTION_OAUTH_TOKEN, NIM_API_KEY, XAI_API_KEY
     global DISCORD_BOT_ENABLED, DISCORD_BOT_TOKEN, DISCORD_AUTHORIZED_USER_IDS, DISCORD_BOT_LINKED_ROOM
-    global LINE_BOT_ENABLED, LINE_CHANNEL_ACCESS_TOKEN, LINE_CHANNEL_SECRET, LINE_AUTHORIZED_USER_IDS, LINE_BOT_LINKED_ROOM
 
 
     # [2026-02-11 FIX] APIキーの枯渇状態の読み込みは、GEMINI_KEY_STATESの初期化後に行う
@@ -1815,6 +2016,7 @@ def load_config():
         "line_channel_secret": "",
         "line_authorized_user_ids": [],
         "line_bot_linked_room": None,
+        "desktop_ui_launch_mode": "desktop",
         "line_bot_port": 7862,
         "api_gateway_settings": {
             "enabled": False,
@@ -2115,11 +2317,7 @@ def load_config():
     DISCORD_AUTHORIZED_USER_IDS = discord_settings.get("authorized_user_ids", [])
     DISCORD_BOT_LINKED_ROOM = discord_settings.get("linked_room", None)
     
-    LINE_BOT_ENABLED = config.get("line_bot_enabled", False)
-    LINE_CHANNEL_ACCESS_TOKEN = config.get("line_channel_access_token", "")
-    LINE_CHANNEL_SECRET = config.get("line_channel_secret", "")
-    LINE_AUTHORIZED_USER_IDS = config.get("line_authorized_user_ids", [])
-    LINE_BOT_LINKED_ROOM = config.get("line_bot_linked_room", None)
+    sync_line_bot_settings(config)
     
     # OpenAI互換プロバイダーのデフォルト設定を生成・補完
     AVAILABLE_MODELS_GLOBAL = config.get("available_models", [])
@@ -2194,12 +2392,25 @@ def reset_models_to_default() -> List[str]:
     return default_models
 
 
+MEMORY_CONTEXT_DEFAULTS = {
+    "send_notepad": True,
+    "send_core_memory": True,
+    "enable_auto_retrieval": False,
+    "include_knowledge_in_auto_retrieval": False,
+    "api_history_limit": constants.DEFAULT_API_HISTORY_LIMIT_OPTION,
+    "auto_summary_enabled": False,
+    "auto_summary_threshold": constants.AUTO_SUMMARY_DEFAULT_THRESHOLD,
+    "episode_memory_lookback_days": constants.DEFAULT_EPISODIC_MEMORY_DAYS,
+}
+
+
 def get_effective_settings(room_name: str, **kwargs) -> dict:
     """
     ルームのファイル設定と、UIからのリアルタイムな設定（kwargs）をマージして、
     最終的に適用される設定値を返す。
     """
     effective_settings = {
+        **MEMORY_CONTEXT_DEFAULTS,
         "model_name": DEFAULT_MODEL_GLOBAL,
         "voice_id": "iapetus",
         "voice_style_prompt": "",
@@ -2208,11 +2419,8 @@ def get_effective_settings(room_name: str, **kwargs) -> dict:
         "tts_voice": "iapetus",
         "tts_response_format": "wav",
         "add_timestamp": True, "send_thoughts": False,
-        "send_notepad": True, "use_common_prompt": True,
-        "send_core_memory": True,
+        "use_common_prompt": True,
         "enable_scenery_system": False, 
-        "enable_auto_retrieval": False,
-        "include_knowledge_in_auto_retrieval": False,
         "send_scenery": True,
         "scenery_send_mode": "変更時のみ",  # 情景画像送信タイミング: 「変更時のみ」or「毎ターン」
         "send_current_time": True,
@@ -2225,10 +2433,7 @@ def get_effective_settings(room_name: str, **kwargs) -> dict:
         "safety_block_threshold_hate_speech": "BLOCK_ONLY_HIGH",
         "safety_block_threshold_sexually_explicit": "BLOCK_ONLY_HIGH",
         "safety_block_threshold_dangerous_content": "BLOCK_ONLY_HIGH",
-        "api_history_limit": constants.DEFAULT_API_HISTORY_LIMIT_OPTION,
         # 自動会話要約
-        "auto_summary_enabled": False,
-        "auto_summary_threshold": constants.AUTO_SUMMARY_DEFAULT_THRESHOLD,
         "sleep_consolidation": {
             "update_episodic_memory": True,
             "update_memory_index": True,
@@ -2355,6 +2560,8 @@ def get_effective_settings(room_name: str, **kwargs) -> dict:
         # [Dynamic Injection] ルーム個別設定の場合も、APIキーはグローバル設定の最新値を注入する
         # これにより、ルーム設定保存後にAPIキーが変更された場合でも認証エラーを防ぐ
         if room_openai_settings:
+            room_openai_settings = resolve_room_openai_profile(room_openai_settings, get_openai_settings_list())
+            effective_settings["openai_settings"] = room_openai_settings
             provider_name = room_openai_settings.get("name")
             if provider_name == "Zhipu AI":
                 global_key = CONFIG_GLOBAL.get("zhipu_api_key")
@@ -2365,9 +2572,8 @@ def get_effective_settings(room_name: str, **kwargs) -> dict:
                 if global_key:
                     room_openai_settings["api_key"] = global_key
         
-        if room_openai_settings and room_openai_settings.get("model"):
-            # ルーム個別のOpenAI設定でモデルが指定されている場合
-            effective_settings["model_name"] = room_openai_settings["model"]
+        if room_openai_settings and (room_model := room_openai_settings.get("model") or room_openai_settings.get("default_model")):
+            effective_settings["model_name"] = room_model
         else:
             # フォールバック: グローバルなアクティブプロファイルのデフォルトモデル
             openai_setting = get_active_openai_setting()
@@ -2880,36 +3086,61 @@ def save_openai_settings_list(settings_list: List[Dict]):
     if isinstance(settings_list, list):
         save_config_if_changed("openai_provider_settings", settings_list)
 
-def add_or_update_openai_profile(profile_data: Dict):
-    """
-    OpenAI互換プロファイルを新規追加、または既存のものを上書き更新する。
-    profile_dataには少なくとも 'name', 'base_url', 'api_key' が必要。
-    """
+def add_or_update_openai_profile(profile_data: Dict, *, expected_value_hashes=None):
+    """共有プロファイルを最新の設定上で一件だけ追加・差分更新する。"""
     if "name" not in profile_data:
         return False
-        
-    settings = get_openai_settings_list()
-    updated = False
-    
-    for i, s in enumerate(settings):
-        if s.get("name") == profile_data["name"]:
-            # 既存の設定を上書き（available_models等は保持しつつ更新）
-            merged = s.copy()
-            merged.update(profile_data)
-            settings[i] = merged
-            updated = True
-            break
-            
-    if not updated:
-        # 新規プロファイルとして追加
-        if "available_models" not in profile_data:
-            profile_data["available_models"] = []
-        if "default_model" not in profile_data:
-            profile_data["default_model"] = ""
-        settings.append(profile_data)
-        
-    save_openai_settings_list(settings)
+    field = "openai_provider_settings"
+    with file_lock_utils.locked_file(constants.CONFIG_FILE, timeout=CONFIG_LOCK_TIMEOUT):
+        config = (read_settings_json(constants.CONFIG_FILE) if expected_value_hashes is not None
+                  else _load_config_file_unlocked())
+        if expected_value_hashes is not None:
+            assert_expected_value_hashes(config, expected_value_hashes)
+        profiles = list(config.get(field) or [])
+        for index, profile in enumerate(profiles):
+            if profile.get("name") == profile_data["name"]:
+                profiles[index] = {**profile, **profile_data}
+                break
+        else:
+            profiles.append({"available_models": [], "default_model": "", **profile_data})
+        update_config_keys({field: profiles}, expected_value_hashes=expected_value_hashes)
     return True
+
+
+def save_anthropic_api_key(value: str, *, expected_value_hashes=None):
+    """共通キーの正本と会話で読む稼働中の値を更新する。"""
+    global ANTHROPIC_API_KEY
+    with file_lock_utils.locked_file(constants.CONFIG_FILE, timeout=CONFIG_LOCK_TIMEOUT):
+        result = update_config_keys({"anthropic_api_key": value}, expected_value_hashes=expected_value_hashes)
+        ANTHROPIC_API_KEY = value
+        return result
+
+
+def room_openai_profile_name(settings: dict) -> str:
+    for key in ("shared_profile", "profile", "profile_name", "name"):
+        name = str(settings.get(key) or "").strip()
+        if name:
+            return name
+    return ""
+
+
+def room_openai_profile_patch(name: str) -> dict:
+    """登録先への参照だけを保存し、切替前の直接指定と旧名を同時に消す。"""
+    return {"shared_profile": name, "profile": name, "profile_name": name, "name": name,
+            "base_url": "", "api_key": ""}
+
+
+def resolve_room_openai_profile(settings: dict, profiles: list) -> dict:
+    """直接指定したURLを優先し、ルームのプロファイル参照は共有設定から解決する。"""
+    reference = room_openai_profile_name(settings)
+    if not reference or str(settings.get("base_url") or "").strip():
+        return settings
+    profile = next((row for row in profiles if isinstance(row, dict) and row.get("name") == reference), None)
+    if not profile or not str(profile.get("base_url") or "").strip():
+        raise ValueError("ルームが参照しているOpenAI互換接続先を確認できません。")
+    return {**profile, **{key: value for key, value in settings.items() if key not in {"base_url", "api_key"}},
+            "name": reference}
+
 
 def save_openai_provider_setting(name: str, base_url: str, api_key: str, available_models: list = None, default_model: str = "", tool_use_enabled: bool = True):
     """
@@ -2983,13 +3214,14 @@ def is_tool_use_enabled(room_name: str = None) -> bool:
     【ツール不使用モード】
     現在のプロバイダ設定でツール使用が有効かどうかを返す。
     room_nameが指定された場合、ルーム個別の設定を優先する。
-    - Googleプロバイダ: 常にTrue
+    - Googleプロバイダ: ルーム個別の明示的な無効指定を尊重する（既定はTrue）
     - OpenAI互換プロバイダ: ルーム個別またはプロファイルの`tool_use_enabled`設定に従う（デフォルトTrue）
     """
     active_provider = get_active_provider(room_name)
     
     if active_provider == "google":
-        # Geminiは常にツール使用可能
+        if room_name:
+            return get_effective_settings(room_name).get("tool_use_enabled") is not False
         return True
 
     if active_provider == "claude_subscription":
@@ -3072,7 +3304,29 @@ def _migrate_legacy_embedding_default(settings: Dict[str, Any]) -> bool:
         return True
     return False
 
-def get_internal_model_settings() -> Dict[str, Any]:
+
+def get_decision_model() -> str:
+    """タッチと検索に共通の判定専用モデル。未設定・未知の値は送信しない。"""
+    from agent.decision_client import MODEL_IDS
+    model = get_internal_model_settings().get("decision_model")
+    return model if model in MODEL_IDS else ""
+
+
+def get_registered_decision_key() -> str | None:
+    """内部処理用の共通キーを選ぶ。複数登録で選択が曖昧なら送信しない。"""
+    cfg = CONFIG_GLOBAL
+    keys = cfg.get("gemini_api_keys")
+    if not isinstance(keys, dict):
+        return None
+    usable = {name: key.strip() for name, key in keys.items()
+              if isinstance(key, str) and key.strip() and not key.strip().startswith("YOUR_API_KEY")}
+    selected = cfg.get("last_api_key_name")
+    if isinstance(selected, str) and selected in usable:
+        return usable[selected]
+    return next(iter(usable.values())) if len(usable) == 1 else None
+
+
+def get_internal_model_settings(*, config: dict | None = None) -> Dict[str, Any]:
     """
     内部処理モデルの設定を取得する。
     設定がない場合はデフォルト値を返す。
@@ -3096,12 +3350,16 @@ def get_internal_model_settings() -> Dict[str, Any]:
         # エンベディング設定
         "embedding_provider": "google",
         "embedding_model": constants.EMBEDDING_MODEL,
+
+        # 記憶検索とタッチの選択判断。通常の内部処理ルーティングからは呼ばない。
+        "decision_model": "",
         
         # フォールバック設定
         "fallback_enabled": True,
     }
     
-    user_settings = CONFIG_GLOBAL.get("internal_model_settings", {})
+    source = CONFIG_GLOBAL if config is None else config
+    user_settings = source.get("internal_model_settings", {})
     
     # デフォルト値とマージ（ユーザー設定を優先）
     merged = default_settings.copy()
@@ -3152,7 +3410,7 @@ def reset_internal_model_settings() -> Dict[str, Any]:
     return default_settings
 
 
-def get_effective_internal_model(role: str) -> Tuple[str, str, str]:
+def get_effective_internal_model(role: str, *, config: dict | None = None) -> Tuple[str, str, str]:
     """
     指定されたロールに応じた内部処理モデルのプロバイダ名、モデル名、およびプロファイル名を取得する。
     
@@ -3162,7 +3420,8 @@ def get_effective_internal_model(role: str) -> Tuple[str, str, str]:
     Returns:
         (provider_cat, model_name, profile_name) のタプル
     """
-    settings = get_internal_model_settings()
+    source = CONFIG_GLOBAL if config is None else config
+    settings = get_internal_model_settings() if config is None else get_internal_model_settings(config=config)
     
     # ロールごとのキーマッピング
     cat_key_map = {
@@ -3203,7 +3462,7 @@ def get_effective_internal_model(role: str) -> Tuple[str, str, str]:
             for key in ("supervisor_provider_cat", "supervisor_model", "supervisor_openai_profile", "supervisor_provider")
         )
         if not has_explicit_supervisor:
-            return get_effective_internal_model("processing")
+            return get_effective_internal_model("processing", config=config)
     
     provider_cat = settings.get(cat_key)
     if not provider_cat:
@@ -3236,7 +3495,7 @@ def get_effective_internal_model(role: str) -> Tuple[str, str, str]:
         # [SEALED] Claude SDK経路は封印中。委任モデルでは google へ降格する。ADR: docs/decisions/010_claude_sdk_path_sealed_not_deleted.md
         provider_cat = "google"
 
-    profile_name = settings.get(profile_key, CONFIG_GLOBAL.get("active_openai_profile", "OpenRouter"))
+    profile_name = settings.get(profile_key, source.get("active_openai_profile", "OpenRouter"))
     model_name = settings.get(model_key, constants.INTERNAL_PROCESSING_MODEL)
     
     return (provider_cat, model_name, profile_name)
@@ -3532,7 +3791,7 @@ def is_key_exhausted(key_name: str, model_name: str = None) -> bool:
         
     return True
 
-def mark_key_as_exhausted(key_name: str, model_name: str = None, limit_type: str = "RPM"):
+def mark_key_as_exhausted(key_name: str, model_name: str = None, limit_type: str = "RPM", *, quiet: bool = False):
     """キー（および特定のモデル）を枯渇状態としてマークし、制限の種類を記録する。"""
     key_name = _clean_api_key_name(key_name)
     if not key_name: return
@@ -3542,13 +3801,15 @@ def mark_key_as_exhausted(key_name: str, model_name: str = None, limit_type: str
     if isinstance(CONFIG_GLOBAL, dict):
         paid_keys = set(CONFIG_GLOBAL.get("paid_api_key_names", []))
     if key_name in paid_keys:
-        print(f"--- [API Key Rotation] Key '{key_name}' is PAID - skipping exhaustion mark (backoff only) ---")
+        if not quiet:
+            print(f"--- [API Key Rotation] Key '{key_name}' is PAID - skipping exhaustion mark (backoff only) ---")
         return
     
     # [2026-04-29] 画像生成モデルの場合、無料キーは常に失敗するため、枯渇マークをスキップする
     # (他機能への影響を防ぐため)
     if is_image_generation_model(model_name):
-        print(f"--- [API Key Rotation] Key '{key_name}' failed for image model, skipping exhaustion mark for FREE key ---")
+        if not quiet:
+            print(f"--- [API Key Rotation] Key '{key_name}' failed for image model, skipping exhaustion mark for FREE key ---")
         return
     
     state_key = f"{key_name}@{model_name}" if model_name else key_name
@@ -3571,6 +3832,8 @@ def mark_key_as_exhausted(key_name: str, model_name: str = None, limit_type: str
         }
         return states
     _update_gemini_key_states(mark_exhausted_state)
+    if quiet:
+        return
     
     if limit_type == "RPD":
         print(f"--- [API Key Rotation] Key '{state_key}' marked as EXHAUSTED (RPD Limit: until {reset_time.strftime('%Y-%m-%d %H:%M:%S')} UTC) ---")
@@ -3582,7 +3845,8 @@ def clear_exhausted_keys():
     _update_gemini_key_states(lambda states: states.clear() or states)
     print("--- [API Key Rotation] All exhausted states cleared ---")
 
-def get_next_available_gemini_key(current_exhausted_key: str = None, excluded_keys: set = None, model_name: str = None) -> Optional[str]:
+def get_next_available_gemini_key(current_exhausted_key: str = None, excluded_keys: set = None,
+                                  model_name: str = None, *, allow_rescue: bool = True) -> Optional[str]:
     """
     有効なキーの中から、枯渇していないものを探して返す。
     探索順序（コストと安定性のバランス）:
@@ -3631,6 +3895,9 @@ def get_next_available_gemini_key(current_exhausted_key: str = None, excluded_ke
         if not is_key_exhausted(k, model_name):
             return k
             
+    if not allow_rescue:
+        return None
+
     # --- フェーズ2: 救済ロジック (Rescue Strategy) ---
     # 全ての未試行キーが枯渇しているか、全てのキーを試し終えた場合
     print(f"--- [API Key Rotation] All candidates for model '{model_name}' are exhausted or tried. Attempting rescue... ---")
@@ -3979,6 +4246,20 @@ def save_discord_bot_settings(enabled: bool = None, token: str = None, authorize
     _save_config_file(CONFIG_GLOBAL)
     load_config()
     
+def sync_line_bot_settings(config: dict) -> None:
+    """全体の設定を再読込せず、LINE Botのランタイム設定を最新にする。"""
+    global LINE_BOT_ENABLED, LINE_CHANNEL_ACCESS_TOKEN, LINE_CHANNEL_SECRET
+    global LINE_AUTHORIZED_USER_IDS, LINE_BOT_LINKED_ROOM
+    LINE_BOT_ENABLED = config.get("line_bot_enabled", False)
+    LINE_CHANNEL_ACCESS_TOKEN = config.get("line_channel_access_token", "")
+    LINE_CHANNEL_SECRET = config.get("line_channel_secret", "")
+    auth_ids = config.get("line_authorized_user_ids", [])
+    if isinstance(auth_ids, str):
+        auth_ids = [item.strip() for item in auth_ids.split(",") if item.strip()]
+    LINE_AUTHORIZED_USER_IDS = auth_ids if isinstance(auth_ids, list) else []
+    LINE_BOT_LINKED_ROOM = config.get("line_bot_linked_room") or None
+
+
 def save_line_bot_settings(enabled: bool = None, token: str = None, secret: str = None, authorized_user_ids: List[str] = None, linked_room: str = None):
     """LINE Botの設定を保存する"""
     global CONFIG_GLOBAL
@@ -4034,7 +4315,9 @@ def save_api_gateway_settings(
     if auto_start_tailscale_serve is not None:
         settings["auto_start_tailscale_serve"] = bool(auto_start_tailscale_serve)
 
-    return bool(save_config_if_changed("api_gateway_settings", settings))
+    return bool(save_config_if_changed(
+        "api_gateway_settings", settings, replace_owner_token=auth_token is not None
+    ))
 
 
 def save_atelier_serve_settings(
@@ -4045,6 +4328,8 @@ def save_atelier_serve_settings(
     auto_start_tailscale_serve: bool = None,
     api_integration_enabled: bool = None,
     api_origin: str = None,
+    *,
+    expected_revision: str | None = None,
 ) -> bool:
     """アトリエ静的配信サーバの設定を保存する。"""
     settings = {
@@ -4056,7 +4341,8 @@ def save_atelier_serve_settings(
         "api_integration_enabled": False,
         "api_origin": "",
     }
-    settings.update(CONFIG_GLOBAL.get("atelier_serve_settings", {}) or {})
+    source = read_settings_json(constants.CONFIG_FILE) if expected_revision is not None else CONFIG_GLOBAL
+    settings.update(source.get("atelier_serve_settings", {}) or {})
 
     if enabled is not None:
         settings["enabled"] = bool(enabled)
@@ -4073,6 +4359,11 @@ def save_atelier_serve_settings(
     if api_origin is not None:
         settings["api_origin"] = (api_origin or "").strip().rstrip("/")
 
+    if expected_revision is not None:
+        return bool(update_config_keys(
+            {"atelier_serve_settings": settings},
+            expected_value_hashes={"atelier_serve_settings": expected_revision},
+        ))
     return bool(save_config_if_changed("atelier_serve_settings", settings))
 
 

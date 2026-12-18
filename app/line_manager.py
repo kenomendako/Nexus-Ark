@@ -39,6 +39,9 @@ from langchain_core.messages import AIMessage
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_WEBHOOK_PORT = 7862
+WEBHOOK_PATH = "/api/line/webhook"
+
 app = FastAPI(title="Nexus Ark LINE Webhook Server", version="1.0.0")
 handler = WebhookHandler("dummy_secret_for_initialization")
 configuration = None
@@ -47,6 +50,7 @@ messaging_api = None
 
 _server = None
 _server_thread = None
+_server_lock = threading.RLock()
 
 # 競合防止用ロック
 _message_lock = asyncio.Lock()
@@ -68,8 +72,10 @@ def init_line_bot():
     handler.parser.signature_validator.channel_secret = secret.encode('utf-8')
     return True
 
-@app.post("/api/line/webhook")
+@app.post(WEBHOOK_PATH)
 async def line_webhook(request: Request, background_tasks: BackgroundTasks):
+    if not config_manager.LINE_BOT_ENABLED or (_server is not None and _server.should_exit):
+        raise HTTPException(status_code=503, detail="LINE Bot is stopped.")
     if not init_line_bot():
         raise HTTPException(status_code=500, detail="LINE Bot is not configured properly.")
 
@@ -423,43 +429,41 @@ def push_text(user_id: str, text: str):
     except Exception as e:
         logger.error(f"LINE push error: {e}")
 
-def start_bot(port: int = 7862, daemon: bool = True):
-    global _server, _server_thread
-    enabled = config_manager.LINE_BOT_ENABLED
-    
-    if not enabled:
-        print("--- [LINE Bot] 無効のため起動しません ---")
-        return
+def bot_status() -> str:
+    """Webhookサーバーの状態を、認証情報を含めずに返す。"""
+    with _server_lock:
+        if _server_thread is None or not _server_thread.is_alive():
+            return "stopped"
+        if _server.should_exit:
+            return "stopping"
+        return "running" if _server.started else "starting"
 
-    if not init_line_bot():
-        print("--- [LINE Bot] トークンまたはシークレットが設定されていないため起動しません ---")
-        return
 
-    if _server_thread and _server_thread.is_alive():
-        print("--- [LINE Bot] 既に実行中です ---")
-        return
+def start_bot(port: int = DEFAULT_WEBHOOK_PORT, daemon: bool = True):
+    global _server, _server_thread, _message_lock
+    with _server_lock:
+        if not config_manager.LINE_BOT_ENABLED:
+            return
+        if _server_thread and _server_thread.is_alive():
+            return
+        if not init_line_bot():
+            return
 
-    log_config = uvicorn.config.LOGGING_CONFIG
-    log_config["formatters"]["access"]["fmt"] = "%(asctime)s - uvicorn.access - %(levelname)s - %(message)s"
-    
-    config = uvicorn.Config(
-        app, 
-        host="0.0.0.0", 
-        port=port, 
-        log_level="info",
-        log_config=log_config
-    )
-    _server = uvicorn.Server(config)
-    
-    def run_server():
-        print(f"--- [LINE Bot] Webhookサーバーをポート {port} で開始しました ---")
-        _server.run()
-        
-    _server_thread = threading.Thread(target=run_server, daemon=daemon)
-    _server_thread.start()
+        config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="info")
+        server = uvicorn.Server(config)
+        # 再起動でイベントループが変わるので、メッセージ処理のロックも作り直す。
+        _message_lock = asyncio.Lock()
+        _server = server
+        _server_thread = threading.Thread(target=server.run, daemon=daemon)
+        _server_thread.start()
+        logger.info("LINE BotのWebhookサーバーをポート %d で起動しました。", port)
 
-def stop_bot():
-    global _server
-    if _server:
-        _server.should_exit = True
-        print("--- [LINE Bot] 停止しました ---")
+
+def stop_bot(*, wait: bool = True) -> bool:
+    with _server_lock:
+        if _server is not None:
+            _server.should_exit = True
+        thread = _server_thread
+        if wait and thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10)
+        return not (thread and thread.is_alive())

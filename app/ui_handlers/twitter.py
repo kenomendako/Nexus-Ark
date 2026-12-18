@@ -701,7 +701,7 @@ def handle_check_twitter_session(room_name: str = None):
 def handle_twitter_login(room_name: str = None):
     """Twitterログイン用のブラウザを起動する"""
     from twitter_manager import twitter_manager
-    gr.Info("ログイン用ブラウザを起動します。操作完了後にブラウザを閉じてください。")
+    gr.Info("ログイン用ブラウザを起動します。ログインが完了するとブラウザは自動で閉じます。")
 
     # ログイン起動
     success = twitter_manager.start_login(room_name)
