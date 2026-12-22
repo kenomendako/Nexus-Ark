@@ -17,10 +17,27 @@ def uses_argon_request_rules(model_name: str) -> bool:
     return normalize_model_name(model_name).rsplit("/", 1)[-1] in GEMINI_ARGON_MODEL_IDS
 
 
-def supports_thought_signatures(model_name: str) -> bool:
-    """generateContentでツール署名の再送が必須のGemini 3以降を判定する。"""
-    match = re.match(r"gemini[-_\s]?(\d+)", normalize_model_name(model_name))
-    return bool(match and int(match.group(1)) >= 3)
+_SIGNATURE_ALIASES = frozenset({
+    "gemini-helium", "gemini-neon", "gemini-carbon", "gemini-hydrogen", "gemini-argon",
+    "gemini-pro-latest", "gemini-flash-latest", "gemini-flash-lite-latest",
+})
+_NON_CHAT = re.compile(r"(?:^|[-_.\s])(?:embeddings?|tts|images?|imagen|audio|video|live)(?:[-_.\s]|$)")
+
+
+def supports_thought_signatures(model_name: str, *, observed: bool = False) -> bool:
+    """ツール署名の能力判定。未知の別名は実際に署名を受け取った場合のみ扱う。"""
+    # パスを落とすのは能力判定だけ。署名の由来照合には正規化したフルネームを使う。
+    name = normalize_model_name(model_name).rsplit("/", 1)[-1]
+    if _NON_CHAT.search(name):
+        return False
+    match = re.match(r"gemini[-_\s]?(\d+)", name)
+    if match:
+        return int(match.group(1)) >= 3
+    if name in _SIGNATURE_ALIASES:
+        return True
+    if name in {"gemini-pro", "gemini-pro-vision", "gemini-ultra"}:
+        return False
+    return observed and bool(re.fullmatch(r"gemini-[a-z][a-z0-9-]*", name))
 
 
 def supports_native_thinking_parts(model_name: str) -> bool:

@@ -202,24 +202,11 @@ def get_edit_token(room_id: str, row: Mapping[str, Any], message: Any, *, for_de
     })
 
 
-def _blocks(raw: str) -> list[dict[str, Any]]:
+def _split_blocks(raw: str) -> list[dict[str, Any]]:
     matches = list(_HEADER_RE.finditer(raw))
     result: list[dict[str, Any]] = []
-    hasher = hashlib.sha256()
-    pending = raw[:matches[0].start()].encode() if matches else raw.encode()
-    prefix_bytes = len(pending)
     for ordinal, match in enumerate(matches):
         end = matches[ordinal + 1].start() if ordinal + 1 < len(matches) else len(raw)
-        segment_text = raw[match.start():end]
-        segment = segment_text.encode()
-        normalized = segment_text.replace("\r\n", "\n").rstrip("\n")
-        digest = hashlib.sha256(normalized.encode()).hexdigest()
-        trimmed = segment.rstrip(b"\r\n")
-        separator = segment[len(trimmed):]
-        if ordinal:
-            prefix_bytes += len(pending)
-        hasher.update(pending)
-        hasher.update(trimmed)
         start = match.end()
         if raw.startswith("\r\n", start):
             start += 2
@@ -232,9 +219,38 @@ def _blocks(raw: str) -> list[dict[str, Any]]:
             content = content[:-4]
         result.append({
             "ordinal": ordinal, "start": match.start(), "end": end, "header": match.group(0).rstrip("\r"),
-            "content": content.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n"), "entry_digest": digest, "prefix_digest": hasher.hexdigest(),
-            "prefix_bytes": prefix_bytes,
+            "content": content.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n"),
         })
+    return result
+
+
+def _set_block_digests(raw: str, block: dict[str, Any]) -> None:
+    """選択した発言だけを照合する。prefix は直前までの区切りも含む原文。"""
+    end = block["end"]
+    normalized = raw[block["start"]:end].replace("\r\n", "\n").rstrip("\n")
+    block["entry_digest"] = hashlib.sha256(normalized.encode()).hexdigest()
+    block["prefix_digest"] = hashlib.sha256(raw[:end].rstrip("\r\n").encode()).hexdigest()
+
+
+def _blocks(raw: str) -> list[dict[str, Any]]:
+    result = _split_blocks(raw)
+    if not result:
+        return result
+    hasher = hashlib.sha256()
+    pending = raw[:result[0]["start"]].encode()
+    prefix_bytes = len(pending)
+    for block in result:
+        segment_text = raw[block["start"]:block["end"]]
+        segment = segment_text.encode()
+        normalized = segment_text.replace("\r\n", "\n").rstrip("\n")
+        digest = hashlib.sha256(normalized.encode()).hexdigest()
+        trimmed = segment.rstrip(b"\r\n")
+        separator = segment[len(trimmed):]
+        if block["ordinal"]:
+            prefix_bytes += len(pending)
+        hasher.update(pending)
+        hasher.update(trimmed)
+        block.update(entry_digest=digest, prefix_digest=hasher.hexdigest(), prefix_bytes=prefix_bytes)
         pending = separator
     return result
 

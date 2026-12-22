@@ -24,7 +24,14 @@ body[data-heartbeat] #avatar-panel .avatar-scene-heading > :not(h2) { display:no
 .heartbeat-actions:not(:empty) {border-top:1px solid var(--line);}
 .heartbeat-actions button {flex:1; min-height:46px; font-size:18px;}
 .heartbeat-setup,.heartbeat-notice:not(:empty) {padding:10px 20px;line-height:1.75;}
-.heartbeat-setup label {display:block; margin-block:16px;}
+.heartbeat-bar .heartbeat-exit {margin-inline-start:24px; color:var(--muted);}
+.heartbeat-setup h2 {margin:0 0 12px; font:600 24px/1.4 Georgia,serif; letter-spacing:.05em;}
+.heartbeat-setup label {display:block; margin-block:8px; cursor:pointer;}
+.heartbeat-setup .heartbeat-file-status {margin:4px 0 12px; font-weight:600; overflow-wrap:anywhere;}
+.heartbeat-preset-status {font-size:14px; color:var(--olive);}
+.heartbeat-setup details {margin:12px 0; font-size:14px;}
+.heartbeat-setup summary {cursor:pointer; color:var(--muted);}
+.heartbeat-setup details p {margin:6px 0 12px;}
 .heartbeat-setup input[type=file] {display:block;max-width:100%;}
 .heartbeat-setup button {margin:4px 8px 4px 0; min-height:44px;}
 .heartbeat-notice:empty,.heartbeat-actions:empty {display:none;}

@@ -356,8 +356,7 @@ def _serialize_legacy_migration_prepare(method):
         recovery = Path(self.project_root) / "update_recovery"
         try:
             recovery.mkdir(parents=True, exist_ok=True)
-            lock = get_file_lock(str(recovery / "legacy-host-migration"), timeout=0)
-            with lock:
+            with get_file_lock(str(recovery / "legacy-host-migration")).acquire(timeout=0):
                 return method(self, *args, **kwargs)
         except Timeout:
             return False, _UPDATE_HOST_MESSAGES["migration_lock"]

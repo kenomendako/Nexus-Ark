@@ -340,7 +340,7 @@ def generate(room, request, target="desktop", slot=None):
     if not settings["available"] or settings["model"] != request.model:
         raise _error("blink_route_changed", "画像生成設定を確認し、送信先を読み直してください。")
     try:
-        with get_file_lock(str(_path(root, target).with_suffix(".generation")), timeout=0):
+        with get_file_lock(str(_path(root, target).with_suffix(".generation"))).acquire(timeout=0):
             if request.revision is not None or request.frame == "half":
                 state = _saved(root, target, source["slot"])
                 _check_revision(state, request)

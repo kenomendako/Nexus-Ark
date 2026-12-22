@@ -102,8 +102,7 @@ def _salt() -> bytes:
         return cached
     if cached:
         _SALT_CACHE.pop(cache_key, None)
-    lock = get_file_lock(str(path), timeout=0.2)
-    with lock:
+    with get_file_lock(str(path)).acquire(timeout=0.2):
         if path.exists():
             value = path.read_bytes()
             if len(value) >= 32:

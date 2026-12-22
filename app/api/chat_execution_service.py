@@ -464,6 +464,13 @@ def _describe_recovery(root, room, record, view):
     if not stopped:
         view["recovery_message"] = "応答を処理中です。しばらくお待ちください。"
         return
+    if known and record["state"] == "response_ready" and view["state"] == "response_unavailable":
+        view["can_continue"] = True
+        view["recovery_message"] = (
+            "前の応答を復元できません。「会話を続ける」を選ぶと、前の送信は未解決のまま残り、"
+            "再送や再生成をせずに新しい発言を送れます。"
+        )
+        return
     if known and record["state"] in {"accepted", "user_saved", "failed", "running", "postprocessing", "outcome_unknown"}:
         view["can_continue"] = True
         view["recovery_message"] = "前回の送信結果を確認できませんでした。新しい発言から会話を続けられます。"

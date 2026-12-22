@@ -16,7 +16,7 @@ _STAGES = frozenset("""
 turn agent history history_summary scenery context retrieval decision index_load embedding_setup embedding embedding_hit intent similarity
 memory knowledge keyword entity first_chunk last_chunk invoke tool questions emotion
 save_user save_reply state lock_wait
-planning context_files prepare_pair search_pair log_cache_hit log_parse
+monthly_log planning context_files prepare_pair search_pair log_cache_hit log_parse
 """.split())
 _MODELS = frozenset("google openai local anthropic other unknown processing summarization".split())
 

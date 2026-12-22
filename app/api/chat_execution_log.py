@@ -15,6 +15,8 @@ import base64
 import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Mapping, Optional
 
@@ -403,23 +405,101 @@ def text_has_history_mutations(text: str) -> bool:
     return False
 
 
-def has_history_mutations(room_dir: str | Path, *, check_file=None) -> bool:
-    """旧本文が残り得る現行ログ索引の利用／増分更新を保留する読取判定。"""
+_MUTATION_CACHE_LIMIT = 1024
+_MutationKey = tuple[Path, int, int, int]
+_mutation_cache: OrderedDict[_MutationKey, tuple[str, ...]] = OrderedDict()
+_mutation_cache_lock = threading.Lock()
+
+
+def clear_history_mutation_cache() -> None:
+    """全ルームのファイル別改訂スキャン結果を破棄する。"""
+    with _mutation_cache_lock:
+        _mutation_cache.clear()
+
+
+def _mutation_key(resolved: Path) -> _MutationKey:
+    stat = resolved.stat()
+    return resolved, stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
+def _file_mutation_digests(resolved: Path, *, use_cache: bool) -> tuple[str, ...]:
+    """空タプルは改訂なし。読取・検証失敗は保存せず呼出元へ伝える。"""
+    key = _mutation_key(resolved)
+    with _mutation_cache_lock:
+        cached = _mutation_cache.pop(key, None)
+        if use_cache and cached is not None:
+            _mutation_cache[key] = cached
+            return cached
+
+    # 他ルームの検索を待たせないよう、I/Oと受領記録の検証はロックの外で行う。
+    text = resolved.read_text(encoding="utf-8")
+    digests = []
+    if _MUTATION_RECEIPT_PREFIX in text:
+        for header, block in _iter_blocks(text):
+            if _MUTATION_RECEIPT_PREFIX not in block:
+                continue
+            receipt, _ = split_receipt_annotations(block)
+            entry = _entry_from_block(header, receipt)
+            if entry is None:
+                raise ChatLogError("message_mutation_corrupt", "発言の変更記録を確認できません。")
+            # v1本文に引用されたv2文字列は改訂として扱わない。
+            if receipt.rpartition("\n")[2].startswith(_MUTATION_RECEIPT_PREFIX):
+                digests.append(entry["digest"])
+
+    if _mutation_key(resolved) != key:
+        raise ChatLogError("message_log_changed", "改訂確認中に会話ログが変更されました。")
+    result = tuple(digests)
+    with _mutation_cache_lock:
+        _mutation_cache[key] = result
+        _mutation_cache.move_to_end(key)
+        if len(_mutation_cache) > _MUTATION_CACHE_LIMIT:
+            _mutation_cache.popitem(last=False)
+    return result
+
+
+def _history_files(root: Path) -> list[Path]:
     from api.chat_history_pagination import list_conversation_log_files
 
-    root = Path(room_dir)
     files = list_conversation_log_files(root / "logs")
     if (root / "log.txt").exists():
         files.append(root / "log.txt")
-    for path in files:
-        if not path.resolve().is_relative_to(root.resolve()):
+    return files
+
+
+def has_history_mutations(room_dir: str | Path, *, check_file=None, use_cache: bool = True) -> bool:
+    """改訂または検証不能な記録があれば旧コピーを使わない。"""
+    root = Path(room_dir)
+    resolved_root = root.resolve()
+    for path in _history_files(root):
+        resolved = path.resolve()
+        if not resolved.is_relative_to(resolved_root):
             return True
         if check_file is not None:
             if check_file(path):
                 return True
-        elif text_has_history_mutations(path.read_text(encoding="utf-8")):
+            continue
+        try:
+            if _file_mutation_digests(resolved, use_cache=use_cache):
+                return True
+        except (ChatLogError, OSError, UnicodeError):
             return True
     return False
+
+
+def history_mutation_revision(room_dir: str | Path, *, use_cache: bool = True) -> str | None:
+    """通常追記では変わらない、全会話ファイルの検証済み改訂の指紋。"""
+    root = Path(room_dir)
+    resolved_root = root.resolve()
+    digest = hashlib.sha256()
+    found = False
+    for path in _history_files(root):
+        resolved = path.resolve()
+        if not resolved.is_relative_to(resolved_root):
+            raise ValueError("会話ログの参照先がルーム外です。")
+        for entry_digest in _file_mutation_digests(resolved, use_cache=use_cache):
+            digest.update(f"{path.name}:{entry_digest}\n".encode())
+            found = True
+    return digest.hexdigest() if found else None
 
 
 def make_entry(

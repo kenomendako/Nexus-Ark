@@ -42,14 +42,15 @@ if (window.isSecureContext && 'serviceWorker' in navigator) {
 const $ = id => document.getElementById(id);
 let bootstrap = null;
 const TOKEN_KEY = 'nexusArk.desktop.ownerToken.v1';
-function savedToken() {try {return sessionStorage.getItem(TOKEN_KEY) || '';} catch {return '';}}
+function savedToken(storage) {try {return window[storage].getItem(TOKEN_KEY) || '';} catch {return '';}}
 let launchCode = null;
 if (location.hash.startsWith('#launch=')) {
   launchCode = location.hash.slice(8);
   history.replaceState(history.state, '', location.pathname + location.search);
   try { sessionStorage.removeItem(TOKEN_KEY); } catch {}
 }
-const auth = new DesktopApi(launchCode === null ? savedToken() : '');
+const auth = new DesktopApi(launchCode === null
+  ? savedToken('sessionStorage') || savedToken('localStorage') : '');
 async function storagePrefix(token, context = bootstrap.context) {
   const digest = await sha256Hex(new TextEncoder().encode(token));
   return `nexusArk.desktop.v1:${location.origin}:${context}:${digest}:`;
@@ -428,12 +429,18 @@ connection.id='connection';connection.className='g2-connection';connection.open=
 connection.innerHTML=`<summary><small id="connection-short" aria-hidden="true" hidden>接続中</small><span id="connection-status" role="status">接続確認中</span></summary>
   <div class="connection-fields"><span id="connection-detail"></span><label>所有者Token <input id="owner-token" type="password" autocomplete="off" aria-label="所有者Token"></label>
   <label><input id="remember-token" type="checkbox">このタブで接続を保持</label>
+  <label><input id="remember-token-device" type="checkbox">この端末で接続を保持（信頼できる端末のみ）</label>
   <button id="authenticate" type="button" class="primary-button">接続</button><button id="disconnect" type="button" class="danger-button">接続を解除</button>
   <button id="refresh" type="button" class="secondary-button">履歴・接続を確認</button>
   <button id="manage-owner-token" type="button" class="secondary-button">API・所有者Token管理</button></div>`;
 document.querySelector('.header-actions').append(connection);
 $('owner-token').value = auth.token;
-$('remember-token').checked=!!auth.token;
+const rememberTab = $('remember-token');
+const rememberDevice = $('remember-token-device');
+rememberTab.checked = !!auth.token && savedToken('sessionStorage') === auth.token;
+rememberDevice.checked = !!auth.token && savedToken('localStorage') === auth.token;
+// 復元時は読み取りだけにし、認証中に別タブで解除された端末保存を復活させない。
+let pendingDeviceSave = false;
 $('sidebar').insertAdjacentHTML('beforeend', projectLinks);
 
 const ownerDialog = document.createElement('dialog');
@@ -553,13 +560,22 @@ $('owner-rotate').onclick = async () => {
     $('owner-rotate').disabled = false;
   }
 };
-function rememberConnection() {
+function storeToken(storage, token) {
   try {
-    if($('remember-token').checked && prefix)sessionStorage.setItem(TOKEN_KEY,auth.token);
-    else sessionStorage.removeItem(TOKEN_KEY);
-  } catch {notice('このタブに接続を保持できません。再読込後はTokenを再入力してください。');}
+    if (token) window[storage].setItem(TOKEN_KEY, token);
+    else window[storage].removeItem(TOKEN_KEY);
+  } catch {
+    notice(token ? '接続を保存できません。' : '保存したTokenを削除できません。サイトデータを確認してください。');
+  }
 }
-$('remember-token').addEventListener('change',rememberConnection);
+rememberTab.addEventListener('change', () => {
+  storeToken('sessionStorage', rememberTab.checked && prefix ? auth.token : '');
+});
+rememberDevice.addEventListener('change', () => {
+  pendingDeviceSave = rememberDevice.checked && !prefix;
+  if (!rememberDevice.checked) storeToken('localStorage', '');
+  else if (prefix) storeToken('localStorage', auth.token);
+});
 const retry = document.createElement('button');
 retry.id = 'retry'; retry.type = 'button'; retry.className = 'text-button'; retry.textContent = '同じ送信IDで再試行'; retry.hidden = true;
 $('composer').after(retry);
@@ -1066,10 +1082,13 @@ const regeneration=new MessageRegeneration({api:auth,state,selected:()=>selected
   schedulePoll:(room)=>schedulePoll(room,state(room)),
 });
 function canAutoReleasePending(s=state()) {
+  // 復元不能な応答の保留解除には、所有者の明示確認が必要。
+  if (s.receipt?.state === 'response_unavailable') return false;
   return Boolean(s.pending && s.receipt?.can_continue && !s.receipt?.response_saved
     && !['sending','waiting'].includes(s.phase));
 }
 function isInlineReplyTarget(message, s=state()) {
+  if (s.receipt?.state === 'response_unavailable') return false;
   const id=message?.client_message_id;
   return Boolean(id && message.role==='user' && (message.edit_token || message.delete_token) && s.pending?.id===id
     && s.summary?.reply_card?.client_message_id===id && s.receipt?.can_continue && !s.receipt?.response_saved);
@@ -1350,7 +1369,7 @@ function draw(entryToShow, sentMessageId) {
   reloadHistory.hidden=!s.history.stale;
   newReplyButton.hidden=!s.history.newReplyId;
   historyControls.hidden=!historyNotice.textContent && reloadHistory.hidden && newReplyButton.hidden;
-  const labels = {history_changed:'履歴が変更されています。表示を再取得するまで送信を止めています。', bootstrap:'接続情報を取得できません。履歴・接続を確認から再接続できます。', loading:'履歴を確認中', ready:'', sending:'送信中・応答待ち', waiting:'サーバーで応答を処理中です', unknown:'通信結果が不明です。履歴・実行状態を確認してください。', not_found:'保存台帳に送信IDがありません。同じIDで再試行できます。', incomplete:'送信だけが保存されています。応答は未完了です。再送せず確認してください。', confirmed:'応答の保存をサーバー履歴で確認しました', auth:'認証エラーです。所有者Tokenを確認してください。', legacy_unknown:'旧送信の応答は未完了または不明です。再実行せず確認してください。', outcome_unknown:'処理の結果を確認できません。再実行せず状態を確認してください。', interrupted:'処理が中断しています。生成を再実行せず保持しています。', projection_required:'応答は準備済みです。保存済み応答を復旧できます。', postprocessing:'応答本文は保存済みです。状態更新は未確認のため再実行しません。', response_unavailable:'保存済みの会話が削除・変更されているため、応答を復元しません。', context_mismatch:'保存先の世代が変わっています。前の送信IDを保持して再実行を止めています。', failed:'送信の保存に失敗しました。本文とIDを保持しています。'};
+  const labels = {history_changed:'履歴が変更されています。表示を再取得するまで送信を止めています。', bootstrap:'接続情報を取得できません。履歴・接続を確認から再接続できます。', loading:'履歴を確認中', ready:'', sending:'送信中・応答待ち', waiting:'サーバーで応答を処理中です', unknown:'通信結果が不明です。履歴・実行状態を確認してください。', not_found:'保存台帳に送信IDがありません。同じIDで再試行できます。', incomplete:'送信だけが保存されています。応答は未完了です。再送せず確認してください。', confirmed:'応答の保存をサーバー履歴で確認しました', auth:'認証エラーです。所有者Tokenを確認してください。', legacy_unknown:'旧送信の応答は未完了または不明です。再実行せず確認してください。', outcome_unknown:'処理の結果を確認できません。再実行せず状態を確認してください。', interrupted:'処理が中断しています。生成を再実行せず保持しています。', projection_required:'応答は準備済みです。保存済み応答を復旧できます。', postprocessing:'応答本文は保存済みです。状態更新は未確認のため再実行しません。', response_unavailable:'保存された応答を確認できません。', context_mismatch:'保存先の世代が変わっています。前の送信IDを保持して再実行を止めています。', failed:'送信の保存に失敗しました。本文とIDを保持しています。'};
   const autoReleasable = canAutoReleasePending(s);
   const hideComposerRecovery = inlineRecovery || autoReleasable;
   const stopId=stoppableRequest(s);
@@ -1481,6 +1500,12 @@ function notice(value) {
 }
 function failure(error, room) {
   const isAuth = error.status === 401 || error.status === 403;
+  if (isAuth) {
+    if (rememberTab.checked) storeToken('sessionStorage', '');
+    // 別タブで再発行・保存された新しいTokenは消さない。
+    if (rememberDevice.checked && savedToken('localStorage') === auth.token) storeToken('localStorage', '');
+    rememberTab.checked = rememberDevice.checked = false;
+  }
   const s = state(room); s.checked=false; s.phase = isAuth ? 'auth' : ['recovery_context_mismatch','context_mismatch','store_missing','chat_execution_store_missing'].includes(error.code) ? 'context_mismatch' : 'unknown';
   if (room === selected) {
     if (error.code === 'desktop_owner_auth_required') notice('独自UIを使うにはAPIの所有者認証を有効にしてください。');
@@ -1540,7 +1565,9 @@ async function ensureBootstrap() {
       bootstrap=config;prefix=nextPrefix;
       avatarTouchJournal.schedule(0);
       states.clear();records.reset();appearance.reset();selected=read('selection','');
-      rememberConnection();
+      if (rememberTab.checked) storeToken('sessionStorage', token);
+      if (pendingDeviceSave && rememberDevice.checked) storeToken('localStorage', token);
+      pendingDeviceSave = false;
       void geminiKeys.load();
       if(systemSettings.receipt) {setPage('settings');appearance.selectCategory('system');}
       else if(currentPage==='settings' && !$('system-settings-detail').hidden) systemSettings.open();
@@ -1952,13 +1979,17 @@ function resetConnection(token) {
 }
 $('authenticate').addEventListener('click',()=> {
   const token=$('owner-token').value.trim();
-  try {sessionStorage.removeItem(TOKEN_KEY);} catch {}
+  storeToken('sessionStorage', '');
+  pendingDeviceSave = rememberDevice.checked;
+  if (!pendingDeviceSave || savedToken('localStorage') !== token) storeToken('localStorage', '');
   resetConnection(token);refresh();
 });
 $('owner-token').addEventListener('keydown',event=> {if(event.key==='Enter' && !event.isComposing){event.preventDefault();$('authenticate').click();}});
 $('disconnect').addEventListener('click',()=> {
-  try {sessionStorage.removeItem(TOKEN_KEY);} catch {}
-  $('owner-token').value='';$('remember-token').checked=false;resetConnection('');
+  storeToken('sessionStorage', '');
+  storeToken('localStorage', '');
+  rememberTab.checked = rememberDevice.checked = false;
+  $('owner-token').value='';resetConnection('');
   connection.open=true;
   notice('接続を解除しました。端末の下書きは保持しています。');
 });
@@ -2820,8 +2851,10 @@ async function connectOnLaunch() {
     if (!token) throw new Error();
     if (epoch !== connectionEpoch) return;
     $('owner-token').value = token;
-    $('remember-token').checked = true;
-    $('authenticate').click();
+    rememberTab.checked = true;
+    pendingDeviceSave = rememberDevice.checked = false;
+    resetConnection(token);
+    refresh();
   } catch {
     if (epoch !== connectionEpoch) return;
     notice('自動接続できませんでした。所有者Tokenを入力して接続してください。');

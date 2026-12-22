@@ -742,6 +742,9 @@ class RAGManager:
         メモリ上のインデックスキャッシュをクリアする。
         OSレベルのファイルロックを解除するために、マイグレーション前などに呼び出す。
         """
+        from api.chat_execution_log import clear_history_mutation_cache
+
+        clear_history_mutation_cache()
         with cls._index_cache_lock:
             if cls._index_cache:
                 print(f"[RAGManager] Clearing {len(cls._index_cache)} cached indices from memory.")
@@ -1655,26 +1658,34 @@ class RAGManager:
     def _restore_index_marker(self) -> Path:
         return self.rag_data_dir / RESTORE_INDEX_MARKER
 
-    def _has_history_mutations_for_current_log(self, *, include_restore=True) -> bool:
-        """会話ログの編集・削除があれば現行ログ索引を保守的に保留する。
+    def _history_revision(self, *, use_cache: bool = True) -> str | None:
+        from api.chat_execution_log import history_mutation_revision
 
-        厳密なv2 mutationの判定は受領ログ側の正本へ委ねる。判定helperの
-        import／読取に失敗した場合も、古い本文を検索へ返さないためfail-closedにする。
-        この判定はcurrent_log_indexからの読取を抑止する用途に限定し、静的／知識索引
-        の利用や会話ログ原本の更新には影響させない。
-        """
+        return history_mutation_revision(self.room_dir, use_cache=use_cache)
+
+    def _has_history_mutations_for_current_log(self) -> bool:
+        """完全再構築で確認した改訂と異なる場合だけ現行索引を止める。"""
+        try:
+            if self._restore_index_marker().exists():
+                return True
+            revision = self._history_revision()
+            path = self.rag_data_dir / "current_log_meta.json"
+            meta = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            return bool(meta.get("mutation_pending")) or revision != meta.get("mutation_revision")
+        except Exception:
+            logger.exception("現行ログ索引のmutation判定に失敗したため保留します (%s)", self.room_name)
+            return True
+
+    def _exclude_log_archives(self) -> bool:
+        """旧コピーは現行ログの再構築後も改訂・復元に追従しない。"""
         try:
             from api.chat_execution_log import has_history_mutations
 
-            if include_restore and self._restore_index_marker().exists():
-                return True
-            return bool(has_history_mutations(self.room_dir))
-        except Exception as exc:
-            logger.warning(
-                "現行ログ索引のmutation判定に失敗したため保留します (%s): %s",
-                self.room_name,
-                exc,
-            )
+            return (self._restore_index_marker().exists()
+                    or (self.rag_data_dir / "exclude_restored_log_archives").exists()
+                    or has_history_mutations(self.room_dir))
+        except Exception:
+            logger.exception("旧会話アーカイブの状態確認に失敗しました (%s)", self.room_name)
             return True
 
     def _should_hold_current_log_index(self, target_path: Path) -> bool:
@@ -1937,7 +1948,7 @@ class RAGManager:
         
         # 1. 過去ログ収集
         archives_dir = self.room_dir / "log_archives"
-        if archives_dir.exists():
+        if archives_dir.exists() and not self._exclude_log_archives():
             for f in list(archives_dir.glob("*.txt")):
                 record_id = f"archive:{f.name}"
                 if record_id not in processed_records:
@@ -2072,7 +2083,7 @@ class RAGManager:
         
         # 1. 過去ログ収集
         archives_dir = self.room_dir / "log_archives"
-        if archives_dir.exists():
+        if archives_dir.exists() and not self._exclude_log_archives():
             for f in list(archives_dir.glob("*.txt")):
                 record_id = f"archive:{f.name}"
                 if record_id not in processed_records:
@@ -2312,22 +2323,14 @@ class RAGManager:
         print(f"--- [RAG Knowledge] 完了: {result_msg} ---")
         return result_msg
 
-    def update_current_log_index_with_progress(self, *, rebuild_after_restore=False):
+    def update_current_log_index_with_progress(self, *, full_rebuild=False):
         """
         現行ログ（log.txt）のみをインデックス化する（進捗をyieldするジェネレーター版）
         yields: (batch_num, total_batches, status_message)
         """
-        # 編集／削除後の追記型索引へ増分追記すると、旧本文を残した不完全な
-        # 索引を作り直してしまう。完全再構築は別工程とし、ここではログ改変を
-        # 検出したroomの現行ログ索引を、読込・埋込・保存より前に保留する。
-        held = (self._has_history_mutations_for_current_log(include_restore=False)
-                if rebuild_after_restore else self._has_history_mutations_for_current_log())
-        if held:
-            yield (
-                0,
-                0,
-                "現行ログ索引: 会話ログの編集・削除・復元を検出したため保留中（完全再構築待ち）",
-            )
+        if not full_rebuild and self._has_history_mutations_for_current_log():
+            yield (0, 0, "現行ログ索引: 会話の編集・削除・再生成・復元、または改訂確認の失敗により保留中です。"
+                         "ログの状態を確認して完全再構築を実行してください。")
             return
 
         # [2026-02-11 FIX] 試行済みキーをリセット
@@ -2358,16 +2361,19 @@ class RAGManager:
                     meta = json.load(f)
             except Exception: pass
             
+        if full_rebuild:
+            meta["mutation_pending"] = True
+
         # 月が変わった（ファイル名が変わった）場合はインデックスをリセット
         current_file_str = str(current_log_path.name)
         if meta.get("current_file") != current_file_str:
-            meta = {"current_file": current_file_str, "processed_hashes": []}
+            meta.update(current_file=current_file_str, processed_hashes=[])
             if current_index_dir.exists():
                 shutil.rmtree(current_index_dir)
             yield (0, 0, "月が替わったため、現行インデックスをリセットして新規構築します")
             
         try:
-            content = current_log_path.read_text(encoding="utf-8")
+            content = utils.load_chat_log_projection(current_log_path)
             if not content.strip():
                 yield (0, 0, "現行ログ: 空のファイルです")
                 return
@@ -2751,7 +2757,7 @@ class RAGManager:
         
         # 静的索引の旧会話アーカイブにも改訂前の複製が残り得る。
         if (any(doc.metadata.get("type") == "log_archive" for doc, _ in results_with_scores)
-                and self._has_history_mutations_for_current_log()):
+                and self._exclude_log_archives()):
             results_with_scores = [(doc, score) for doc, score in results_with_scores
                                    if doc.metadata.get("type") != "log_archive"]
 
@@ -2940,7 +2946,7 @@ class RAGManager:
             "message": "完全再構築を開始しました。",
             "errors": [],
         }
-        # 復元は元ログ全体の読直しで解消できる。編集・削除の保留は従来どおり。
+        # 復元と改訂の両方を、旧索引の退避前と検証後で照合する。
         restore_marker = self._restore_index_marker()
         restore_revision = None
         if restore_marker.exists():
@@ -2952,19 +2958,13 @@ class RAGManager:
                 self.last_rebuild_result.update(status="held", message=message)
                 yield (0, 4, message)
                 return
-        held = (self._has_history_mutations_for_current_log(include_restore=False)
-                if restore_revision is not None else self._has_history_mutations_for_current_log())
-        # 未移行の旧アーカイブから復元前の本文を再導入しない。
-        older_archives = restore_revision is not None and any((self.room_dir / "log_archives").glob("*.txt"))
-        if held or older_archives:
-            self.last_rebuild_result = {
-                "success": False,
-                "status": "held",
-                "message": "完全再構築を保留しました。現行ログ索引は会話の編集・削除に対応する再構築待ちです。索引は変更していません。",
-                "errors": [],
-                "results": {"current_log": "現行ログ索引: 保留中（完全再構築待ち）"},
-            }
-            yield (0, 4, self.last_rebuild_result["message"])
+        try:
+            revision = self._history_revision(use_cache=False)
+        except Exception:
+            logger.exception("再構築前の会話改訂確認に失敗しました (%s)", self.room_name)
+            message = "編集・削除・再生成の記録を確認できないため保留しました。ログを確認して完全再構築を再実行してください。"
+            self.last_rebuild_result.update(status="held", message=message)
+            yield (0, 4, message)
             return
         self._reset_rotation_session()
         yield (0, 4, "旧索引を保護中...")
@@ -3034,8 +3034,9 @@ class RAGManager:
 
             yield (3, 4, "現行ログ索引を再構築中...")
             current_log_result = "現行ログ索引: 対象なし"
-            current_progress = (self.update_current_log_index_with_progress(rebuild_after_restore=True)
-                                if restore_revision is not None else self.update_current_log_index_with_progress())
+            current_progress = (self.update_current_log_index_with_progress(full_rebuild=True)
+                                if restore_revision is not None or revision is not None
+                                else self.update_current_log_index_with_progress())
             for current, total, status_message in current_progress:
                 current_log_result = status_message
                 yield (3, 4, f"現行ログ索引: {status_message}")
@@ -3090,17 +3091,30 @@ class RAGManager:
             yield (4, 4, message)
             return
 
-        if restore_revision is not None or restore_marker.exists():
-            try:
+        try:
+            if self._history_revision(use_cache=False) != revision:
+                raise ValueError("再構築中に会話の改訂が変わりました。")
+            # バッチ途中や部分完了では改訂を承認しない。全件削除・対象なしでも
+            # 改訂を記録し、次の通常発言から差分更新できるようにする。
+            if revision is not None or restore_revision is not None:
+                meta_path = self.rag_data_dir / "current_log_meta.json"
+                meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+                meta.pop("mutation_pending", None)
+                meta["mutation_revision"] = revision
+                if not safe_json_write(str(meta_path), meta):
+                    raise OSError("改訂の保存に失敗しました。")
+            if restore_revision is not None or restore_marker.exists():
                 with locked_file(restore_marker):
                     if restore_revision is None or restore_marker.read_bytes() != restore_revision:
                         raise ValueError("再構築中に会話ログが再度復元されました。")
+                    (self.rag_data_dir / "exclude_restored_log_archives").touch()
                     restore_marker.unlink()
-            except (OSError, ValueError):
-                message = "再構築後も復元された会話ログの索引を保留しています。"
-                self.last_rebuild_result.update(status="held", message=message)
-                yield (4, 4, message)
-                return
+        except Exception:
+            logger.exception("再構築後の会話ログの照合に失敗しました (%s)", self.room_name)
+            message = "編集・削除・再生成・復元の状態を確定できないため保留中です。完全再構築を再実行してください。"
+            self.last_rebuild_result.update(status="held", message=message)
+            yield (4, 4, message)
+            return
 
         current_model_id = self._get_embedding_model_id()
         RAGManager._model_mismatch_notices = {

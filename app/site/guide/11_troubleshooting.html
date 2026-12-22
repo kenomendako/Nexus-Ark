@@ -103,6 +103,9 @@
 <p>2026-10-19時点の<a href="https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon">Argon公式ガイド</a>にはGoogle Cloud側での提供が記載されています。一方、<a href="https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/express-mode/overview#available_models_and_rate_limits_in_express_mode">Express接続の公式対応モデル一覧</a>にはArgonがありません。ただし、一覧にない他モデルの動作報告もあるため、この記載だけで利用不可とは断定できません。</p>
 <p>Nexus ArkのVertex「APIキー」方式は、Google Cloud Projectを空欄にするとExpress経路、ProjectとVertex Locationを入力すると指定Project経路です。標準のProject付き接続で利用可能なモデルでも、Expressで利用できるとは限りません。Argonで404が出る場合は、Google Cloud側で応答したProject IDを入力し、まずLocationを<code>global</code>にして保存・再試行します。経路が変わることで改善する場合がありますが、モデルの提供範囲・利用権限・リージョン条件によっては404が続くため、必ず成功するとは限りません。ADCを使う場合もArgonの対応リージョン（<code>global</code>／<code>us</code>／<code>eu</code>）、SDK、および送信パラメータの互換性を確認してください。</p>
 <p>Argon向け公式ガイドはPythonの<code>google-genai &gt;= 2.30.1</code>を案内しています。対応するNexus Ark更新版ではSDK・送信形式を調整しますが、接続方式ごとのモデル開放は変わりません。Projectと<code>global</code>を指定しても404が続く場合は、Google Cloud側の同じProject・接続方式での提供範囲、利用権限、リージョンを確認してください。SDK更新だけで解消すると断定せず、キーの削除・再登録を繰り返す必要もありません。</p>
+<h2>Geminiでツール実行後に思考署名のエラーが出る</h2>
+<p>Nexus Ark は <code>gemini-helium</code> と <code>gemini-4-helium</code> のどちらでも、ツールを呼び出したモデルに思考署名を返します。モデル名や接続先を切り替えると、切替前の署名は引き継ぎません。</p>
+<p>応答が中断しても、ツールの操作はすでに完了している場合があります。再試行の前に操作結果を確認してください。問題が続く場合はモデル名、接続方式、エラーの種類をお知らせください。署名の値やAPIキーは不要です。</p>
 <h2>Gemini会話でResponseの添字エラーが出る</h2>
 <p><code>'Response' object is not subscriptable</code> が出る場合、Geminiの元のAPIエラーが ライブラリのエラー処理で隠れている可能性があります。キーや会話データの破損を意味する表示ではありません。 2026-10-08に通常開発版へ反映した修正では、Gemini Flashの単発呼び出しが内部でstreamへ変わる問題に対応しています。 この修正は本体側のため、Lite用クラウドの更新は不要です。</p>
 <p>修正後も503（モデルの一時的な混雑）などが出る場合は、少し待って再送するか、利用可能な別モデルを選んでください。 同じ文章の連続送信は避け、前の応答が確定してから再送します。</p>

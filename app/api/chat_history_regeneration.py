@@ -22,19 +22,51 @@ def _paths(root):
     return [path.relative_to(root).as_posix() for path in files]
 
 
+class _LockedHistory:
+    """末尾から過去へ同じ順序でロックし、参照したログを反映まで保持する。"""
+
+    def __init__(self, root, stack):
+        self.root = root
+        self.stack = stack
+        self.names = _paths(root)
+        # 本文を参照しない過去月でもリンクによる差し替えは従来どおり拒否する。
+        for name in self.names:
+            if (root / name).is_symlink():
+                mutations._target_path(root, name)
+                raise _fail("regeneration_history_conflict", "ログの保存先を確認できません。")
+        self.text = {}
+        self.digests = {}
+
+    def read_blocks(self, name):
+        path = mutations._target_path(self.root, name)
+        if path.is_symlink():
+            raise _fail("regeneration_history_conflict", "ログの保存先を確認できません。")
+        locked = self.stack.enter_context(locked_file(path))
+        try:
+            data = locked.read_bytes()
+        except FileNotFoundError as exc:
+            raise _fail("regeneration_history_conflict", "履歴ファイルが更新されました。") from exc
+        self.digests[name] = hashlib.sha256(data).hexdigest()
+        self.text[name] = data.decode("utf-8")
+        return mutations._split_blocks(self.text[name])
+
+    def check_names(self):
+        if self.names != _paths(self.root):
+            raise _fail("regeneration_history_conflict", "履歴ファイルが更新されました。")
+
+    def preceding(self, file_index, blocks, ordinal):
+        # 対応ユーザーと文脈で同じイテレータを消費し、必要な月だけ遡る。
+        for i in range(ordinal - 1, -1, -1):
+            yield self.names[file_index], blocks[i]
+        for name in reversed(self.names[:file_index]):
+            for block in reversed(self.read_blocks(name)):
+                yield name, block
+
+
 @contextmanager
 def _locked_history(root):
-    names = _paths(root)
     with ExitStack() as stack:
-        files = {}
-        for name in names:
-            path = mutations._target_path(root, name)
-            if path.is_symlink():
-                raise _fail("regeneration_history_conflict", "ログの保存先を確認できません。")
-            files[name] = stack.enter_context(locked_file(path))
-        if names != _paths(root):
-            raise _fail("regeneration_history_conflict", "履歴ファイルが更新されました。")
-        yield {name: path.read_bytes().decode("utf-8") for name, path in files.items()}
+        yield _LockedHistory(root, stack)
 
 
 def _role(block):
@@ -122,12 +154,18 @@ def _snapshot_from_files(root, room, token, store, files, own_request, *, previe
     exempt_ids = {own_request, allowed_preview["request_id"] if allowed_preview else None}
     if any(item["request_id"] not in exempt_ids for item in store.list_blocking_records(context)):
         raise _fail("regeneration_unresolved", "先に処理中の送信や再生成の結果を確認してください。")
-    rows = [(name, block) for name, raw in files.items() for block in mutations._blocks(raw)]
-    index = next((idx for idx, (name, block) in enumerate(rows)
-                  if name == token["file"] and block["ordinal"] == token["ordinal"]), None)
-    if index is None:
+    name, index = token["file"], token["ordinal"]
+    if name not in files.names:
         raise _fail("regeneration_target_changed", "表示した発言が見つかりません。履歴を更新してください。")
-    name, selected = rows[index]
+    file_index = files.names.index(name)
+    later = []
+    for later_name in reversed(files.names[file_index + 1:]):
+        later.append((later_name, files.read_blocks(later_name)))
+    blocks = files.read_blocks(name)
+    if not 0 <= index < len(blocks):
+        raise _fail("regeneration_target_changed", "表示した発言が見つかりません。履歴を更新してください。")
+    selected = blocks[index]
+    mutations._set_block_digests(files.text[name], selected)
     identity = mutations._current_identity(room, name, selected)
     parsed = identity[-1]
     if (selected["entry_digest"] != token["entry_digest"] or selected["prefix_digest"] != token["prefix_digest"]
@@ -135,14 +173,25 @@ def _snapshot_from_files(root, room, token, store, files, own_request, *, previe
                 token["entry_id"], token["request_id"], token["recovery_context"], token["role_key"], token["origin"]
             ) or token["role_key"] not in {"user", "agent"} or _project(selected) is None):
         raise _fail("regeneration_target_changed", "表示した発言が更新されました。履歴を確認してください。")
-    source_index = index
+    preceding = files.preceding(file_index, blocks, index)
+    source_file, user = name, selected
+    suffix = []
     if token["role_key"] == "agent":
-        source_index = next((idx for idx in range(index - 1, -1, -1)
-                             if _role(rows[idx][1]) == "user"), -1)
-        if source_index < 0 or any(_role(row) == "agent" and _project(row) is not None
-                                   for _, row in rows[source_index + 1:index]):
+        suffix.append((name, selected))
+        for previous_file, previous in preceding:
+            if _role(previous) == "user":
+                source_file, user = previous_file, previous
+                mutations._set_block_digests(files.text[source_file], user)
+                break
+            if _role(previous) == "agent" and _project(previous) is not None:
+                raise _fail("regeneration_missing_user", "この返答に対応する直前のユーザー発言を確認できません。")
+            suffix.append((previous_file, previous))
+        else:
             raise _fail("regeneration_missing_user", "この返答に対応する直前のユーザー発言を確認できません。")
-    source_file, user = rows[source_index]
+        suffix.reverse()
+    suffix.extend((name, block) for block in blocks[index + 1:])
+    for later_name, later_blocks in reversed(later):
+        suffix.extend((later_name, block) for block in later_blocks)
     user_record = _project(user)
     if user_record is None:
         raise _fail("regeneration_missing_user", "元のユーザー発言は削除済みです。")
@@ -166,7 +215,7 @@ def _snapshot_from_files(root, room, token, store, files, own_request, *, previe
     if not body and not metadata:
         raise _fail("regeneration_missing_user", "元のユーザー発言の本文・添付を確認できません。")
     prompt = []
-    for _, block in reversed(rows[:source_index]):
+    for _, block in preceding:
         current = _project(block)
         if current is None or current[1] == "system":
             continue
@@ -182,8 +231,7 @@ def _snapshot_from_files(root, room, token, store, files, own_request, *, previe
 
     from api.chat_execution_log import is_group_entry
 
-    suffix = rows[source_index + 1:]
-    if any(is_group_entry(mutations._parsed(block)) for _, block in rows[source_index:]):
+    if is_group_entry(user_parsed) or any(is_group_entry(mutations._parsed(block)) for _, block in suffix):
         raise _fail("regeneration_group_history", "共有したグループ会話を含む範囲は、一対一の再生成で置き換えられません。")
     for _, trailing in suffix:
         if _role(trailing) != "user":
@@ -216,10 +264,11 @@ def _snapshot_from_files(root, room, token, store, files, own_request, *, previe
     if len(suffix_files) > 1:
         raise _fail("regeneration_cross_file", "置き換える発言が複数のログファイルにまたがるため、今回は再生成できません。")
     target_file = suffix[0][0] if suffix else source_file
-    offset = suffix[0][1]["start"] if suffix else len(files[source_file])
+    offset = suffix[0][1]["start"] if suffix else len(files.text[source_file])
     visible_tail = [block for _, block in suffix if _project(block) is not None]
+    files.check_names()
     revision_payload = [room, context, token["entry_id"], token["entry_digest"], metadata,
-                        [(file, hashlib.sha256(raw.encode()).hexdigest()) for file, raw in files.items()]]
+                        files.names, files.digests]
     revision = hashlib.sha256(json.dumps(revision_payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return {
         "revision": revision, "file": target_file, "offset": offset, "messages": messages,
@@ -284,14 +333,13 @@ def apply(root, room, token, store, record, entry):
         manifest = record["manifest"]
         if current["revision"] != manifest["history_revision"] or current["file"] != manifest["history_file"]:
             raise _fail("regeneration_history_conflict", "生成中に履歴や添付が変わったため、元の会話を残しました。")
-        raw = files[current["file"]]
+        raw = files.text[current["file"]]
         target = mutations._target_path(root, current["file"])
         prefix = raw[:current["offset"]]
         sep = "" if not prefix or prefix.endswith(("\n\n", "\r\n\r\n")) else "\n" if prefix.endswith("\n") else "\n\n"
         replacement = f"{prefix}{sep}{entry['header']}\n{entry['content']}\n\n"
         _archive(root, record, raw)
-        if list(files) != _paths(root):
-            raise _fail("regeneration_history_conflict", "生成中に履歴ファイルが変わったため、元の会話を残しました。")
+        files.check_names()
         _atomic_text_write(str(target), replacement, encoding="utf-8", durable=True, newline="")
         service.utils.invalidate_chat_log_cache(str(target))
     result = saved(root, record, entry)

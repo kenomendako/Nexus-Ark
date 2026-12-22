@@ -2411,6 +2411,7 @@ def get_effective_settings(room_name: str, **kwargs) -> dict:
     """
     effective_settings = {
         **MEMORY_CONTEXT_DEFAULTS,
+        "enable_monthly_log_semantic_search": False,
         "model_name": DEFAULT_MODEL_GLOBAL,
         "voice_id": "iapetus",
         "voice_style_prompt": "",

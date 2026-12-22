@@ -27,11 +27,63 @@ function parseTopic(source) {
   return topic;
 }
 
+const handGoodbyes=[
+  '……心地よい手だったよ。\n今日この書斎で過ごした時間を、少しだけ覚えていておくれ。\n……またいつでも、扉を叩くといい。',
+  '……いい握手だったよ。私の鼓動の嘘と真実、楽しんでもらえたかな？\nまたいつでも、この書斎へ遊びにおいで。',
+  '……ありがとう、温かな手だったよ。\n今日ここで聴いた私の鼓動を、どうか忘れないで。\n……また逢おう、客人。',
+];
+const parting='楽しい駆け引きだったよ。\nまたいつでも、この書斎の扉を叩いておくれ。';
+const handInvitation='……よければ最後に、その手を預けてくれるかい？';
+
+function parseLine(value,limit) {
+  if (typeof value!=='string') throw new Error('台詞は文字列で指定してください。');
+  const normalized=value.replace(/\r\n/g,'\n');
+  const line=normalized.trim();
+  if (!line || [...line].length>limit || /[\u0000-\u0009\u000b-\u001f]/.test(normalized)) {
+    throw new Error('台詞の長さか制御文字を確認してください。');
+  }
+  return line;
+}
+
+function parseGoodbyes(source) {
+  if (!source || typeof source!=='object' || Array.isArray(source)) {
+    throw new Error('goodbyes はオブジェクトで指定してください。');
+  }
+  const result={};
+  for (const [key,value] of Object.entries(source)) {
+    if (key==='invitation') {
+      result.invitation=parseLine(value,160);
+    } else if (key==='hand' || key==='parting') {
+      const lines=Array.isArray(value) ? value : [value];
+      if (!lines.length || lines.length>10) throw new Error('挨拶は1〜10件です。');
+      result[key]=lines.map(line=>parseLine(line,240));
+    } else {
+      throw new Error('未知の挨拶項目です。');
+    }
+  }
+  return result;
+}
+
 // 端末の再接続や通常握手でも同じ順番を保つ。出題済みにするのはAの初回再生時だけ。
 export class TopicDeck {
-  constructor(topics=[sample]) {
+  constructor(topics=[sample],goodbyes=null) {
     this.topics=topics;
     this.remaining=[];
+    this.goodbyes=goodbyes;
+    this.previousGoodbye={};
+  }
+
+  get invitation() {
+    return this.goodbyes?.invitation ?? handInvitation;
+  }
+
+  nextGoodbye(shookHands) {
+    const key=shookHands ? 'hand' : 'parting';
+    const lines=this.goodbyes?.[key] ?? (shookHands ? handGoodbyes : [parting]);
+    const choices=lines.filter(line=>line!==this.previousGoodbye[key]);
+    const line=choices.length ? choices[Math.floor(Math.random()*choices.length)] : lines[0];
+    this.previousGoodbye[key]=line;
+    return line;
   }
 
   peek() {
@@ -57,14 +109,18 @@ export class TopicDeck {
   }
 }
 
-export function readDeck(text) {
+export function readDeck(text,bytes) {
   const source=JSON.parse(text);
-  const rows=Array.isArray(source) ? source : [source];
+  const bundle=source?.topics!==undefined;
+  const content=bundle ? source.topics : source;
+  const rows=Array.isArray(content) ? content : [content];
+  if (!bundle && rows.length===1 && bytes>8192) throw new Error('単独のお題は8 KiB以内です。');
+  const goodbyes=bundle && source.goodbyes!==undefined ? parseGoodbyes(source.goodbyes) : null;
   if (!rows.length || rows.length>30) throw new Error('お題は1〜30問です。');
   const topics=rows.map(parseTopic);
   const pairs=new Set(topics.map(t=>JSON.stringify([t.truth,t.lie].sort())));
   if (pairs.size!==topics.length) throw new Error('お題が重複しています。');
-  return new TopicDeck(topics);
+  return new TopicDeck(topics,goodbyes);
 }
 
 const roundId=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;

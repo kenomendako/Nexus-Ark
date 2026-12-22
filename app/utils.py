@@ -549,6 +549,14 @@ def _parse_chat_log_content(content: str, source_file: str, *, include_deleted: 
     return current_file_msgs
 
 
+def load_chat_log_projection(path: Path) -> str:
+    """移行・キャッシュを介さず、単一ファイルの表示対象だけを索引用に読む。"""
+    messages = _parse_chat_log_content(path.read_text(encoding="utf-8"), str(path), include_deleted=False)
+    return "\n\n".join(
+        f"## {msg['role']}:{msg['responder']}\n{msg['content']}" for msg in messages
+    )
+
+
 def load_chat_log(file_path: str, single_file_only: bool = False, *, include_deleted: bool = False) -> List[Dict[str, str]]:
     """
     (Definitive Edition v7: File-level Caching)

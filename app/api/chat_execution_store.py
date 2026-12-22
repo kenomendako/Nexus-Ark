@@ -58,9 +58,11 @@ _STATES = frozenset(
 )
 _TERMINAL_STATES = frozenset({"completed", "interrupted", "outcome_unknown", "failed", "cancelled"})
 _RECOVERY_ACTION_KINDS = frozenset({"restart", "continue", "projection"})
-_CONTINUE_STATES = frozenset(
+_CONTINUE_ACK_STATES = frozenset(
     {"accepted", "user_saved", "failed", "running", "postprocessing", "outcome_unknown"}
 )
+# 準備済み応答は継続の開始時だけ許可し、承認済みのまま投影可能な状態には残さない。
+_CONTINUE_STATES = _CONTINUE_ACK_STATES | {"response_ready"}
 _INSTRUMENTATION_VERSIONS = frozenset({"opaque-agent-v1", "opaque-agent-v2-prestart"})
 _RESTART_INSTRUMENTATION = "opaque-agent-v2-prestart"
 _OWNER_PRINCIPAL = "owner"
@@ -408,7 +410,7 @@ def _validate_document(document: Any) -> dict[str, Any]:
             action = actions.get(action_id)
             manifest = record.get("manifest")
             manifest_principal = manifest.get("principal") if isinstance(manifest, dict) else None
-            if (record["owner_released"] is not True or record["state"] not in _CONTINUE_STATES
+            if (record["owner_released"] is not True or record["state"] not in _CONTINUE_ACK_STATES
                     or not isinstance(manifest, dict)
                     or manifest.get("instrumentation_version") not in _INSTRUMENTATION_VERSIONS
                     or (manifest_principal != _OWNER_PRINCIPAL
@@ -575,7 +577,7 @@ class ChatExecutionStore:
         """新規送信のroom解放に使える、検証済みcontinue ackだけを返す。"""
         if record.get("continuation_acknowledged") is not True:
             return False
-        if record.get("owner_released") is not True or record["state"] not in _CONTINUE_STATES:
+        if record.get("owner_released") is not True or record["state"] not in _CONTINUE_ACK_STATES:
             return False
         manifest = record.get("manifest")
         if not isinstance(manifest, dict):
@@ -1089,7 +1091,9 @@ class ChatExecutionStore:
             self._ensure_owner_stopped(record, "chat_execution_continue")
 
             now = _now()
-            next_state = "outcome_unknown" if record["state"] in {"running", "postprocessing"} else record["state"]
+            next_state = record["state"]
+            if next_state in {"running", "response_ready", "postprocessing"}:
+                next_state = "outcome_unknown"
             updated = copy.deepcopy(record)
             updated.update(
                 {

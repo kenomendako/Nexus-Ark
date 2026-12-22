@@ -7,6 +7,7 @@
 """
 
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Any, Iterator
 from filelock import FileLock, Timeout
 
+_logger = logging.getLogger(__name__)
+
 # デフォルトのタイムアウト（秒）
 DEFAULT_LOCK_TIMEOUT = 10.0
 _LOCK_REGISTRY: dict[str, FileLock] = {}
@@ -22,19 +25,17 @@ _LOCK_REGISTRY_GUARD = threading.Lock()
 
 
 def get_file_lock(file_path: str, timeout: float = DEFAULT_LOCK_TIMEOUT) -> FileLock:
+    """同一ファイルの共有ロックを返す。timeout は新規作成時の既定値のみ。
+    操作ごとの待ち時間は acquire(timeout=...) に指定する。
     """
-    ファイルパスに対応するFileLockを取得する。
-    """
-    # パスを正規化（バックスラッシュ対策）
-    norm_path = Path(file_path).as_posix()
-    lock_path = f"{norm_path}.lock"
+    # 後から作業ディレクトリが変わっても同じ .lock を使う。大文字小文字は照合時だけ正規化。
+    lock_path = f"{Path(file_path).resolve()}.lock"
+    key = os.path.normcase(lock_path)
     with _LOCK_REGISTRY_GUARD:
-        lock = _LOCK_REGISTRY.get(lock_path)
+        lock = _LOCK_REGISTRY.get(key)
         if lock is None:
             lock = FileLock(lock_path, timeout=timeout)
-            _LOCK_REGISTRY[lock_path] = lock
-        else:
-            lock.timeout = timeout
+            _LOCK_REGISTRY[key] = lock
         return lock
 
 
@@ -83,19 +84,19 @@ def _atomic_json_write(
 def safe_append_text(file_path: str, text: str, encoding: str = "utf-8", timeout: float = DEFAULT_LOCK_TIMEOUT) -> bool:
     """ロック付きでテキストファイルへ追記する。"""
     file_path = Path(file_path).as_posix()
-    lock = get_file_lock(file_path, timeout)
+    lock = get_file_lock(file_path)
     try:
-        with lock:
+        with lock.acquire(timeout=timeout):
             path_obj = Path(file_path)
             path_obj.parent.mkdir(parents=True, exist_ok=True)
             with open(file_path, "a", encoding=encoding) as f:
                 f.write(text)
         return True
     except Timeout:
-        print(f"⚠️ [FileLock] 追記タイムアウト: {file_path}")
+        _logger.warning(f"[FileLock] 追記タイムアウト: {file_path}")
         raise
     except Exception as e:
-        print(f"❌ [FileLock] 追記エラー: {file_path} - {e}")
+        _logger.error(f"[FileLock] 追記エラー: {file_path} - {e}")
         raise
 
 
@@ -137,16 +138,16 @@ def safe_text_read(
     if not path_obj.exists():
         return default
 
-    lock = get_file_lock(file_path, timeout)
+    lock = get_file_lock(file_path)
     try:
-        with lock:
+        with lock.acquire(timeout=timeout):
             with open(file_path, "r", encoding=encoding) as f:
                 return f.read()
     except Timeout:
-        print(f"⚠️ [FileLock] テキスト読み込みタイムアウト: {file_path}")
+        _logger.warning(f"[FileLock] テキスト読み込みタイムアウト: {file_path}")
         raise
     except Exception as e:
-        print(f"❌ [FileLock] テキスト読み込みエラー: {file_path} - {e}")
+        _logger.error(f"[FileLock] テキスト読み込みエラー: {file_path} - {e}")
         raise
 
 
@@ -158,16 +159,16 @@ def safe_text_write(
 ) -> bool:
     """ロック付きでテキストファイルへアトミックに書き込む。"""
     file_path = Path(file_path).as_posix()
-    lock = get_file_lock(file_path, timeout)
+    lock = get_file_lock(file_path)
     try:
-        with lock:
+        with lock.acquire(timeout=timeout):
             _atomic_text_write(file_path, text, encoding=encoding)
         return True
     except Timeout:
-        print(f"⚠️ [FileLock] テキスト書き込みタイムアウト: {file_path}")
+        _logger.warning(f"[FileLock] テキスト書き込みタイムアウト: {file_path}")
         raise
     except Exception as e:
-        print(f"❌ [FileLock] テキスト書き込みエラー: {file_path} - {e}")
+        _logger.error(f"[FileLock] テキスト書き込みエラー: {file_path} - {e}")
         raise
 
 
@@ -175,14 +176,14 @@ def safe_text_write(
 def locked_file(file_path: str, timeout: float = DEFAULT_LOCK_TIMEOUT) -> Iterator[Path]:
     """対象ファイルのロックを保持したまま呼び出し側で読み書きする。"""
     file_path = Path(file_path).as_posix()
-    lock = get_file_lock(file_path, timeout)
+    lock = get_file_lock(file_path)
     try:
-        with lock:
+        with lock.acquire(timeout=timeout):
             path_obj = Path(file_path)
             path_obj.parent.mkdir(parents=True, exist_ok=True)
             yield path_obj
     except Timeout:
-        print(f"⚠️ [FileLock] ロック取得タイムアウト: {file_path}")
+        _logger.warning(f"[FileLock] ロック取得タイムアウト: {file_path}")
         raise
 
 
@@ -201,10 +202,10 @@ def safe_json_write(file_path: str, data: Any, timeout: float = DEFAULT_LOCK_TIM
     """
     # パスを正規化
     file_path = Path(file_path).as_posix()
-    lock = get_file_lock(file_path, timeout)
+    lock = get_file_lock(file_path)
     
     try:
-        with lock:
+        with lock.acquire(timeout=timeout):
             # --- [アトミック書き出し] ---
             # 直接 open(file_path, 'w') すると、書き込み途中でOSやプロセスが落ちた際に
             # ファイルが空(0 bytes)や破損状態になる。
@@ -214,10 +215,10 @@ def safe_json_write(file_path: str, data: Any, timeout: float = DEFAULT_LOCK_TIM
             return True
             
     except Timeout:
-        print(f"⚠️ [FileLock] タイムアウト: {file_path} (他のプロセスが使用中、{timeout}秒待機)")
+        _logger.warning(f"[FileLock] タイムアウト: {file_path} (他のプロセスが使用中、{timeout}秒待機)")
         raise
     except Exception as e:
-        print(f"❌ [FileLock] 書き出しエラー: {file_path} - {e}")
+        _logger.error(f"[FileLock] 書き出しエラー: {file_path} - {e}")
         raise
 
 
@@ -243,21 +244,21 @@ def safe_json_read(file_path: str, timeout: float = DEFAULT_LOCK_TIMEOUT, defaul
     if path_obj.stat().st_size == 0:
         return default if default is not None else {}
     
-    lock = get_file_lock(file_path, timeout)
+    lock = get_file_lock(file_path)
     
     try:
-        with lock:
+        with lock.acquire(timeout=timeout):
             with open(file_path, 'r', encoding='utf-8') as f:
                 return json.load(f)
                 
     except Timeout:
-        print(f"⚠️ [FileLock] 読み込みタイムアウト: {file_path} (他のプロセスが使用中)")
+        _logger.warning(f"[FileLock] 読み込みタイムアウト: {file_path} (他のプロセスが使用中)")
         raise
     except json.JSONDecodeError as e:
-        print(f"⚠️ [FileLock] JSONパースエラー: {file_path} - {e}")
+        _logger.warning(f"[FileLock] JSONパースエラー: {file_path} - {e}")
         raise
     except Exception as e:
-        print(f"❌ [FileLock] 読み込みエラー: {file_path} - {e}")
+        _logger.error(f"[FileLock] 読み込みエラー: {file_path} - {e}")
         raise
 
 
@@ -281,10 +282,10 @@ def safe_json_update(file_path: str, update_func, timeout: float = DEFAULT_LOCK_
         
         safe_json_update("data.json", add_item, default=[])
     """
-    lock = get_file_lock(file_path, timeout)
+    lock = get_file_lock(file_path)
     
     try:
-        with lock:
+        with lock.acquire(timeout=timeout):
             # 読み込み
             if Path(file_path).exists():
                 with open(file_path, 'r', encoding='utf-8') as f:
@@ -301,8 +302,8 @@ def safe_json_update(file_path: str, update_func, timeout: float = DEFAULT_LOCK_
             return True
             
     except Timeout:
-        print(f"⚠️ [FileLock] 更新タイムアウト: {file_path}")
+        _logger.warning(f"[FileLock] 更新タイムアウト: {file_path}")
         raise
     except Exception as e:
-        print(f"❌ [FileLock] 更新エラー: {file_path} - {e}")
+        _logger.error(f"[FileLock] 更新エラー: {file_path} - {e}")
         raise

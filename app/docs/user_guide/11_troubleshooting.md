@@ -48,6 +48,12 @@ Nexus ArkのVertex「APIキー」方式は、Google Cloud Projectを空欄にす
 
 Argon向け公式ガイドはPythonの`google-genai >= 2.30.1`を案内しています。対応するNexus Ark更新版ではSDK・送信形式を調整しますが、接続方式ごとのモデル開放は変わりません。Projectと`global`を指定しても404が続く場合は、Google Cloud側の同じProject・接続方式での提供範囲、利用権限、リージョンを確認してください。SDK更新だけで解消すると断定せず、キーの削除・再登録を繰り返す必要もありません。
 
+## Geminiでツール実行後に思考署名のエラーが出る
+
+Nexus Ark は `gemini-helium` と `gemini-4-helium` のどちらでも、ツールを呼び出したモデルに思考署名を返します。モデル名や接続先を切り替えると、切替前の署名は引き継ぎません。
+
+応答が中断しても、ツールの操作はすでに完了している場合があります。再試行の前に操作結果を確認してください。問題が続く場合はモデル名、接続方式、エラーの種類をお知らせください。署名の値やAPIキーは不要です。
+
 ## Gemini会話でResponseの添字エラーが出る
 
 `'Response' object is not subscriptable` が出る場合、Geminiの元のAPIエラーが

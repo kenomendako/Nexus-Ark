@@ -164,7 +164,7 @@ class _Candidates(list):
 
 
 def find_blocks(base_path: Path, keywords: list[str], exclude_recent_count: int,
-                exclude_since_date: str = "", *, checkpoint, use_cache: bool = True) -> list[dict]:
+                exclude_since_date: str = "", *, checkpoint, use_cache: bool = True, across_months: bool = False) -> list[dict]:
     """副作用のある抽選は行わず、世代を確認した日付降順の候補を返す。"""
     if not keywords:
         return []
@@ -175,7 +175,8 @@ def find_blocks(base_path: Path, keywords: list[str], exclude_recent_count: int,
         try:
             snapshot = scan.snapshot(checkpoint)
             found = []
-            for path, version, current, newest in snapshot:
+            remaining = exclude_recent_count
+            for path, version, current, newest in (reversed(snapshot) if across_months else snapshot):
                 checkpoint()
                 if not version.size:
                     continue
@@ -186,7 +187,12 @@ def find_blocks(base_path: Path, keywords: list[str], exclude_recent_count: int,
                     )
                 except (OSError, ValueError):
                     continue
-                if newest and exclude_recent_count > 0:
+                if across_months and current and remaining > 0:
+                    skip = min(count, remaining)
+                    remaining -= skip
+                    if skip:
+                        blocks = blocks[:-skip]
+                elif newest and not across_months and exclude_recent_count > 0:
                     if count <= exclude_recent_count:
                         continue
                     blocks = blocks[:-exclude_recent_count]
@@ -197,7 +203,10 @@ def find_blocks(base_path: Path, keywords: list[str], exclude_recent_count: int,
                         continue
                     folded = content.lower()
                     if any(term in folded for term in terms):
-                        found.append({"content": content, "date": stamp, "source": path.name})
+                        hit = {"content": content, "date": stamp, "source": path.name}
+                        if across_months:
+                            hit["position"] = i
+                        found.append(hit)
             if scan.snapshot(checkpoint) != snapshot:
                 continue
             found.sort(key=lambda block: block["date"] or "0000-00-00", reverse=True)

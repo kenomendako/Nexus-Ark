@@ -2,14 +2,6 @@ import {randomUUID, sha256Hex} from './crypto_compat.js';
 import {HeartbeatGame, TopicDeck, readDeck, sample} from './heartbeat_game.js';
 import {HeartbeatSerial} from './heartbeat_serial.js';
 
-const handGoodbyes=[
-  '……心地よい手だったよ。\n今日この書斎で過ごした時間を、少しだけ覚えていておくれ。\n……またいつでも、扉を叩くといい。',
-  '……いい握手だったよ。私の鼓動の嘘と真実、楽しんでもらえたかな？\nまたいつでも、この書斎へ遊びにおいで。',
-  '……ありがとう、温かな手だったよ。\n今日ここで聴いた私の鼓動を、どうか忘れないで。\n……また逢おう、客人。',
-];
-const parting='楽しい駆け引きだったよ。\nまたいつでも、この書斎の扉を叩いておくれ。';
-const handInvitation='……よければ最後に、その手を預けてくれるかい？';
-
 function node(tag, label, className='') {
   const item=document.createElement(tag);
   item.className=className;
@@ -126,7 +118,11 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
   const actions=node('div','','heartbeat-actions');
   const label=node('span','');
   const reset=button('リセット',()=>resetRound());
-  const exit=button('終了',()=>close());
+  const exit=button('終了',()=>{
+    if (game && !game.simulated && !window.confirm('鼓動ゲームを終了しますか？選択したお題と設定を破棄し、通常会話に戻ります。')) return;
+    close();
+  });
+  exit.className='text-button heartbeat-exit';
   const notice=node('p','','heartbeat-notice');
   notice.setAttribute('role','status');
   const controls=node('div','','heartbeat-setup');
@@ -135,24 +131,45 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
   file.accept='.json,application/json';
   const fileLabel=node('label','お題ファイル（任意）');
   fileLabel.append(file);
+  const sampleStatus='現在：仮のお題（本番用JSONを選んでください）';
+  const fileStatus=node('p',sampleStatus,'heartbeat-file-status');
+  fileStatus.setAttribute('role','status');
   const idle=node('input','');
   idle.type='checkbox';
   const imageLabel=node('label','');
-  imageLabel.append(idle,' StopWatch専用の待機画像を端末に送る（保存済みの瞬き・握手時の絵も使用）');
+  imageLabel.append(idle,' StopWatch専用の待機画像を端末に送る');
   const hand=node('input','');
   hand.type='checkbox';
   const handLabel=node('label','');
-  handLabel.append(hand,' 待機中の通常握手を有効にする（操作はルームに記録され、共通設定によりGoogleに判断を依頼します）');
+  handLabel.append(hand,' 待機中の通常握手を有効にする');
   const live=node('input','');
   live.type='checkbox';
   const liveLabel=node('label','');
-  liveLabel.append(live,' 結果のひと言と握手のお誘いを本人に任せる（PC練習も含め、ルームのシステムプロンプト・表情候補・今回のお題・その背景の思い出（あれば）・正解・回答・聴き直し回数を応答モデルに送信。コアメモリの送信設定がオンなら、その全文も送ります。外部送信・料金が発生する場合があります）');
+  liveLabel.append(live,' 結果のひと言と握手のお誘いを本人に任せる');
   const simulate=button('PCで練習',()=>begin(true));
   const connect=button('StopWatchを接続',()=>begin(false));
   const back=button('設定へ',()=>setup());
   bar.append(label,reset,back,exit);
-  controls.append(node('h2','HEAR MY LIES.'),node('p','1問または最大30問のJSONを選べます。複数問は一巡するまで重複しません。選ばない場合は、架空の練習問題を使います。台詞と選択は会話に保存されません。'),
-    fileLabel,imageLabel,handLabel,liveLabel,node('p','通常のUSBブリッジを閉じ、C152のポートを選んでください。'),simulate,connect);
+  connect.className='primary-button';
+  const presetStatus=node('span','','heartbeat-preset-status');
+  presetStatus.setAttribute('role','status');
+  const preset=button('本番設定を適用',()=>{
+    idle.checked=live.checked=true;
+    hand.checked=false;
+    presetStatus.textContent='本番設定を適用済み';
+  });
+  for (const option of [idle,live,hand]) {
+    option.onchange=()=>{ presetStatus.textContent=''; };
+  }
+  const details=node('details','');
+  details.append(node('summary','詳細・注意事項'),
+    node('p','1問または最大30問のJSONを選べます。複数問は一巡するまで重複しません。選ばない場合は、架空の練習問題を使います。台詞と選択は会話に保存されません。'),
+    node('p','待機画像：保存済みの瞬き・握手時の絵も使用。'),
+    node('p','結果のひと言と握手のお誘い：PC練習も含め、ルームのシステムプロンプト・表情候補・今回のお題・その背景の思い出（あれば）・正解・回答・聴き直し回数を応答モデルに送信。コアメモリの送信設定がオンなら、その全文も送ります。外部送信・料金が発生する場合があります。'),
+    node('p','通常のUSBブリッジを閉じ、C152のポートを選んでください。'),
+    handLabel,node('p','通常握手：操作はルームに記録され、共通設定によりGoogleに判断を依頼します。'));
+  controls.append(node('h2','HEAR MY LIES.'),fileLabel,fileStatus,preset,presetStatus,
+    imageLabel,liveLabel,details,connect,simulate);
   const context=node('header','','heartbeat-context');
   const intro=node('div','','heartbeat-intro');
   const steps=node('ol','','heartbeat-steps');
@@ -162,7 +179,6 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
 
   let room=null, link=null, game=null, ticket=0;
   let deck=new TopicDeck();
-  let previousGoodbye=null;
   let loading=false;
   const current=id=>room!==null && room===selected() && id===ticket;
   function stop() {
@@ -187,6 +203,9 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
     delete document.body.dataset.heartbeat;
     visual.inert=false;
     file.value='';
+    fileStatus.textContent=sampleStatus;
+    presetStatus.textContent='';
+    details.open=false;
     deck=new TopicDeck();
     idle.checked=hand.checked=live.checked=false;
     notice.textContent='';
@@ -210,17 +229,20 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
     const id=++ticket;
     deck=new TopicDeck();
     loading=true;
+    notice.textContent='';
+    fileStatus.textContent='読み込み中…';
     simulate.disabled=connect.disabled=true;
     try {
       if (input && input.size>128*1024) throw new Error();
-      const loaded=input ? readDeck(await input.text()) : new TopicDeck();
-      if (input && loaded.topics.length===1 && input.size>8192) throw new Error();
+      const loaded=input ? readDeck(await input.text(),input.size) : new TopicDeck();
       if (!current(id)) return;
       deck=loaded;
-      notice.textContent=input ? 'お題を'+deck.topics.length+'問読み込みました。' : '';
+      const extra=deck.goodbyes ? '・別れの挨拶あり' : '';
+      fileStatus.textContent=input ? '読み込み済み：全'+deck.topics.length+'問'+extra+'（'+input.name+'）' : sampleStatus;
     } catch {
       if (!current(id)) return;
       file.value='';
+      fileStatus.textContent=sampleStatus;
       notice.textContent='お題を読み込めません。形式を確認してください。現在は練習問題です。';
     } finally {
       if (current(id)) loading=simulate.disabled=connect.disabled=false;
@@ -291,11 +313,7 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
       } else system(g.simulated ? 'AとBの話を聞いて、嘘を選んでください。' : '手の印を長押しして、二つの鼓動から嘘を見破ってください。');
       if (g.simulated) act('長押しで開始を再現','start');
     } else if (phase==='goodbye') {
-      let line=parting;
-      if (g.shookHands) {
-        const choices=handGoodbyes.filter(text=>text!==previousGoodbye);
-        line=previousGoodbye=choices[Math.floor(Math.random()*choices.length)];
-      }
+      const line=deck.nextGoodbye(g.shookHands);
       const goodbye=row(speaker,line,'assistant',VOICE_MS);
       const duration=goodbye.querySelector('.heartbeat-voice').childElementCount*VOICE_MS;
       system('体験はこれで終了です。ありがとうございました。')
@@ -328,8 +346,11 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
           verdict.querySelector('.message-bubble').append(summary);
         }
         if (phase==='invited' || phase==='accepted') {
-          const line=g.reaction?.invitation?.trim() || (g.linger ? handInvitation : '');
-          if (line) row(speaker,line,'assistant',phase==='invited' ? VOICE_MS : 0);
+          const line=g.reaction?.invitation?.trim() || (g.linger ? deck.invitation : '');
+          if (line) {
+            const invite=row(speaker,line,'assistant',phase==='invited' ? VOICE_MS : 0);
+            invite.querySelector('.message-text').style.whiteSpace='pre-line';
+          }
         }
         if (phase==='invited') {
           system(speaker+'が手を差し出しています。よければ手の印を長押ししてください。');
@@ -339,9 +360,6 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
             actions.append(button('握手せずに終える',()=>g.skipInvitation(round)));
           }
         } else if (phase==='accepted') system('握手を交わしました。');
-        else if (!g.reaction && g.finale && (phase==='farewell' || (phase==='revealed' && g.linger))) {
-          system('固定の台詞でお届けしています。');
-        }
       }
     } else {
       const beforeB=['play_A','next'].includes(g.stage);
@@ -437,7 +455,7 @@ export function mountHeartbeat({api, selected, available, speakerName, present})
     visual.inert=true;
     panel.hidden=false;
     setup();
-    simulate.focus();
+    file.focus();
   };
   for (const event of ['dragenter','dragover','drop']) {
     conversation.addEventListener(event,e=>{

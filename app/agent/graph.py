@@ -18,7 +18,7 @@ from langgraph.graph import StateGraph, END, START, add_messages
 
 import chat_latency
 from agent.retrieval_budget import DECISION_SECONDS, run_decision
-from agent import retrieval_planner, decision_runtime, log_blocks, parallel_reads
+from agent import retrieval_planner, decision_runtime, log_blocks, parallel_reads, monthly_log_index
 from agent.retrieval_planner import skip_locally as _should_skip_retrieval_locally
 from agent.prompts import (
     CORE_PROMPT_TEMPLATE,
@@ -343,8 +343,16 @@ def _is_gemini_3_flash_family(model_name: str) -> bool:
     )
 
 def _is_gemini_3_signature_compatible(model_name: str) -> bool:
-    # 既存の呼び出し元・テスト名を保ったまま、Gemini 3以降へ判定範囲を広げる。
+    # 旧呼び出し元との互換用。世代番号のないモデルも共通の判定を使う。
     return supports_thought_signatures(model_name)
+
+
+def _signature_origin_matches(extra: dict, target_model: str, connection_id: str) -> bool:
+    """署名はパスを含む正規化名と接続の両方が一致する場合だけ再利用する。"""
+    origin = normalize_model_name(extra.get(_GEMINI_SIGNATURE_MODEL_KEY, ""))
+    return bool(origin and origin == target_model
+                and extra.get(_GEMINI_SIGNATURE_CONNECTION_KEY, "developer") == connection_id)
+
 
 def _strip_gemini_thought_signatures(messages: list) -> int:
     """別モデルへ渡せない Gemini thought signature を送信前履歴から除去する。"""
@@ -437,7 +445,7 @@ def _flatten_tool_call_history_for_model(messages: list, model_name: str, connec
     """モデル境界を越える署名付き／未署名tool call履歴を平文へ変換する。
 
     送信対象の複製だけを変換し、Stateが保持する元のメッセージには触れない。
-    Gemini 3以降では先頭tool callの署名と生成モデル由来が一致する場合だけ
+    署名対応モデルでは先頭tool callの署名と生成元モデル・接続が一致する場合だけ
     functionCall/ToolMessageを維持する（並列呼出しの後続partに署名がない正規形を含む）。
     単一署名を並列呼出しへ複製することはしない。
     """
@@ -453,19 +461,17 @@ def _flatten_tool_call_history_for_model(messages: list, model_name: str, connec
             additional_kwargs = getattr(message, "additional_kwargs", {}) or {}
             raw_signature = additional_kwargs.get(_GEMINI_SIGNATURES_KEY)
             signature_by_id = tool_signature_map(raw_signature, tool_calls) if raw_signature else {}
-            origin_model = normalize_model_name(additional_kwargs.get(_GEMINI_SIGNATURE_MODEL_KEY, ""))
+            origin_model = additional_kwargs.get(_GEMINI_SIGNATURE_MODEL_KEY)
             first_call_id = str(tool_calls[0].get("id") or "") if tool_calls else ""
             first_call_signed = bool(first_call_id and first_call_id in signature_by_id)
-            origin_connection = additional_kwargs.get(_GEMINI_SIGNATURE_CONNECTION_KEY, "developer")
-            origin_matches = bool(origin_model) and origin_model == target_model and origin_connection == connection_id
+            origin_matches = _signature_origin_matches(additional_kwargs, target_model, connection_id)
 
-            if target_requires_signature:
-                # Geminiの並列functionCallは先頭partにだけthought_signatureが付くことがある。
-                # 先頭callの署名と生成モデル由来が一致すれば、後続callの署名欠落は正規形として保持する。
-                should_flatten = not (first_call_signed and origin_matches)
-            else:
-                # 思考署名を理解しない別モデルへ署名付きfunctionCallを持ち越さない。
-                should_flatten = bool(raw_signature or origin_model)
+            # 未登録の別名でも、同じモデル・接続から受け取った先頭callの署名を保持する。
+            # 署名のない通常の他社モデルのtool callには影響させない。
+            trusted_signature = first_call_signed and origin_matches and (
+                target_requires_signature or supports_thought_signatures(target_model, observed=True)
+            )
+            should_flatten = bool(target_requires_signature or raw_signature or origin_model) and not trusted_signature
 
             if should_flatten or force_plain:
                 prepared.append(_plainify_unsigned_tool_call(message, tool_calls))
@@ -480,6 +486,8 @@ def _flatten_tool_call_history_for_model(messages: list, model_name: str, connec
                 if signature_by_id:
                     copied.additional_kwargs = dict(getattr(copied, "additional_kwargs", {}) or {})
                     copied.additional_kwargs[_GEMINI_SIGNATURES_KEY] = signature_by_id
+                elif not target_requires_signature:
+                    _strip_gemini_thought_signatures([copied])
                 prepared.append(copied)
             continue
 
@@ -488,11 +496,14 @@ def _flatten_tool_call_history_for_model(messages: list, model_name: str, connec
             # 変換したAIMessageに対応するIDだけを平坦化し、別の正常なToolMessageは保護する。
             if call_id in flattened_ids or force_plain:
                 prepared.append(_plainify_tool_result(message, flattened_names.get(call_id, "")))
-            else:
-                prepared.append(copy.deepcopy(message))
-            continue
+                continue
 
-        prepared.append(copy.deepcopy(message))
+        copied = copy.deepcopy(message)
+        # ツール呼び出しのない履歴には別モデルの署名を持ち越さない。
+        extra = getattr(copied, "additional_kwargs", None) or {}
+        if extra and (not target_requires_signature or not _signature_origin_matches(extra, target_model, connection_id)):
+            _strip_gemini_thought_signatures([copied])
+        prepared.append(copied)
 
     return prepared
 
@@ -1378,11 +1389,21 @@ def retrieval_node(state: AgentState, *, prepared_plan=None):
                 _checkpoint_lite_scope()
             return memory, knowledge, count
 
+        monthly = bool(room_name) and state.get("generation_config", {}).get(
+            "enable_monthly_log_semantic_search") is True
+
         def logs(check):
-            return _read_keyword_blocks(keyword_query.split(), room_name, exclude_count, exclude_since_date, check)
+            if not monthly:
+                return _read_keyword_blocks(keyword_query.split(), room_name, exclude_count, exclude_since_date, check)
+            root = Path(constants.ROOMS_DIR) / room_name
+            with chat_latency.span("keyword"):
+                blocks = log_blocks.find_blocks(root, keyword_query.split(), exclude_count,
+                                                exclude_since_date, checkpoint=check, across_months=True)
+            matches = monthly_log_index.bounded_search(root, rag_query, exclude_count, exclude_since_date, check)
+            return blocks, matches
 
         with chat_latency.span("search_pair"):
-            if keyword_query:
+            if keyword_query or monthly:
                 vector_results, blocks = parallel_reads.pair(vectors, logs, _checkpoint_lite_scope)
             else:
                 vector_results, blocks = vectors(), []
@@ -1405,7 +1426,14 @@ def retrieval_node(state: AgentState, *, prepared_plan=None):
                 matched_entities = em_manager.search_entries_detailed(entity_search_keywords, limit=3)
             _checkpoint_lite_scope()
 
-        if keyword_query:
+        if monthly:
+            blocks, matches = blocks
+            selected = log_blocks.select_blocks(blocks, checkpoint=_checkpoint_lite_scope)
+            conversation = monthly_log_index.combine(selected, matches)
+            _checkpoint_lite_scope()
+            if conversation:
+                results.append(conversation)
+        elif keyword_query:
             kw_results = log_blocks.select_blocks(blocks, checkpoint=_checkpoint_lite_scope)
             _checkpoint_lite_scope()
             if kw_results:
@@ -3103,7 +3131,6 @@ def agent_node(state: AgentState):
     # 以前は空応答の原因と考えてスキップしていたが、逆に署名欠落が不安定の原因だった。
     model_name_for_agent = state.get('model_name', '')
     is_gemini_3_flash = _is_gemini_3_flash_family(model_name_for_agent)
-    is_gemini_3_signature_compatible = _is_gemini_3_signature_compatible(model_name_for_agent)
 
     turn_context = signature_manager.get_turn_context(
         current_room,
@@ -3112,6 +3139,10 @@ def agent_node(state: AgentState):
     ) or {}
     stored_gemini_signatures = turn_context.get("gemini_function_call_thought_signatures")
     stored_tool_calls = turn_context.get("last_tool_calls")
+    # get_turn_context はモデルと接続が一致した記録だけを返す。
+    signature_compatible = supports_thought_signatures(
+        model_name_for_agent, observed=bool(stored_gemini_signatures),
+    )
 
     # デバッグ: 署名復元プロセスの確認
     if state.get("debug_mode", False):
@@ -3119,11 +3150,11 @@ def agent_node(state: AgentState):
         print(f"  - stored_gemini_signatures: {stored_gemini_signatures is not None}")
         print(f"  - stored_tool_calls: {len(stored_tool_calls) if stored_tool_calls else 0}件")
         print(f"  - messages_for_agent 内の AIMessage 数: {sum(1 for m in messages_for_agent if isinstance(m, AIMessage))}")
-        print(f"  - signature_compatible_model: {is_gemini_3_signature_compatible}")
+        print(f"  - signature_compatible_model: {signature_compatible}")
 
     signature_restored = False
     skipped_by_human = False
-    if is_gemini_3_signature_compatible and (stored_gemini_signatures or stored_tool_calls):
+    if signature_compatible and (stored_gemini_signatures or stored_tool_calls):
         # メッセージを後ろから走査
         for i, msg in enumerate(reversed(messages_for_agent)):
             actual_idx = len(messages_for_agent) - 1 - i
@@ -3145,13 +3176,9 @@ def agent_node(state: AgentState):
                 # 既に同一生成モデル由来の署名を持っている場合は上書きしない。
                 # 由来不明／別モデル由来の署名は、同一モデルのTurn Contextだけで補完する。
                 has_sig = msg.additional_kwargs.get(_GEMINI_SIGNATURES_KEY) if msg.additional_kwargs else None
-                existing_origin = normalize_model_name(
-                    msg.additional_kwargs.get(_GEMINI_SIGNATURE_MODEL_KEY, "")
-                    if msg.additional_kwargs
-                    else ""
+                trusted_sig = has_sig and _signature_origin_matches(
+                    msg.additional_kwargs, normalize_model_name(model_name_for_agent), signature_connection_id,
                 )
-                trusted_sig = bool(has_sig and existing_origin == normalize_model_name(model_name_for_agent)
-                                   and msg.additional_kwargs.get(_GEMINI_SIGNATURE_CONNECTION_KEY, "developer") == signature_connection_id)
                 if stored_gemini_signatures and not trusted_sig:
                     if not msg.additional_kwargs: msg.additional_kwargs = {}
 
@@ -3172,21 +3199,14 @@ def agent_node(state: AgentState):
                 # 最初に見つかった（最新の）AIMessageのみを対象とする
                 break
 
-    elif not is_gemini_3_signature_compatible:
-        stripped_count = _strip_gemini_thought_signatures(messages_for_agent)
-        if stripped_count and state.get("debug_mode", False):
-            print(
-                "  - [GEMINI3_DEBUG] 非Gemini 3系モデル送信のため、"
-                f"履歴内の思考署名 {stripped_count}件を除去しました。"
-            )
-
+    # ここでは署名を除去しない。factoryが選んだ実モデルの確定後に送信用の複製を検査する。
     if state.get("debug_mode", False):
         if signature_restored:
             print(f"  - 署名復元結果: 成功 (Turn Context 適用)")
         elif skipped_by_human:
              print(f"  - 署名復元結果: (新規ユーザープロンプトのためスキップ)")
-        elif not is_gemini_3_signature_compatible:
-            print(f"  - 署名復元結果: スキップ（送信モデルがGemini 3系ではないため）")
+        elif not signature_compatible:
+            print(f"  - 署名復元結果: スキップ（署名対応を確認できないため）")
         else:
             print(f"  - 署名復元結果: スキップ（適切な対象が見つからないか、署名不要）")
 
@@ -3268,7 +3288,7 @@ def agent_node(state: AgentState):
         _get_llm_model_name(llm, model_name_for_agent)
     )
     # 以降の送信境界判定は、factoryが実際に選んだ生成モデルへ揃える。
-    is_gemini_3_signature_compatible = supports_thought_signatures(actual_signature_model)
+    signature_compatible = supports_thought_signatures(actual_signature_model)
 
     # --- 【2026-01-20】Gemini 3 Flash: Automatic Function Calling (AFC) 無効化 ---
     # llm.bind() を使って invoke 時にパラメータを注入する。
@@ -3445,7 +3465,7 @@ def agent_node(state: AgentState):
                 cleaned_messages.append(msg)
         messages_for_agent = cleaned_messages
 
-    # Gemini 3以降では、未署名／由来不一致のfunctionCallとそれに対応するToolMessageを
+    # 署名対応モデルでは、未署名／由来不一致のfunctionCallとそれに対応するToolMessageを
     # そのまま送ると400になる。呼び出し名・引数・結果を送信履歴の平文へ残し、SDKが不正な
     # functionCall/ToolMessageを組み立てない境界にする。
     messages_for_agent = _flatten_tool_call_history_for_model(
@@ -3453,14 +3473,6 @@ def agent_node(state: AgentState):
         actual_signature_model,
         connection_id=signature_connection_id,
     )
-
-    if not is_gemini_3_signature_compatible:
-        stripped_count = _strip_gemini_thought_signatures(messages_for_agent)
-        if stripped_count and state.get("debug_mode", False):
-            print(
-                "  - [Cross Model Signature Guard] 非Gemini 3系モデル送信前に、"
-                f"思考署名 {stripped_count}件を除去しました。"
-            )
 
     if explicit_cache_context:
         before_count = len(messages_for_agent)
@@ -3471,7 +3483,7 @@ def agent_node(state: AgentState):
         )
 
     # --- [Gemini 3 DEBUG] 送信前のメッセージ履歴構造を出力 ---
-    if state.get("debug_mode", False) and is_gemini_3_signature_compatible:
+    if state.get("debug_mode", False) and signature_compatible:
         print(f"\n--- [GEMINI3_DEBUG] 送信メッセージ構造 ({len(messages_for_agent)}件) ---")
         # 要約メッセージの位置を検出して先頭に表示
         summary_pos = None
@@ -3844,7 +3856,9 @@ def agent_node(state: AgentState):
             all_tool_calls_chunks,
         ) if captured_signature else {}
         response_additional_kwargs = getattr(response, "additional_kwargs", None)
-        if all_tool_calls_chunks and is_gemini_3_signature_compatible:
+        if all_tool_calls_chunks and supports_thought_signatures(
+            actual_signature_model, observed=bool(normalized_captured_signature),
+        ):
             # 署名mapがSDKの別フィールドに現れる応答でも、現在turnの生成元は保持する。
             # 次回送信時に別モデル由来のtool callと誤認して復元しないためのmarker。
             additional_kwargs[_GEMINI_SIGNATURE_MODEL_KEY] = actual_signature_model

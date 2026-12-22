@@ -1,1 +1,23 @@
-{"signatures":[{"keyid":"ac129c5c250bff66c3e99994e9b17d121a7a2adce2cfd1f952cfcbf960bd7777","sig":"8b991edd977dba2c96eac42d1281a1b7a2dc98117a7ee791fc37a0c4ceb09ded3e6425cbe324f67163b11183a1541fbe22c87e96c0e3ae2db733e5065602600d"}],"signed":{"_type":"timestamp","expires":"2027-12-18T07:04:38Z","meta":{"snapshot.json":{"hashes":{"sha256":"fcaf2120f4d5091dd722ae257dc8e7c67c472610d988aa6b5fc531978c41cc83"},"length":473,"version":171}},"spec_version":"1.0.31","version":172}}
+{
+ "signatures": [
+  {
+   "keyid": "ac129c5c250bff66c3e99994e9b17d121a7a2adce2cfd1f952cfcbf960bd7777",
+   "sig": "ce459888e77935728b30e0396121f0a4ce286c5e365b522c84a26a2f245a1a392f06f274abc5037a07288b409c982a35ce2ccdce048687dd8f9011deccc0f40e"
+  }
+ ],
+ "signed": {
+  "_type": "timestamp",
+  "expires": "2027-12-22T14:48:06Z",
+  "meta": {
+   "snapshot.json": {
+    "hashes": {
+     "sha256": "cf299f99fe7f83292b7ae46fc3848e04c0bd3c17852d67d10b2f089a3e455897"
+    },
+    "length": 562,
+    "version": 172
+   }
+  },
+  "spec_version": "1.0.31",
+  "version": 173
+ }
+}
