@@ -23,6 +23,10 @@ from file_lock_utils import locked_file
 from settings_backup_manager import create_layered_settings_backup
 from settings_snapshot import assert_expected_value_hashes, read_settings_json
 from chat_log_compat import LegacyChatWriteBlocked, assert_room_rewrite_allowed, restore_legacy_log
+from room_config_utils import (
+    _room_name_key, build_room_profile, deep_merge, normalize_folder,
+    validate_profile_id, validate_room_name,
+)
 
 # スレッドセーフなファイル操作のためのロック
 # 版照合を保持したまま既存保存処理へ再入する呼び出しも排他する。
@@ -226,17 +230,7 @@ PROFILE_FIELDS = ("room_name", "user_display_name", "agent_display_name", "descr
 
 
 def _validated_room_name(name: str) -> str:
-    name = name.strip()
-    folder = re.sub(r'[\\/:*?"<>|]', '', name.replace(" ", "_"))
-    if (not folder or folder.endswith(".") or ".." in folder or is_system_room_dir(folder)
-            or PureWindowsPath(folder).is_reserved() or len(folder.encode("utf-8")) > 240
-            or any(ord(char) < 32 or ord(char) == 127 for char in name)):
-        raise ValueError("ルーム名を確認してください。")
-    return name
-
-
-def _room_name_key(name: str) -> str:
-    return unicodedata.normalize("NFC", name.strip()).casefold()
+    return validate_room_name(name, is_system_room_dir)
 
 
 def _assert_unique_room_name(name: str, *, except_room: str = "") -> None:
@@ -312,9 +306,7 @@ def save_imported_room(room_name, user_display_name, description, messages, *, s
 
 
 def _room_profile_path(room_id: str) -> Path:
-    if (not room_id or room_id != Path(room_id).name or "\\" in room_id
-            or ".." in room_id or is_system_room_dir(room_id)):
-        raise FileNotFoundError("対象のルームを確認できません。")
+    validate_profile_id(room_id, is_system_room_dir)
     root = Path(constants.ROOMS_DIR).resolve()
     directory = root / room_id
     path = directory / "room_config.json"
@@ -324,10 +316,7 @@ def _room_profile_path(room_id: str) -> Path:
 
 
 def _room_profile(room_id: str, config: dict) -> dict:
-    fields = {key: config.get(key, "") for key in PROFILE_FIELDS}
-    fields = {key: value if isinstance(value, str) else "" for key, value in fields.items()}
-    data = json.dumps(fields, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    return {"room_id": room_id, **fields, "revision": hashlib.sha256(data).hexdigest()}
+    return build_room_profile(room_id, config, PROFILE_FIELDS)
 
 
 def read_room_profile(room_id: str) -> dict:
@@ -406,15 +395,7 @@ def is_system_room_dir(folder_name: str) -> bool:
     return bool(folder_name) and (folder_name.startswith(".") or folder_name in SYSTEM_ROOM_DIR_NAMES)
 
 def normalize_room_folder_for_migration(folder_name: str) -> str:
-    """旧環境からの移行時に、既知の標準ペルソナ表記ゆれを現在のフォルダ名へ寄せる。"""
-    if not isinstance(folder_name, str):
-        return folder_name
-    import unicodedata
-
-    normalized_name = unicodedata.normalize("NFC", folder_name)
-    if normalized_name in OLIVIE_ROOM_NAME_ALIASES:
-        return "Olivie"
-    return folder_name
+    return normalize_folder(folder_name, OLIVIE_ROOM_NAME_ALIASES)
 
 def normalize_migrated_config_room_references(config: dict, room_name_map: Dict[str, str]) -> bool:
     """
@@ -1362,13 +1343,6 @@ def update_room_config(
             else None
         )
         
-        def deep_merge(target, source):
-            for k, v in source.items():
-                if isinstance(v, dict) and k in target and isinstance(target[k], dict):
-                    deep_merge(target[k], v)
-                else:
-                    target[k] = v
-                    
         touched_override_keys = set()
         for k, v in updates.items():
             if k == EMOTION_DEFINITIONS_KEY:

@@ -10,6 +10,16 @@ import traceback
 import config_manager
 from watchlist_manager import WatchlistManager, CHECK_INTERVAL_OPTIONS
 
+from tools._watchlist_helpers import (
+    _extract_watch_content,
+    _filter_watch_entries,
+    _find_watch_entry,
+    _format_group_schedule,
+    _format_watchlist,
+    _group_interval_error,
+    _normalize_interval,
+)
+
 # Tavilyが利用可能かチェック
 try:
     from langchain_tavily import TavilyExtract
@@ -34,18 +44,7 @@ def _fetch_url_content(url: str) -> tuple[bool, str]:
             )
             results = extractor.invoke({"urls": [url]})
             
-            if results and isinstance(results, dict) and "results" in results:
-                for result in results["results"]:
-                    content = result.get("raw_content", result.get("content", ""))
-                    if content:
-                        return True, content[:10000]  # 10000文字に制限
-            elif results and isinstance(results, list):
-                for result in results:
-                    content = result.get("raw_content", result.get("content", ""))
-                    if content:
-                        return True, content[:10000]
-            
-            return False, "コンテンツを抽出できませんでした"
+            return _extract_watch_content(results)
             
         except Exception as e:
             print(f"  - Tavily Extractエラー: {e}")
@@ -97,8 +96,7 @@ def add_to_watchlist(url: str, name: str, room_name: str, check_interval: str = 
             return f"このURLは既にウォッチリストに登録されています: {existing['name']}"
         
         # 有効なintervalかチェック
-        if check_interval not in CHECK_INTERVAL_OPTIONS:
-            check_interval = "manual"
+        check_interval = _normalize_interval(check_interval, CHECK_INTERVAL_OPTIONS)
         
         entry = manager.add_entry(url=url, name=name, check_interval=check_interval)
         
@@ -127,11 +125,7 @@ def remove_from_watchlist(url_or_name: str, room_name: str) -> str:
         entries = manager.get_entries()
         
         # URLまたは名前で検索
-        target = None
-        for entry in entries:
-            if entry["url"] == url_or_name or entry["name"] == url_or_name:
-                target = entry
-                break
+        target = _find_watch_entry(entries, url_or_name)
         
         if not target:
             return f"指定されたURL/名前はウォッチリストに見つかりませんでした: {url_or_name}"
@@ -162,19 +156,7 @@ def get_watchlist(room_name: str) -> str:
         manager = WatchlistManager(room_name)
         entries = manager.get_entries_for_ui()
         
-        if not entries:
-            return "ウォッチリストは空です。`add_to_watchlist`ツールでURLを追加できます。"
-        
-        lines = ["📋 **ウォッチリスト**\n"]
-        for i, entry in enumerate(entries, 1):
-            status = "✅" if entry.get("enabled", True) else "⏸️"
-            lines.append(f"{i}. {status} **{entry['name']}**")
-            lines.append(f"   - URL: {entry['url']}")
-            lines.append(f"   - 頻度: {entry.get('interval_display', '手動')}")
-            lines.append(f"   - 最終確認: {entry.get('last_checked_display', '未チェック')}")
-            lines.append("")
-        
-        return "\n".join(lines)
+        return _format_watchlist(entries)
         
     except Exception as e:
         traceback.print_exc()
@@ -202,7 +184,7 @@ def check_watchlist(room_name: str, url_filter: str = None) -> str:
         
         # フィルタリング
         if url_filter:
-            entries = [e for e in entries if url_filter in e["url"] or url_filter in e["name"]]
+            entries = _filter_watch_entries(entries, url_filter)
             if not entries:
                 return f"指定されたURL/名前が見つかりません: {url_filter}"
         
@@ -262,11 +244,7 @@ def update_watchlist_interval(url_or_name: str, check_interval: str, room_name: 
         manager = WatchlistManager(room_name)
         entries = manager.get_entries()
         
-        target = None
-        for entry in entries:
-            if entry["url"] == url_or_name or entry["name"] == url_or_name:
-                target = entry
-                break
+        target = _find_watch_entry(entries, url_or_name)
         
         if not target:
             return f"指定されたURL/名前が見つかりません: {url_or_name}"
@@ -305,8 +283,7 @@ def create_watchlist_group(
         manager = WatchlistManager(room_name)
         
         # 有効なintervalかチェック
-        if check_interval not in CHECK_INTERVAL_OPTIONS:
-            check_interval = "manual"
+        check_interval = _normalize_interval(check_interval, CHECK_INTERVAL_OPTIONS)
         
         group = manager.add_group(name=name, description=description, check_interval=check_interval)
         
@@ -336,11 +313,7 @@ def add_entry_to_group(url_or_name: str, group_name: str, room_name: str) -> str
         
         # エントリを検索
         entries = manager.get_entries()
-        target_entry = None
-        for entry in entries:
-            if entry["url"] == url_or_name or entry["name"] == url_or_name:
-                target_entry = entry
-                break
+        target_entry = _find_watch_entry(entries, url_or_name)
         
         if not target_entry:
             return f"指定されたURL/名前が見つかりません: {url_or_name}"
@@ -378,11 +351,9 @@ def update_group_schedule(group_name: str, check_interval: str, room_name: str) 
     """
     try:
         # daily_HH:MM形式をサポート
-        base_interval = check_interval.split("_")[0] if "_" in check_interval else check_interval
-        if base_interval not in ["manual", "hourly", "daily"]:
-            if check_interval not in CHECK_INTERVAL_OPTIONS:
-                valid_options = ", ".join(CHECK_INTERVAL_OPTIONS.keys())
-                return f"[エラー] 無効な巡回頻度です。有効なオプション: {valid_options}"
+        error = _group_interval_error(check_interval, CHECK_INTERVAL_OPTIONS)
+        if error:
+            return error
         
         manager = WatchlistManager(room_name)
         
@@ -395,14 +366,7 @@ def update_group_schedule(group_name: str, check_interval: str, room_name: str) 
         success, updated_count = manager.update_group_interval(group["id"], check_interval)
         
         if success:
-            interval_display = check_interval
-            if check_interval in CHECK_INTERVAL_OPTIONS:
-                interval_display = CHECK_INTERVAL_OPTIONS[check_interval]
-            elif check_interval.startswith("daily_"):
-                time_part = check_interval.split("_")[1]
-                interval_display = f"毎日 {time_part}"
-            
-            return f"✅ グループ「{group_name}」の巡回時刻を変更しました:\n- 新しい頻度: {interval_display}\n- 更新されたエントリー: {updated_count}件"
+            return _format_group_schedule(group_name, check_interval, updated_count, CHECK_INTERVAL_OPTIONS)
         else:
             return "更新に失敗しました"
         

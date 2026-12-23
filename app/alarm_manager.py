@@ -12,6 +12,14 @@ import requests
 import gc
 import ctypes
 import config_manager
+import alarm_schedule_utils
+from alarm_schedule_utils import (
+    _format_notification_failure,
+    _notification_result,
+    is_alarm_due,
+    should_trigger_autonomous_action,
+)
+from datetime_utils import parse_iso_datetime
 import constants
 import room_manager
 import gemini_api
@@ -73,12 +81,7 @@ def _maintenance_status_path() -> Path:
 
 
 def _parse_maintenance_timestamp(value: str) -> datetime.datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.datetime.fromisoformat(str(value))
-    except Exception:
-        return None
+    return parse_iso_datetime(value)
 
 
 def _is_dream_failure_result(result: Any) -> bool:
@@ -283,12 +286,7 @@ def _save_delegation_wake_state(data: dict[str, Any]) -> None:
 
 
 def _parse_iso_datetime(value: Any) -> datetime.datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.datetime.fromisoformat(str(value))
-    except Exception:
-        return None
+    return parse_iso_datetime(value)
 
 
 def _should_wake_on_delegation_complete(room_name: str, task: dict[str, Any]) -> tuple[bool, str]:
@@ -770,56 +768,10 @@ def check_duplicate_alarm(alarm_data: dict) -> Dict[str, Any] | None:
 
 
 def find_duplicate_alarm(alarm_data: dict, existing_alarms) -> Dict[str, Any] | None:
-    """
-    同一ルーム、同一時刻において、実質的にスケジュールが重なるアラームが既に存在するかチェックする。
-    例：毎週月曜のアラームがあるときに、単発で「明日の月曜」を設定しようとした場合も重複とみなす。
-    """
-    
-    target_time = alarm_data.get("time")
-    target_character = alarm_data.get("character")
-    target_date = alarm_data.get("date")
-    target_days = set(alarm_data.get("days", []))
-    
-    # ターゲットが単発日付の場合、その曜日を算出
-    target_date_day = None
-    if target_date:
-        try:
-            target_date_day = datetime.datetime.strptime(target_date, "%Y-%m-%d").strftime("%a").lower()
-        except:
-            pass
-    
-    for alarm in existing_alarms:
-        if (alarm.get("time") == target_time and 
-            alarm.get("character") == target_character):
-            
-            existing_date = alarm.get("date")
-            existing_days = set(alarm.get("days", []))
-            
-            # 1. 両方単発日付の場合 -> 日付が一致すれば重複
-            if target_date and existing_date:
-                if target_date == existing_date:
-                    return alarm
-                continue
-            
-            # 2. 両方繰り返し（曜日）の場合 -> 曜日に重なりがあれば重複
-            if not target_date and not existing_date:
-                if target_days.intersection(existing_days):
-                    return alarm
-                continue
+    return alarm_schedule_utils.find_duplicate_alarm(
+        alarm_data, existing_alarms, datetime_type=datetime.datetime,
+    )
 
-            # 3. 混合（一方が単発、他方が繰り返し）の場合
-            if target_date: # 新規が単発、既存が繰り返し
-                if target_date_day in existing_days:
-                    return alarm
-            else: # 新規が繰り返し、既存が単発
-                try:
-                    existing_date_day = datetime.datetime.strptime(existing_date, "%Y-%m-%d").strftime("%a").lower()
-                    if existing_date_day in target_days:
-                        return alarm
-                except:
-                    pass
-                    
-    return None
 
 def add_alarm_entry(alarm_data: dict):
     global alarms_data_global
@@ -983,34 +935,6 @@ def _summarize_watchlist_content(name: str, url: str, new_content: str, diff_sum
         # APIキー関連などリトライ対象外のエラー
         print(f"  ⚠️ {name}: 予期せぬエラー（フォールバック使用）: {e}")
         return _create_fallback_content(new_content)
-
-def _notification_result(service, success, message, status_code=None, request_id=None, errors=None):
-    return {
-        "service": service,
-        "success": bool(success),
-        "message": message,
-        "status_code": status_code,
-        "request_id": request_id,
-        "errors": errors or [],
-    }
-
-
-def _format_notification_failure(result):
-    if not isinstance(result, dict):
-        return "通知送信結果を確認できませんでした。"
-
-    details = []
-    if result.get("message"):
-        details.append(str(result["message"]))
-    if result.get("status_code") is not None:
-        details.append(f"HTTP {result['status_code']}")
-    if result.get("request_id"):
-        details.append(f"request={result['request_id']}")
-    errors = result.get("errors") or []
-    if errors:
-        details.append(" / ".join(str(error) for error in errors))
-    return " / ".join(details) if details else "通知送信に失敗しました。"
-
 
 def _send_discord_notification(webhook_url, message_text):
     if not webhook_url:
@@ -2166,21 +2090,7 @@ def check_alarms():
 
         for i in range(len(current_alarms) - 1, -1, -1):
             a = current_alarms[i]
-            is_enabled = a.get("enabled", True)
-            if not is_enabled or a.get("time") != now_t:
-                continue
-
-            is_today = False
-            if a.get("date"):
-                try:
-                    is_today = datetime.datetime.strptime(a["date"], "%Y-%m-%d").date() == now_dt.date()
-                except (ValueError, TypeError):
-                    pass
-            else:
-                alarm_days = [d.lower() for d in a.get("days", [])]
-                is_today = not alarm_days or current_day_short in alarm_days
-
-            if is_today:
+            if is_alarm_due(a, now_dt, now_t, current_day_short, datetime_type=datetime.datetime):
                 alarms_to_trigger.append(a)
                 if not a.get("days"):
                     print(f"  - 単発アラーム {a.get('id')} は実行後に削除されます。")
@@ -2195,15 +2105,6 @@ def check_alarms():
 
     for alarm_to_run in alarms_to_trigger:
         trigger_alarm(alarm_to_run, current_api_key)
-
-def should_trigger_autonomous_action(
-    elapsed_minutes: float,
-    inactivity_limit: float,
-    should_contact: bool,
-) -> bool:
-    """最低無操作時間と動機判定の両方を満たす場合だけ通常自律行動を許可する。"""
-    return elapsed_minutes >= inactivity_limit and should_contact
-
 
 def check_autonomous_actions():
     """全ルームの動機モデルをチェックし、必要なら自律行動または夢想をトリガーする"""

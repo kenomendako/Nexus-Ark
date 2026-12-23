@@ -26,6 +26,8 @@ from lite_return_memory import carry_return_pending, merge_return_pending, parse
 import room_manager
 import utils
 import usage_ledger
+import lite_travel_utils as _travel
+from lite_travel_utils import _event_import_marker, _return_journal_result
 
 
 SCHEMA_VERSION = 1
@@ -208,15 +210,6 @@ def _complete_return_step(operation: Dict[str, Any], step: str) -> None:
         completed.append(step)
 
 
-def _return_journal_result(result: Dict[str, Any]) -> Dict[str, Any]:
-    """再開に必要な非本文・非ローカルパス項目だけをoperation journalへ残す。"""
-    allowed = {
-        "travel_session_id", "persona_id", "through_sequence", "payload_hash",
-        "imported_event_count", "imported_receipt_count", "final_route", "ack",
-    }
-    return {key: value for key, value in result.items() if key in allowed}
-
-
 _RECOVERY_SESSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _RECOVERY_PAYLOAD_HASH_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -307,13 +300,6 @@ def _restore_completed_return_pending(
                 _write_json(import_state_path, merged)
     except (LiteTravelError, OSError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
         return
-
-
-def _event_import_marker(session_id: str, room_name: str, event_id: str) -> str:
-    """payloadの再生成時にも変わらない、帰宅event単位のログjournal marker。"""
-    canonical = "\x00".join((str(session_id), str(room_name), str(event_id)))
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return f"<!-- Lite Travel Event: {digest} -->"
 
 
 def _logged_event_ids(
@@ -1166,14 +1152,9 @@ def build_snapshot(
 
 
 def _require_matching_presence_session(state: Optional[Dict[str, Any]], travel_session_id: str) -> None:
-    if (
-        state
-        and state.get("status") in LOCKING_STATES
-        and str(state.get("travel_session_id") or "") != str(travel_session_id or "")
-    ):
-        raise LiteTravelError(
-            "別のお出かけの操作では現在の状態を変更できません。現在のお出かけの状態を確認してください。"
-        )
+    return _travel._require_matching_presence_session(
+        state, travel_session_id, error_type=LiteTravelError, locking_states=LOCKING_STATES,
+    )
 
 
 def set_presence_state(room_name: str, status: str, travel_session_id: str, **details: Any) -> Dict[str, Any]:
@@ -1221,11 +1202,7 @@ def presence_status(room_name: str) -> Optional[Dict[str, Any]]:
 
 def is_presence_locked(room_name: str) -> bool:
     value = presence_status(room_name)
-    return bool(
-        value
-        and value.get("status") in LOCKING_STATES
-        and value.get("presence_mode", "exclusive") == "exclusive"
-    )
+    return _travel.presence_locked(value, LOCKING_STATES)
 
 
 def record_deferred_home_event(room_name: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
@@ -1379,31 +1356,7 @@ def _owner_request(method: str, path: str, *, json_body: Any = None, timeout: fl
 def validate_snapshot_initial_routes(snapshot: Dict[str, Any]) -> list[Dict[str, Any]]:
     """snapshot登録前に初期経路をWorkerのliveモデル一覧と料金ガードへ照合する。"""
 
-    if not isinstance(snapshot, dict):
-        raise LiteTravelError("初期経路を確認するsnapshotが不正です。")
-    if snapshot.get("schema_version") == MULTI_SNAPSHOT_SCHEMA_VERSION:
-        personas = snapshot.get("personas")
-        if not isinstance(personas, list) or not personas:
-            raise LiteTravelError("初期経路を確認するペルソナ情報が不正です。")
-        routes = [
-            (
-                str(persona.get("persona_display_name") or persona.get("persona_id") or "ペルソナ"),
-                persona.get("initial_route"),
-            )
-            for persona in personas
-            if isinstance(persona, dict)
-        ]
-        budget = snapshot.get("session_budget")
-    else:
-        routes = [
-            (
-                str(snapshot.get("persona_display_name") or snapshot.get("persona_id") or "ペルソナ"),
-                snapshot.get("initial_route"),
-            )
-        ]
-        budget = snapshot.get("budget")
-    if not routes:
-        raise LiteTravelError("初期経路を確認するペルソナ情報が不正です。")
+    routes = _travel.initial_routes(snapshot, MULTI_SNAPSHOT_SCHEMA_VERSION, LiteTravelError)
     catalogs: Dict[str, Dict[str, Any]] = {}
     validated = []
     for persona_label, route in routes:
@@ -1972,55 +1925,9 @@ def _verify_v4_signed(value: Dict[str, Any], signing_key: str) -> tuple[Dict[str
 
 
 def _validate_v4_persona_payload(payload: Dict[str, Any], expected_room: Optional[str] = None) -> tuple[str, str, int, int]:
-    session = payload.get("session")
-    persona = payload.get("persona")
-    cursor = payload.get("cursor")
-    events = payload.get("events")
-    receipts = payload.get("receipts")
-    if not all(isinstance(item, dict) for item in (session, persona, cursor)) or not isinstance(events, list) or not isinstance(receipts, list):
-        raise LiteTravelError("帰宅差分の構造が不正です。")
-    session_id = str(session.get("travel_session_id") or "")
-    room_name = _validate_room_name(str(persona.get("persona_id") or ""))
-    if expected_room and room_name != expected_room:
-        raise LiteTravelError("帰宅差分のペルソナ対応が一致しません。")
-    after = cursor.get("after_sequence")
-    through = cursor.get("through_sequence")
-    if not session_id or not isinstance(after, int) or not isinstance(through, int) or after < 0 or through < after:
-        raise LiteTravelError("帰宅差分のcursorが不正です。")
-    expected_sequences = list(range(after + 1, through + 1))
-    sequences: list[int] = []
-    event_ids: set[str] = set()
-    assistant_ids: set[str] = set()
-    for event in events:
-        if not isinstance(event, dict) or event.get("persona_id") != room_name or event.get("branch_id") != "travel":
-            raise LiteTravelError("帰宅差分のevent対応が不正です。")
-        sequence = event.get("sequence_no")
-        event_id = str(event.get("event_id") or "")
-        content = event.get("content")
-        if not isinstance(sequence, int) or not event_id or event_id in event_ids or not isinstance(content, str):
-            raise LiteTravelError("帰宅差分のevent契約が不正です。")
-        expected_hash = __import__("base64").urlsafe_b64encode(hashlib.sha256(content.encode("utf-8")).digest()).decode("ascii").rstrip("=")
-        if not hmac.compare_digest(expected_hash, str(event.get("content_hash") or "")):
-            raise LiteTravelError("帰宅差分のevent本文hashが一致しません。")
-        if event.get("type") not in {"user_message", "assistant_message", "route_changed"} or event.get("status") != "committed":
-            raise LiteTravelError("帰宅差分のevent種別が不正です。")
-        sequences.append(sequence)
-        event_ids.add(event_id)
-        if event.get("type") == "assistant_message":
-            assistant_ids.add(event_id)
-    if sequences != expected_sequences:
-        raise LiteTravelError("帰宅差分のイベント順序に欠番があります。")
-    receipt_events: set[str] = set()
-    for receipt in receipts:
-        if not isinstance(receipt, dict) or receipt.get("persona_id") != room_name:
-            raise LiteTravelError("帰宅差分のreceipt対応が不正です。")
-        event_id = str(receipt.get("event_id") or "")
-        if not receipt.get("receipt_id") or event_id not in assistant_ids or event_id in receipt_events:
-            raise LiteTravelError("帰宅差分のreceipt契約が不正です。")
-        receipt_events.add(event_id)
-    if receipt_events != assistant_ids:
-        raise LiteTravelError("帰宅差分のAI応答とreceiptが一致しません。")
-    return session_id, room_name, after, through
+    return _travel._validate_v4_persona_payload(
+        payload, expected_room, error_type=LiteTravelError, validate_room_name=_validate_room_name,
+    )
 
 
 def _import_v4_persona_payload(payload: Dict[str, Any], payload_hash: str) -> Dict[str, Any]:
@@ -2401,30 +2308,9 @@ def online_return(travel_session_id: str) -> Dict[str, Any]:
 
 
 def _validate_bundle_route(value: Any, *, expected_epoch: Optional[int] = None) -> Dict[str, Any]:
-    if not isinstance(value, dict):
-        raise LiteTravelError("帰宅bundleの経路情報が不正です。")
-    if set(value) != {"credential_profile_id", "provider", "model_id", "route_epoch"}:
-        raise LiteTravelError("帰宅bundleの経路情報が不正です。")
-    profile_id = str(value.get("credential_profile_id") or "")
-    provider = str(value.get("provider") or "")
-    model_id = str(value.get("model_id") or "")
-    route_epoch = value.get("route_epoch")
-    if (
-        not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,99}", profile_id)
-        or provider not in VALID_PROVIDERS
-        or not model_id
-        or len(model_id) > 200
-        or not isinstance(route_epoch, int)
-        or route_epoch < 0
-        or (expected_epoch is not None and route_epoch != expected_epoch)
-    ):
-        raise LiteTravelError("帰宅bundleの経路情報が不正です。")
-    return {
-        "credential_profile_id": profile_id,
-        "provider": provider,
-        "model_id": model_id,
-        "route_epoch": route_epoch,
-    }
+    return _travel._validate_bundle_route(
+        value, expected_epoch=expected_epoch, error_type=LiteTravelError, providers=VALID_PROVIDERS,
+    )
 
 
 def _verify_bundle(bundle: Dict[str, Any], room_name: str, signing_key: str) -> tuple[Dict[str, Any], str]:
@@ -2646,48 +2532,9 @@ def _verify_bundle(bundle: Dict[str, Any], room_name: str, signing_key: str) -> 
 
 
 def _format_import_log(payload: Dict[str, Any], payload_hash: str, room_name: str) -> str:
-    weekday_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-
-    def event_footer(value: Any) -> Optional[str]:
-        timestamp = parse_event_datetime(value)
-        if timestamp is None:
-            return None
-        return (
-            f"{timestamp:%Y-%m-%d} ({weekday_names[timestamp.weekday()]}) "
-            f"{timestamp:%H:%M:%S}"
-        )
-
-    session_id = payload["session"]["travel_session_id"]
-    lines = [
-        f"<!-- Lite Travel Import: {payload_hash} -->",
-        "## SYSTEM:外出",
-        f"Lite独立お出かけセッション {session_id} の会話を統合しました。",
-        "",
-    ]
-    for event in payload["events"]:
-        event_marker = _event_import_marker(session_id, room_name, str(event["event_id"]))
-        created_at = html.escape(str(event.get("created_at") or ""), quote=True)
-        lines.extend([event_marker, f"<!-- Lite Travel Created At: {created_at} -->"])
-        if event["type"] == "route_changed":
-            route = json.loads(event["content"])
-            provider_label = {
-                "gemini": "Gemini", "openai": "OpenAI", "anthropic": "Anthropic",
-                "xai": "xAI", "openrouter": "OpenRouter",
-            }.get(route.get("provider"), str(route.get("provider") or "不明"))
-            lines.extend([
-                "## SYSTEM:外出",
-                f"会話経路を {provider_label} / {route.get('model_id')} へ切り替えました（epoch {route.get('route_epoch')}）。",
-                "",
-            ])
-            continue
-        header = "## USER:user" if event["type"] == "user_message" else f"## AGENT:{room_name}"
-        content = str(event["content"]).strip()
-        footer = event_footer(event.get("created_at"))
-        if footer is not None:
-            content = f"{content}\n\n{footer}"
-        lines.extend([header, content, ""])
-    lines.extend(["## SYSTEM:外出", f"Lite独立お出かけセッション {session_id} の統合終了。", ""])
-    return "\n".join(lines).rstrip() + "\n\n"
+    return _travel._format_import_log(
+        payload, payload_hash, room_name, parse_datetime=parse_event_datetime, event_marker_for=_event_import_marker,
+    )
 
 
 def import_return_bundle(bundle: Dict[str, Any], room_name: str, signing_key: Optional[str] = None) -> Dict[str, Any]:

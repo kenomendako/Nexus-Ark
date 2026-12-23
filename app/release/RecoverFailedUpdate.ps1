@@ -97,7 +97,7 @@ function Invoke-RetryPreparation {
     )
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $UvExecutable
-    $psi.Arguments = '--no-config run --no-project --managed-python --python cpython@3.12.16 python -m update_host.supervisor --prepare-retry --root ' + (ConvertTo-WindowsArgument $Target.Root)
+    $psi.Arguments = '--no-config run --isolated --no-project --managed-python --python cpython@3.12.16 python -m update_host.supervisor --prepare-retry --root ' + (ConvertTo-WindowsArgument $Target.Root)
     $psi.WorkingDirectory = $Target.Root
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
@@ -147,13 +147,15 @@ function Invoke-FailedUpdateRecovery {
         foreach ($probe in $diagnostic.delete_access_probe.Values) {
             if (-not $probe.opened) { throw '本体または更新記録を使用中、または権限を確認できません。再試行せず読み取り診断を保存してください。' }
         }
-        $confirmation = Show-PreparationMessage -Text "Nexus Arkを通常終了し、フォルダー全体のバックアップを保持していますか？`r`n`r`n失敗時の記録と準備途中の世代を削除せず保管し、現在の会話・設定から更新を準備し直します。成功後は今までのフォルダーから起動確認を開始します。" -Kind Warning -Buttons YesNo
+        $confirmation = Show-PreparationMessage -Text "Nexus Arkを通常終了し、フォルダー全体のバックアップを保持していますか？`r`n`r`n更新ホストと起動ファイルを必要に応じてバックアップして交換します。失敗時の記録と準備途中の世代を削除せず保管し、現在の会話・設定から更新を準備し直します。成功後は今までのフォルダーから起動確認を開始します。" -Kind Warning -Buttons YesNo
         if ($confirmation -ne [System.Windows.Forms.DialogResult]::Yes) { return $false }
         Set-PreparationStatus '更新用ツールを確認しています…'
         $uv = Invoke-UvRepair $Source
         Set-PreparationStatus '診断対応の保護hostを照合し、バックアップを残して準備しています…'
         Invoke-SecureHostMaintenance -Source $Source -TargetRoot $target.Root -AllowRolledBackNext | Out-Null
         $target = Assert-TargetRoot -Root $TargetRoot -Source $Source -AllowRolledBackNext
+        Set-PreparationStatus '起動ファイルを照合し、必要ならバックアップを残して交換しています…'
+        Invoke-SecureLauncherRefresh -Source $Source -Target $target -AllowRolledBackNext
         Set-PreparationStatus '失敗時の証跡を保管し、現在の会話・設定から準備し直しています…'
         Invoke-RetryPreparation -UvExecutable $uv -Target $target | Out-Null
         Assert-NexusLockClear (Join-Path $target.App 'nexus_ark.lock')

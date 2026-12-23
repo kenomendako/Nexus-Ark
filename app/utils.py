@@ -661,7 +661,6 @@ def load_chat_log(file_path: str, single_file_only: bool = False, *, include_del
 
     return messages
 
-    return messages
 
 def load_chat_log_lazy(
     room_dir: str, 
@@ -2144,29 +2143,18 @@ def find_scenery_image(room_name: str, location_id: str, season_en: str = None, 
 
     return None
 
+from content_parsing import (
+    extract_text_from_llm_content as _extract_llm_text,
+    get_content_as_string,
+    parse_world_content,
+)
+
+
 def parse_world_file(file_path: str) -> dict:
-    if not os.path.exists(file_path): return {}
-    with open(file_path, "r", encoding="utf-8") as f: content = f.read()
-    world_data = {}; current_area_key = None; current_place_key = None
-    lines = content.splitlines()
-    for line in lines:
-        line_strip = line.strip()
-        if line_strip.startswith("## "):
-            current_area_key = line_strip[3:].strip()
-            if current_area_key not in world_data: world_data[current_area_key] = {}
-            current_place_key = None
-        elif line_strip.startswith("### "):
-            if current_area_key:
-                current_place_key = line_strip[4:].strip()
-                world_data[current_area_key][current_place_key] = ""
-            else: print(f"警告: エリアが定義される前に場所 '{line_strip}' が見つかりました。")
-        else:
-            if current_area_key and current_place_key:
-                if world_data[current_area_key][current_place_key]: world_data[current_area_key][current_place_key] += "\n" + line
-                else: world_data[current_area_key][current_place_key] = line
-    for area, places in world_data.items():
-        for place, text in places.items(): world_data[area][place] = text.strip()
-    return world_data
+    if not os.path.exists(file_path):
+        return {}
+    with open(file_path, "r", encoding="utf-8") as f:
+        return parse_world_content(f.read(), warn=print)
 
 def delete_and_get_previous_user_input(log_file_path: str, ai_message_to_delete: Dict[str, str], target_abs_index: Optional[int] = None) -> Tuple[Optional[str], Optional[str]]:
     """
@@ -2684,198 +2672,18 @@ def is_in_quiet_hours(start_str: str, end_str: str) -> bool:
 
 # utils.py の末尾に追加
 
-def get_content_as_string(message) -> str:
-    """
-    LangChainのメッセージオブジェクトまたは文字列から、テキストコンテンツを安全に抽出する。
-    マルチモーダル（リスト形式）のコンテンツにも対応。
-    Google GenAI SDK (google-genai) の Response オブジェクトも考慮する。
-    """
-    if message is None:
-        return ""
-    if isinstance(message, str):
-        return message
-    
-    # [2026-04-16 防御] message 自体が Response オブジェクト（属性アクセスのみ可）である可能性を考慮
-    # 属性アクセスを徹底し、添え字アクセス( [] )を避ける
-    
-    # 1. content 属性の取得試行（AIMessage/AIMessageChunk等）
-    content = getattr(message, 'content', message)
-    
-    # 2. Response オブジェクト (google-genai SDK / langgraph chunks) の判定
-    # candidates 属性、あるいは text 属性を直接持つ場合（SDKの構造）
-    try:
-        # text 属性を直接持つ場合 (単純な応答オブジェクト)
-        if hasattr(content, 'text') and isinstance(content.text, str):
-            return content.text
-            
-        # candidates -> parts -> text の入れ子構造 (詳細な応答オブジェクト)
-        if hasattr(content, 'candidates') and len(content.candidates) > 0:
-            candidate = content.candidates[0]
-            # candidate.content.parts
-            candidate_content = getattr(candidate, 'content', None)
-            if candidate_content and hasattr(candidate_content, 'parts'):
-                text_parts = []
-                for part in candidate_content.parts:
-                    # part.text
-                    p_text = getattr(part, 'text', None)
-                    if p_text and isinstance(p_text, str):
-                        text_parts.append(p_text)
-                if text_parts:
-                    return "\n".join(text_parts)
-    except Exception:
-        # 属性アクセスでも失敗する場合は諦めてフォールバックへ
-        pass
-
-    # 3. 既知の型（str, list, dict）の処理
-    # ここからは message ではなく content (getattr後の値) を処理
-    if isinstance(content, str):
-        return content
-    
-    if isinstance(content, list):
-        # リストの場合（マルチモーダル）、type='text' の部分を結合する
-        text_parts = []
-        for part in content:
-            if isinstance(part, dict):
-                p_type = part.get('type')
-                if p_type == 'text' or part.get("thought") is True:
-                    text_parts.append(part.get('text', ''))
-            elif hasattr(part, "text"):
-                p_text = getattr(part, "text", None)
-                if isinstance(p_text, str):
-                    text_parts.append(p_text)
-            elif isinstance(part, str):
-                text_parts.append(part)
-        return "\n".join(text_parts)
-    
-    # 万が一、content 属性のないオブジェクトが渡された場合のフォールバック
-    if hasattr(message, 'text') and isinstance(message.text, str):
-        return message.text
-
-    return str(content) if content is not None else ""
-
-
-def resize_image_for_api(
-    image_source: Union[str, "Image.Image"], 
-    max_size: int = 512,
-    return_image: bool = False
-) -> Optional[Union[str, "Image.Image"]]:
-    """
-    画像をリサイズし、Base64エンコードした文字列またはPIL Imageを返す。
-    APIへの送信前に呼び出すことで、トークン消費を削減できる。
-    
-    Args:
-        image_source: 画像ファイルのパス または PIL.Imageオブジェクト
-        max_size: 最大辺のピクセル数（デフォルト512）
-        return_image: Trueの場合、Base64ではなくPIL Imageを返す
-    
-    Returns:
-        Base64エンコードされた画像文字列 または PIL Image。失敗時はNone。
-    """
-    try:
-        from PIL import Image, ImageOps
-        import base64
-        
-        # 入力がパスかPIL Imageかを判定
-        if isinstance(image_source, str):
-            if not image_source or not os.path.exists(image_source):
-                return None
-            img = Image.open(image_source)
-            img = ImageOps.exif_transpose(img) or img
-            should_close = True
-        elif hasattr(image_source, 'size') and hasattr(image_source, 'mode'):
-            # PIL Imageオブジェクト
-            img = ImageOps.exif_transpose(image_source) or image_source.copy()
-            should_close = False
-        else:
-            print(f"警告: resize_image_for_api: 不明な入力タイプ: {type(image_source)}")
-            return None
-        
-        try:
-            # リサイズが必要かチェック
-            original_size = max(img.size)
-            if original_size > max_size:
-                # アスペクト比を維持してリサイズ
-                img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-                print(f"  - [Image Resize] {original_size}px -> {max(img.size)}px")
-            
-            # RGBAの場合はRGBに変換（PNGの透過対応）
-            if img.mode == 'RGBA':
-                background = Image.new('RGB', img.size, (255, 255, 255))
-                background.paste(img, mask=img.split()[3])
-                img = background
-            
-            if return_image:
-                return img
-            
-            # Base64エンコードして返す（元の形式を維持）
-            buffer = io.BytesIO()
-            # 元の形式を取得（不明な場合はPNGにフォールバック）
-            output_format = img.format or "PNG"
-            # JPEGの場合はRGBモードが必要
-            if output_format.upper() in ("JPEG", "JPG") and img.mode != "RGB":
-                img = img.convert("RGB")
-            img.save(buffer, format=output_format, optimize=True)
-            return base64.b64encode(buffer.getvalue()).decode("utf-8"), output_format.lower()
-        finally:
-            # return_image=True の場合は呼び出し側でクローズするため、ここでは閉じない
-            if not return_image and should_close and hasattr(img, 'close'):
-                img.close()
-            
-    except Exception as e:
-        source_info = image_source if isinstance(image_source, str) else f"PIL Image ({type(image_source)})"
-        print(f"警告: 画像のリサイズに失敗しました ({source_info}): {e}")
-        return None
+from api_images import chat_image_data_url as _chat_image_data_url, resize_image_for_api
 
 
 def chat_image_data_url(data: bytes, media_type: str) -> str:
-    """モデル向けの添付だけを旧UIと同じ最大768pxにする。"""
-    import base64
-    from PIL import Image
-
-    with Image.open(io.BytesIO(data)) as image:
-        if max(image.size) > 768:
-            resized = resize_image_for_api(image, max_size=768, return_image=False)
-            if not resized:
-                raise ValueError("chat image resizing failed")
-            encoded, output_format = resized
-            return f"data:image/{output_format};base64,{encoded}"
-    return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
+    return _chat_image_data_url(data, media_type, resize=resize_image_for_api)
 
 
 def extract_text_from_llm_content(raw_content) -> str:
-    """
-    LLMの応答(str または list または dict)から安全にテキストを抽出する。
-    思考ログの自動除去機能付き。
-    """
-    text = ""
-    if raw_content is not None and not isinstance(raw_content, (str, list, dict)) and hasattr(raw_content, "content"):
-        return extract_text_from_llm_content(raw_content.content)
-    if isinstance(raw_content, list):
-        parts = []
-        for item in raw_content:
-            if isinstance(item, dict):
-                # 'thinking' パートは明示的にタグで囲んで結合する
-                if "thinking" in item:
-                    parts.append(f"[THOUGHT]\n{item['thinking']}\n[/THOUGHT]")
-                if "text" in item or "content" in item:
-                    val = item.get("text") or item.get("content") or ""
-                    parts.append(str(val))
-            else:
-                parts.append(str(item))
-        text = "\n".join(parts).strip()
-    elif isinstance(raw_content, dict):
-        if "thinking" in raw_content:
-            text = f"[THOUGHT]\n{raw_content['thinking']}\n[/THOUGHT]\n"
-            text += str(raw_content.get("text") or raw_content.get("content") or "")
-        else:
-            text = str(raw_content.get("text") or raw_content.get("content") or raw_content).strip()
-    elif raw_content is None:
-        text = ""
-    else:
-        text = str(raw_content).strip()
-    
-    # 思考ログを除去して返す
-    return remove_thoughts_from_text(text)
+    """思考ログを除いたモデル応答を返す。"""
+    return _extract_llm_text(
+        raw_content, unwrap=extract_text_from_llm_content, remove_thoughts=remove_thoughts_from_text,
+    )
 
 def append_system_message_to_log(room_name: str, message: str):
     """

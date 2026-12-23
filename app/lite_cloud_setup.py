@@ -34,14 +34,15 @@ from lite_development_runtime import (
     resolve_lite_development_runtime,
 )
 from lite_runtime import LiteRuntimeError, LiteRuntimePaths, resolve_lite_runtime
+import lite_setup_plan
+from lite_setup_plan import _safe_accounts, _safe_d1, _safe_kv, _validated_worker_url
+from lite_runtime_versions import EXPECTED_WRANGLER_VERSION, MINIMUM_NODE_MAJOR
 from update_host.contracts import is_python_bytecode_cache, validate_release_tree
 from update_host.runtime import validate_bound_runtime
 from update_manager import legacy_overlay_allowed, protected_update_host_ready
 from tls_security import create_tls_context
 
 
-MINIMUM_NODE_MAJOR = 22
-EXPECTED_WRANGLER_VERSION = "4.149.0"
 REQUIRED_BOOTSTRAP_SECRETS = (
     "OWNER_AUTH_TOKEN",
     "BUNDLE_SIGNING_KEY",
@@ -189,12 +190,7 @@ _ALLOWED_FAILURE_CODES = frozenset(
 )
 
 
-class LiteCloudSetupError(RuntimeError):
-    """初回セットアップの安全条件を満たせない場合の例外。"""
-
-    def __init__(self, message: str, *, failure_code: str):
-        super().__init__(message)
-        self.failure_code = failure_code
+from lite_cloud_schedules import LiteCloudSetupError, _schedule_values, _unique_initial_schedule_config_object
 
 
 class _ResolvedRuntimeNode(str):
@@ -337,109 +333,18 @@ def _operation_path(operation_id: str, *, metadata_root: Optional[Path] = None) 
     return setup_operation_root(metadata_root=metadata_root) / f"{value}.json"
 
 
-def _safe_resource(value: Any, *, name_key: str, id_key: str) -> Optional[dict[str, str]]:
-    if not isinstance(value, Mapping):
-        return None
-    name = str(value.get(name_key) or "").strip()
-    resource_id = str(value.get(id_key) or "").strip()
-    if not name and not resource_id:
-        return None
-    return {name_key: name, id_key: resource_id}
-
-
-def _safe_worker(value: Any) -> Optional[dict[str, str]]:
-    if not isinstance(value, Mapping):
-        return None
-    safe = {
-        "name": str(value.get("name") or "").strip(),
-        "deployment_id": str(value.get("deployment_id") or "").strip(),
-        "version_id": str(value.get("version_id") or "").strip(),
-    }
-    return safe if any(safe.values()) else None
+import lite_setup_operations
+from lite_setup_operations import _safe_resource, _safe_worker, _setup_version_tag, _uuid_identifier
 
 
 def sanitize_setup_operation(operation: Mapping[str, Any]) -> dict[str, Any]:
-    """操作記録を明示allowlistへ縮退し、秘密や絶対パスを保存しない。"""
-
-    operation_id = str(operation.get("operation_id") or "").lower()
-    if not _OPERATION_ID_PATTERN.fullmatch(operation_id):
-        raise LiteCloudSetupError(
-            "初回セットアップの操作IDが不正です。",
-            failure_code="operation_record_schema_invalid",
-        )
-    state = str(operation.get("state") or "not_started")
-    if state not in SETUP_OPERATION_STATES:
-        raise LiteCloudSetupError(
-            "初回セットアップの状態が不正です。",
-            failure_code="operation_record_state_invalid",
-        )
-    mode = str(operation.get("mode") or "")
-    if mode and mode not in SETUP_MODES:
-        raise LiteCloudSetupError(
-            "初回セットアップの方式が不正です。",
-            failure_code="operation_record_schema_invalid",
-        )
-    config_path = str(operation.get("config_path") or "").replace("\\", "/").strip()
-    if config_path and (
-        Path(config_path).is_absolute()
-        or re.match(r"^[A-Za-z]:/", config_path)
-        or ".." in Path(config_path).parts
-    ):
-        raise LiteCloudSetupError(
-            "設定ファイルはプロジェクト相対パスで記録してください。",
-            failure_code="operation_record_schema_invalid",
-        )
-    failure_code = str(operation.get("failure_code") or "")
-    if failure_code and failure_code not in _ALLOWED_FAILURE_CODES:
-        failure_code = "operation_record_schema_invalid"
-
-    account = operation.get("account") if isinstance(operation.get("account"), Mapping) else {}
-    bindings = operation.get("bindings") if isinstance(operation.get("bindings"), Mapping) else {}
-    worker = _safe_worker(operation.get("worker"))
-    d1 = _safe_resource(operation.get("d1"), name_key="name", id_key="id")
-    kv = _safe_resource(operation.get("kv"), name_key="name", id_key="id")
-    setup_tag = str(operation.get("setup_tag") or "").strip()
-    if setup_tag and not re.fullmatch(r"nexus-ark-setup-[a-f0-9]{12}", setup_tag):
-        setup_tag = ""
-    safe: dict[str, Any] = {
-        "schema_version": SETUP_OPERATION_SCHEMA_VERSION,
-        "operation_id": operation_id,
-        "created_at": str(operation.get("created_at") or _utc_now()),
-        "updated_at": str(operation.get("updated_at") or _utc_now()),
-        "state": state,
-        "mode": mode or None,
-        "account": {
-            "id": str(account.get("id") or "").strip(),
-            "name": str(account.get("name") or "").strip(),
-        },
-        "worker": worker,
-        "d1": d1,
-        "kv": kv,
-        "bindings": {
-            "d1": DEFAULT_D1_BINDING if bindings.get("d1") == DEFAULT_D1_BINDING else "",
-            "kv": DEFAULT_KV_BINDING if bindings.get("kv") == DEFAULT_KV_BINDING else "",
-        },
-        "d1_schema_version": (
-            int(operation.get("d1_schema_version"))
-            if isinstance(operation.get("d1_schema_version"), int)
-            else None
-        ),
-        "worker_url": str(operation.get("worker_url") or "").strip(),
-        "version_id": str(operation.get("version_id") or "").strip(),
-        "completed_steps": [
-            str(step) for step in operation.get("completed_steps", []) if isinstance(step, str)
-        ],
-        "failed_step": str(operation.get("failed_step") or ""),
-        "failure_code": failure_code or None,
-        "config_path": config_path or None,
-        "last_remote_check_at": str(operation.get("last_remote_check_at") or "") or None,
-        "can_rollback_worker": bool(operation.get("can_rollback_worker", False)),
-        "credential_profile_id": str(operation.get("credential_profile_id") or "").strip(),
-        "model_id": str(operation.get("model_id") or "").strip()[:200],
-        "resource_plan_digest": str(operation.get("resource_plan_digest") or "").strip(),
-        "setup_tag": setup_tag,
-    }
-    return safe
+    """保存許可項目だけを返す。時刻と検証条件は従来の設定元を参照する。"""
+    return lite_setup_operations.sanitize_setup_operation(
+        operation, now=_utc_now, safe_worker=_safe_worker, safe_resource=_safe_resource,
+        operation_id_pattern=_OPERATION_ID_PATTERN, states=SETUP_OPERATION_STATES, modes=SETUP_MODES,
+        failure_codes=_ALLOWED_FAILURE_CODES, schema_version=SETUP_OPERATION_SCHEMA_VERSION,
+        d1_binding=DEFAULT_D1_BINDING, kv_binding=DEFAULT_KV_BINDING,
+    )
 
 
 def create_setup_operation(
@@ -1589,52 +1494,11 @@ def _run_read_only_command(
         ) from exc
 
 
-def _safe_accounts(value: Any) -> list[dict[str, str]]:
-    if not isinstance(value, list):
-        return []
-    accounts: list[dict[str, str]] = []
-    for item in value:
-        if not isinstance(item, Mapping):
-            continue
-        account_id = str(item.get("id") or "").strip()
-        if not account_id:
-            continue
-        accounts.append({"id": account_id, "name": str(item.get("name") or "").strip()})
-    return accounts
-
-
 def _safe_manually_confirmed_account(value: Any) -> Optional[dict[str, str]]:
-    """公式Dashboardで照合済みのaccountだけを手動復旧候補として受け付ける。"""
-
-    if not isinstance(value, Mapping):
-        return None
-    account_id = str(value.get("id") or "").strip().lower()
-    name = str(value.get("name") or "").strip()
-    if not _CLOUDFLARE_ACCOUNT_ID_PATTERN.fullmatch(account_id):
-        return None
-    if not name or len(name) > 100:
-        return None
-    return {"id": account_id, "name": name}
-
-
-def _safe_d1(value: Any) -> list[dict[str, str]]:
-    if not isinstance(value, list):
-        return []
-    return [
-        {"id": str(item.get("uuid") or item.get("id") or "").strip(), "name": str(item.get("name") or "").strip()}
-        for item in value
-        if isinstance(item, Mapping) and (item.get("uuid") or item.get("id"))
-    ]
-
-
-def _safe_kv(value: Any) -> list[dict[str, str]]:
-    if not isinstance(value, list):
-        return []
-    return [
-        {"id": str(item.get("id") or "").strip(), "name": str(item.get("title") or item.get("name") or "").strip()}
-        for item in value
-        if isinstance(item, Mapping) and item.get("id")
-    ]
+    return lite_setup_plan._safe_manually_confirmed_account(
+        value,
+        account_pattern=_CLOUDFLARE_ACCOUNT_ID_PATTERN,
+    )
 
 
 def classify_resource_inventory(
@@ -1646,86 +1510,11 @@ def classify_resource_inventory(
     resource_name: str = DEFAULT_RESOURCE_NAME,
     expected: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """account内の候補資源を、名前だけで暗黙採用せず4分類する。"""
-
-    if not _RESOURCE_NAME_PATTERN.fullmatch(str(resource_name or "")):
-        raise LiteCloudSetupError(
-            "Lite用クラウドの資源名が不正です。",
-            failure_code="resource_name_invalid",
-        )
-    expected = expected if isinstance(expected, Mapping) else {}
-    expected_d1_id = str(expected.get("d1_id") or "")
-    expected_kv_id = str(expected.get("kv_id") or "")
-    d1_name_matches = [
-        dict(item) for item in d1_databases if str(item.get("name") or "") == resource_name
-    ]
-    kv_name_matches = [
-        dict(item) for item in kv_namespaces if str(item.get("name") or "") == resource_name
-    ]
-    # 新規候補の衝突診断は名前、既存取込は保存済みresource IDを正本にする。
-    # D1／KVの実資源名がWorker名と異なっていても、IDが一致すれば暗黙推測せず
-    # 選択済み資源として扱える。
-    d1_matches = (
-        [dict(item) for item in d1_databases if str(item.get("id") or "") == expected_d1_id]
-        if expected_d1_id
-        else d1_name_matches
+    return lite_setup_plan.classify_resource_inventory(
+        account=account, d1_databases=d1_databases, kv_namespaces=kv_namespaces,
+        workers=workers, resource_name=resource_name, expected=expected,
+        name_pattern=_RESOURCE_NAME_PATTERN,
     )
-    kv_matches = (
-        [dict(item) for item in kv_namespaces if str(item.get("id") or "") == expected_kv_id]
-        if expected_kv_id
-        else kv_name_matches
-    )
-    worker_matches = [dict(item) for item in workers if str(item.get("name") or "") == resource_name]
-    matches = {"d1": d1_matches, "kv": kv_matches, "worker": worker_matches}
-
-    duplicate = any(len(items) > 1 for items in matches.values())
-    mismatch = False
-    expected_account_id = str(expected.get("account_id") or "")
-    if expected_account_id and expected_account_id != str(account.get("id") or ""):
-        mismatch = True
-    if expected_d1_id and not d1_matches and d1_name_matches:
-        mismatch = True
-    if expected_kv_id and not kv_matches and kv_name_matches:
-        mismatch = True
-    expected_deployment_id = str(expected.get("worker_deployment_id") or "")
-    if (
-        expected_deployment_id
-        and worker_matches
-        and expected_deployment_id != str(worker_matches[0].get("deployment_id") or "")
-    ):
-        mismatch = True
-
-    present_count = sum(bool(items) for items in matches.values())
-    if duplicate or mismatch:
-        classification = "resource_collision"
-        state = "resource_collision"
-        failure_code = "resource_collision_detected"
-    elif present_count == 0:
-        classification = "unset"
-        state = "mode_selected"
-        failure_code = None
-    elif present_count == 3:
-        classification = "existing"
-        state = "resource_plan_ready"
-        failure_code = None
-    else:
-        classification = "partial_resources"
-        state = "partial_resources"
-        failure_code = "partial_resources_detected"
-
-    return {
-        "state": state,
-        "classification": classification,
-        "failure_code": failure_code,
-        "account": {"id": str(account.get("id") or ""), "name": str(account.get("name") or "")},
-        "resource_name": resource_name,
-        "resources": {
-            key: (items[0] if len(items) == 1 else None) for key, items in matches.items()
-        },
-        "match_counts": {key: len(items) for key, items in matches.items()},
-        "external_changes_enabled": False,
-        "secret_gate_state": "ready",
-    }
 
 
 def read_only_cloudflare_diagnostics(
@@ -1854,64 +1643,25 @@ def read_only_cloudflare_diagnostics(
 
 
 def build_resource_plan(*, mode: str, diagnostic: Mapping[str, Any]) -> dict[str, Any]:
-    """読み取り結果から新規／取込計画を作る。外部変更は常に無効のまま。"""
-
-    if mode not in SETUP_MODES:
-        raise LiteCloudSetupError("方式を選んでください。", failure_code="operation_record_schema_invalid")
-    classification = str(diagnostic.get("classification") or "")
-    if mode == "new" and classification != "unset":
-        raise LiteCloudSetupError(
-            "既存または部分的な資源があるため、新規作成計画には進めません。",
-            failure_code="new_plan_requires_unset_resources",
-        )
-    if mode == "import" and classification != "existing":
-        raise LiteCloudSetupError(
-            "3種類の既存資源を確認できないため、取込計画には進めません。",
-            failure_code="import_plan_requires_existing_resources",
-        )
-    account = diagnostic.get("account") if isinstance(diagnostic.get("account"), Mapping) else {}
-    resources = diagnostic.get("resources") if isinstance(diagnostic.get("resources"), Mapping) else {}
-    resource_name = str(diagnostic.get("resource_name") or DEFAULT_RESOURCE_NAME)
-    plan = {
-        "state": "resource_plan_ready",
-        "mode": mode,
-        "account": {"id": str(account.get("id") or ""), "name": str(account.get("name") or "")},
-        "worker": resources.get("worker") if mode == "import" else {"name": resource_name},
-        "d1": resources.get("d1") if mode == "import" else {"name": resource_name},
-        "kv": resources.get("kv") if mode == "import" else {"name": resource_name},
-        "bindings": {"d1": DEFAULT_D1_BINDING, "kv": DEFAULT_KV_BINDING},
-        "failure_code": None,
-        "external_changes_enabled": False,
-        "commands": [],
-        "notice": "この計画は確認用です。Cloudflare資源は変更されません。",
-    }
-    plan["plan_digest"] = resource_plan_digest(plan)
-    return plan
+    return lite_setup_plan.build_resource_plan(
+        mode=mode, diagnostic=diagnostic,
+        modes=SETUP_MODES, default_name=DEFAULT_RESOURCE_NAME, d1_binding=DEFAULT_D1_BINDING,
+        kv_binding=DEFAULT_KV_BINDING, digest=resource_plan_digest,
+    )
 
 
 def _resource_plan_contract(plan: Mapping[str, Any]) -> dict[str, Any]:
-    """実行中も変化しない資源計画の識別項目だけを正規化する。"""
-    account = plan.get("account") if isinstance(plan.get("account"), Mapping) else {}
-    worker = plan.get("worker") if isinstance(plan.get("worker"), Mapping) else {}
-    d1 = plan.get("d1") if isinstance(plan.get("d1"), Mapping) else {}
-    kv = plan.get("kv") if isinstance(plan.get("kv"), Mapping) else {}
-    bindings = plan.get("bindings") if isinstance(plan.get("bindings"), Mapping) else {}
-    return {
-        "mode": str(plan.get("mode") or ""),
-        "account_id": str(account.get("id") or "").strip(),
-        "worker_name": str(worker.get("name") or DEFAULT_RESOURCE_NAME).strip(),
-        "d1_name": str(d1.get("name") or DEFAULT_RESOURCE_NAME).strip(),
-        "kv_name": str(kv.get("name") or DEFAULT_RESOURCE_NAME).strip(),
-        "d1_binding": str(bindings.get("d1") or ""),
-        "kv_binding": str(bindings.get("kv") or ""),
-        "worker_url": str(plan.get("worker_url") or "").strip().rstrip("/"),
-    }
+    return lite_setup_plan._resource_plan_contract(
+        plan,
+        default_name=DEFAULT_RESOURCE_NAME,
+    )
 
 
 def resource_plan_digest(plan: Mapping[str, Any]) -> str:
-    contract = _resource_plan_contract(plan)
-    canonical = json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return lite_setup_plan.resource_plan_digest(
+        plan,
+        contract_for=_resource_plan_contract,
+    )
 
 
 def restore_uncreated_worker_plan_name(operation: Mapping[str, Any]) -> dict[str, Any]:
@@ -2060,31 +1810,6 @@ def confirm_resource_plan_for_execution(
     return create_resource_operation_from_plan(executable_plan, metadata_root=metadata_root)
 
 
-def _validated_worker_url(value: str, worker_name: str) -> str:
-    url = str(value or "").strip().rstrip("/")
-    parsed = urlsplit(url)
-    host = str(parsed.hostname or "").lower()
-    expected_prefix = f"{str(worker_name or '').strip().lower()}."
-    if (
-        parsed.scheme != "https"
-        or not host
-        or parsed.username
-        or parsed.password
-        or parsed.port is not None
-        or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
-        or not expected_prefix.strip(".")
-        or not host.startswith(expected_prefix)
-        or not host.endswith(".workers.dev")
-    ):
-        raise LiteCloudSetupError(
-            "Lite公開URLは確認したWorker名で始まるhttps://…workers.dev形式を入力してください。",
-            failure_code="worker_url_invalid",
-        )
-    return url
-
-
 def _confirmed_external_operation(
     operation: Mapping[str, Any],
     *,
@@ -2093,35 +1818,12 @@ def _confirmed_external_operation(
     confirmed_account_id: str,
     allow_external_changes: bool,
 ) -> dict[str, Any]:
-    if not allow_external_changes:
-        raise LiteCloudSetupError(
-            "Cloudflareへ変更を行う確認が必要です。",
-            failure_code="external_changes_confirmation_required",
-        )
-    current = sanitize_setup_operation(operation)
-    if str(confirmed_operation_id or "") != current["operation_id"]:
-        raise LiteCloudSetupError(
-            "確認した操作IDと実行対象が一致しません。",
-            failure_code="operation_confirmation_mismatch",
-        )
-    saved_digest = str(current.get("resource_plan_digest") or "")
-    actual_digest = resource_plan_digest(current)
-    if (
-        not saved_digest
-        or str(confirmed_resource_plan_digest or "") != saved_digest
-        or actual_digest != saved_digest
-    ):
-        raise LiteCloudSetupError(
-            "確認した資源計画と実行対象が一致しません。もう一度計画を確認してください。",
-            failure_code="resource_plan_confirmation_mismatch",
-        )
-    account_id = str((current.get("account") or {}).get("id") or "")
-    if not account_id or str(confirmed_account_id or "") != account_id:
-        raise LiteCloudSetupError(
-            "確認したCloudflareアカウントと実行対象が一致しません。",
-            failure_code="account_confirmation_mismatch",
-        )
-    return current
+    return lite_setup_operations.confirmed_external_operation(
+        operation, confirmed_operation_id=confirmed_operation_id,
+        confirmed_resource_plan_digest=confirmed_resource_plan_digest,
+        confirmed_account_id=confirmed_account_id, allow_external_changes=allow_external_changes,
+        sanitize=sanitize_setup_operation, plan_digest=resource_plan_digest,
+    )
 
 
 def _account_fixed_runner(
@@ -2164,16 +1866,6 @@ def _append_completed_step(operation: dict[str, Any], step: str) -> None:
     completed = operation.setdefault("completed_steps", [])
     if step not in completed:
         completed.append(step)
-
-
-def _setup_version_tag(operation_id: str) -> str:
-    compact = str(operation_id or "").lower().replace("-", "")
-    if not re.fullmatch(r"[a-f0-9]{32}", compact):
-        raise LiteCloudSetupError(
-            "初回セットアップの操作IDから照合タグを作れません。",
-            failure_code="operation_record_schema_invalid",
-        )
-    return f"nexus-ark-setup-{compact[:12]}"
 
 
 def _save_resource_checkpoint(
@@ -2651,65 +2343,12 @@ def validate_existing_resource_import(
     worker_bindings: Mapping[str, Any],
     d1_schema_version: Optional[int],
 ) -> dict[str, Any]:
-    """既存資源をaccount／ID／binding／schemaの組で検証する。"""
-
-    if diagnostic.get("classification") != "existing":
-        raise LiteCloudSetupError(
-            "既存資源3種類が揃っていません。", failure_code="existing_resource_mismatch"
-        )
-    resources = diagnostic.get("resources") if isinstance(diagnostic.get("resources"), Mapping) else {}
-    d1 = resources.get("d1") if isinstance(resources.get("d1"), Mapping) else {}
-    kv = resources.get("kv") if isinstance(resources.get("kv"), Mapping) else {}
-    worker = resources.get("worker") if isinstance(resources.get("worker"), Mapping) else {}
-    if (
-        str(d1.get("id") or "") != str(selected_d1_id or "")
-        or str(kv.get("id") or "") != str(selected_kv_id or "")
-        or str(worker.get("name") or "") != str(diagnostic.get("resource_name") or "")
-    ):
-        raise LiteCloudSetupError(
-            "選択した既存資源IDが診断結果と一致しません。",
-            failure_code="existing_resource_mismatch",
-        )
-    expected_bindings = {
-        DEFAULT_D1_BINDING: ("d1", str(selected_d1_id)),
-        DEFAULT_KV_BINDING: ("kv", str(selected_kv_id)),
-    }
-    for binding, (resource_type, resource_id) in expected_bindings.items():
-        value = worker_bindings.get(binding)
-        if not isinstance(value, Mapping) or (
-            str(value.get("type") or "") != resource_type
-            or str(value.get("id") or "") != resource_id
-        ):
-            raise LiteCloudSetupError(
-                "既存Workerの必須bindingが一致しません。",
-                failure_code="existing_binding_mismatch",
-            )
-    if not isinstance(d1_schema_version, int):
-        raise LiteCloudSetupError(
-            "既存D1のschemaを確認できません。", failure_code="existing_schema_unknown"
-        )
-    if d1_schema_version > EXPECTED_D1_SCHEMA_VERSION:
-        raise LiteCloudSetupError(
-            "既存D1はこの本体より新しいschemaです。", failure_code="existing_schema_newer"
-        )
-    return {
-        "state": "resources_ready",
-        "mode": "import",
-        "account": dict(diagnostic.get("account") or {}),
-        "worker": dict(worker),
-        "d1": dict(d1),
-        "kv": dict(kv),
-        "bindings": {
-            "d1": DEFAULT_D1_BINDING,
-            "kv": DEFAULT_KV_BINDING,
-        },
-        "d1_schema_version": d1_schema_version,
-        "schema_state": (
-            "ready" if d1_schema_version == EXPECTED_D1_SCHEMA_VERSION else "migration_required"
-        ),
-        "failure_code": None,
-        "external_changes_enabled": False,
-    }
+    return lite_setup_plan.validate_existing_resource_import(
+        diagnostic=diagnostic, selected_d1_id=selected_d1_id, selected_kv_id=selected_kv_id,
+        worker_bindings=worker_bindings, d1_schema_version=d1_schema_version,
+        d1_binding=DEFAULT_D1_BINDING, kv_binding=DEFAULT_KV_BINDING,
+        schema_version=EXPECTED_D1_SCHEMA_VERSION,
+    )
 
 
 def inspect_existing_worker_bindings_synthetic(
@@ -2894,75 +2533,13 @@ def generate_runtime_wrangler_config(
         )
     existed_before = output_path.exists()
     template = _read_json(relay / "wrangler.phase2.example.jsonc")
-    resources = {
-        key: plan.get(key) if isinstance(plan.get(key), Mapping) else {}
-        for key in ("worker", "d1", "kv")
-    }
-    worker_name = str(resources["worker"].get("name") or DEFAULT_RESOURCE_NAME)
-    d1_name = str(resources["d1"].get("name") or "")
-    d1_id = str(resources["d1"].get("id") or "")
-    kv_id = str(resources["kv"].get("id") or "")
-    parsed_origin = urlsplit(str(allowed_origin or ""))
-    normalized_assets_directory = str(assets_directory or "").replace("\\", "/")
-    if (
-        not template
-        or not _RESOURCE_NAME_PATTERN.fullmatch(worker_name)
-        or not d1_name
-        or not d1_id
-        or not kv_id
-        or parsed_origin.scheme != "https"
-        or not parsed_origin.netloc
-        or parsed_origin.path not in {"", "/"}
-        or parsed_origin.query
-        or parsed_origin.fragment
-        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{2,99}", str(build_id or ""))
-        or not (
-            normalized_assets_directory == "./public"
-            or re.fullmatch(
-                r"\.\./\.\./cache/lite_cloud_setup/"
-                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/public",
-                normalized_assets_directory,
-            )
-        )
-    ):
-        raise LiteCloudSetupError(
-            "実運用設定の入力値が不正です。", failure_code="runtime_config_invalid"
-        )
-    config = copy.deepcopy(template)
-    config["name"] = worker_name
-    d1_bindings = config.get("d1_databases")
-    kv_bindings = config.get("kv_namespaces")
-    config_vars = config.get("vars")
-    secret_contract = config.get("secrets")
-    if (
-        not isinstance(d1_bindings, list)
-        or len(d1_bindings) != 1
-        or not isinstance(d1_bindings[0], Mapping)
-        or d1_bindings[0].get("binding") != DEFAULT_D1_BINDING
-        or not isinstance(kv_bindings, list)
-        or len(kv_bindings) != 1
-        or not isinstance(kv_bindings[0], Mapping)
-        or kv_bindings[0].get("binding") != DEFAULT_KV_BINDING
-        or not isinstance(config_vars, dict)
-        or not isinstance(secret_contract, Mapping)
-        or tuple(secret_contract.get("required") or ()) != REQUIRED_BOOTSTRAP_SECRETS
-        or not isinstance(config.get("assets"), Mapping)
-        or not isinstance(config.get("triggers"), Mapping)
-    ):
-        raise LiteCloudSetupError(
-            "example設定の固定bindingが不正です。", failure_code="runtime_config_invalid"
-        )
-    d1_bindings[0]["database_name"] = d1_name
-    d1_bindings[0]["database_id"] = d1_id
-    kv_bindings[0]["id"] = kv_id
-    config_vars["LITE_ALLOWED_ORIGIN"] = str(allowed_origin).rstrip("/")
-    config_vars["BUILD_ID"] = str(build_id)
-    config["assets"]["directory"] = normalized_assets_directory
-    content = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
-    if "REPLACE_WITH_" in content:
-        raise LiteCloudSetupError(
-            "実運用設定に未置換項目があります。", failure_code="runtime_config_invalid"
-        )
+    config, content = lite_setup_plan.render_wrangler_config(
+        plan, template, allowed_origin=allowed_origin, build_id=build_id,
+        assets_directory=assets_directory, default_name=DEFAULT_RESOURCE_NAME,
+        name_pattern=_RESOURCE_NAME_PATTERN, d1_binding=DEFAULT_D1_BINDING,
+        kv_binding=DEFAULT_KV_BINDING, required_secrets=REQUIRED_BOOTSTRAP_SECRETS,
+    )
+    normalized_assets_directory = config["assets"]["directory"]
     reused_existing = False
     migrated_legacy_assets_directory = False
     if existed_before and not overwrite:
@@ -3328,48 +2905,6 @@ def _cloudflare_api_json(
             f"Cloudflareの{action_label}応答を確認できませんでした。",
             failure_code=failure_code,
         )
-    return result
-
-
-def _schedule_values(
-    value: Any, *, failure_code: str, allow_strings: bool = False
-) -> list[str]:
-    """Cloudflareのschedules応答を、重複を除いたCron文字列へ縮退する。"""
-
-    if not isinstance(value, list):
-        raise LiteCloudSetupError(
-            "CloudflareのCron設定を確認できません。",
-            failure_code=failure_code,
-        )
-    schedules: list[str] = []
-    for item in value:
-        if isinstance(item, Mapping):
-            cron = str(item.get("cron") or "").strip()
-        elif allow_strings and isinstance(item, str):
-            # 設定ファイルはCron文字列を許可し、API応答ではobjectを要求する。
-            cron = item.strip()
-        else:
-            cron = ""
-        if not cron:
-            raise LiteCloudSetupError(
-                "CloudflareのCron設定に不正な項目があります。",
-                failure_code=failure_code,
-            )
-        if cron not in schedules:
-            schedules.append(cron)
-    return schedules
-
-
-def _unique_initial_schedule_config_object(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    """初回公開の設定で重複キーを拒否し、解釈の揺れを防ぐ。"""
-
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate_config_key")
-        result[key] = value
     return result
 
 
@@ -4166,14 +3701,6 @@ def _reconciliation_json(
     return parsed
 
 
-def _uuid_identifier(value: Any) -> str:
-    candidate = str(value or "").strip().lower()
-    return candidate if re.fullmatch(
-        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-        candidate,
-    ) else ""
-
-
 def reconcile_initial_version(
     operation: Mapping[str, Any],
     *,
@@ -4247,32 +3774,9 @@ def reconcile_initial_version(
             failure_code="version_reconciliation_required",
         )
     payload = _json_output(version_list)
-    if not isinstance(payload, (list, Mapping)):
-        raise LiteCloudSetupError(
-            "Cloudflareの照合結果が不正です。外部変更は行っていません。",
-            failure_code="version_reconciliation_required",
-        )
-    records = payload if isinstance(payload, list) else payload.get("versions", [])
-    matches: list[str] = []
-    if isinstance(records, list):
-        for record in records:
-            if not isinstance(record, Mapping):
-                continue
-            annotations = record.get("annotations")
-            annotation_tag = (
-                str(annotations.get("workers/tag") or "")
-                if isinstance(annotations, Mapping)
-                else ""
-            )
-            legacy_tag = str(record.get("tag") or "")
-            if annotation_tag and legacy_tag and annotation_tag != legacy_tag:
-                continue
-            effective_tag = annotation_tag or legacy_tag
-            if effective_tag != expected_tag:
-                continue
-            version_id = _uuid_identifier(record.get("id") or record.get("version_id"))
-            if version_id:
-                matches.append(version_id)
+    matches = lite_setup_operations.matching_version_ids(
+        payload, expected_tag, uuid_identifier=_uuid_identifier,
+    )
     if len(matches) != 1:
         current.update(
             state="version_reconciliation_required",

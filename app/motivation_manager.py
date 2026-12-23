@@ -27,6 +27,7 @@ from gemini_api import get_configured_llm
 from file_lock_utils import safe_json_read, safe_json_update
 from emotion_definition_manager import EmotionDefinitionManager, EMOTION_LABELS
 from emotion_decay_policy import EmotionDecayPolicy
+import motivation_scoring as _scoring
 
 
 OPEN_QUESTION_DEDUP_SIMILARITY_THRESHOLD = 0.85
@@ -44,14 +45,7 @@ class MotivationManager:
         "relatedness": "関係への思い（Relatedness）"
     }
 
-    @staticmethod
-    def _is_unresolved_question(question: Dict) -> bool:
-        """保持期間中の解決済み問いを、現在の関心として再利用しない。"""
-        if not isinstance(question, dict):
-            return False
-        if question.get("resolved_at"):
-            return False
-        return str(question.get("resolution_state") or "").strip().lower() != "resolved"
+    _is_unresolved_question = staticmethod(_scoring._is_unresolved_question)
 
     def _get_unresolved_questions(self) -> List[Dict]:
         questions = self._state["drives"]["curiosity"].get("open_questions", [])
@@ -322,22 +316,10 @@ class MotivationManager:
 
     def _apply_satisfaction_decay(self, drives: Dict[str, float]) -> Dict[str, float]:
         satisfaction = self._state.get("satisfaction", {})
-        adjusted = dict(drives)
         now = datetime.datetime.now()
-        for drive_name, value in drives.items():
-            data = satisfaction.get(drive_name, {}) if isinstance(satisfaction, dict) else {}
-            level = float(data.get("level", 0.0) or 0.0)
-            applied_at = data.get("applied_at")
-            if level <= 0 or not applied_at:
-                continue
-            try:
-                applied = datetime.datetime.fromisoformat(str(applied_at))
-            except Exception:
-                continue
-            hours = max(0.0, (now - applied).total_seconds() / 3600)
-            effective = level * math.exp(-hours / 12.0)
-            adjusted[drive_name] = max(0.0, value - effective)
-        return adjusted
+        return _scoring.apply_satisfaction_decay(
+            drives, satisfaction, now, datetime.datetime.fromisoformat,
+        )
 
     def apply_satisfaction(self, drive_name: str, amount: float = 0.25) -> None:
         """行動で満たされたドライブを一時的に減衰させる。"""
@@ -389,25 +371,7 @@ class MotivationManager:
         同じドライブが連続2回以上選ばれた場合にペナルティを課す。
         """
         recent = self._state.get("recent_dominant_drives", [])
-        adjusted = dict(drives)
-
-        if not recent:
-            return adjusted
-
-        last_drive = recent[0] if recent else None
-        consecutive_count = 0
-        for d in recent:
-            if d == last_drive:
-                consecutive_count += 1
-            else:
-                break
-
-        # 2回連続: -0.10、3回以上: -0.15
-        if consecutive_count >= 2 and last_drive in adjusted:
-            penalty = min(0.15, consecutive_count * 0.05)
-            adjusted[last_drive] = max(0.0, adjusted[last_drive] - penalty)
-
-        return adjusted
+        return _scoring.apply_recency_bias_correction(drives, recent)
 
     def _record_dominant_drive(self, drive_name: str) -> None:
         """選択されたドライブを履歴に記録する（最新5件）。"""
@@ -708,22 +672,7 @@ class MotivationManager:
             profile = PurposeProfileManager(self.room_name).get_current_profile()
         except Exception:
             return 0.0
-        goal_text = str(goal.get("goal", "")).casefold()
-        if not goal_text:
-            return 0.0
-        terms = []
-        for item in profile.get("active_interests", []):
-            if isinstance(item, dict):
-                terms.append(str(item.get("topic", "")))
-            else:
-                terms.append(str(item))
-        for item in profile.get("stable_interests", []):
-            terms.append(str(item))
-        for term in terms:
-            text = term.strip().casefold()
-            if len(text) >= 2 and (text in goal_text or goal_text in text):
-                return 0.1
-        return 0.0
+        return _scoring.purpose_goal_alignment_bonus(goal, profile)
 
     def _research_thread_stagnation_bonus(self) -> float:
         """
@@ -737,20 +686,7 @@ class MotivationManager:
             return 0.0
 
         today = datetime.datetime.now()
-        bonus = 0.0
-        for thread in threads:
-            last_deepened = thread.get("last_deepened_at") or thread.get("updated_at", "")
-            if not last_deepened:
-                continue
-            try:
-                last_dt = datetime.datetime.strptime(last_deepened[:19], "%Y-%m-%d %H:%M:%S")
-                days_stale = (today - last_dt).days
-                if days_stale >= 3:
-                    # 3日: +0.05, 7日: +0.10, 14日+: +0.10（キャップ）
-                    bonus += min(0.10, days_stale * 0.015)
-            except Exception:
-                continue
-        return min(0.3, bonus)
+        return _scoring.research_thread_stagnation_bonus(threads, today, datetime.datetime.strptime)
 
     def _goal_stagnation_penalty(self, active_goals: List[Dict]) -> float:
         """
@@ -761,38 +697,7 @@ class MotivationManager:
             return 0.0
 
         today = datetime.datetime.now()
-        stagnant_count = 0
-        for goal in active_goals:
-            progress_notes = goal.get("progress_notes", [])
-            if progress_notes:
-                # 最新の進捗ノートからタイムスタンプを抽出
-                last_note = progress_notes[-1] if progress_notes else ""
-                match = re.search(r"\d{4}-\d{2}-\d{2}", str(last_note))
-                if match:
-                    try:
-                        last_progress = datetime.datetime.strptime(match.group(), "%Y-%m-%d")
-                        if (today - last_progress).days >= 7:
-                            stagnant_count += 1
-                        continue
-                    except Exception:
-                        pass
-            # 進捗ノートがない場合、作成日からの経過日数で判定
-            created_str = goal.get("created_at", "")
-            if created_str:
-                try:
-                    created = datetime.datetime.strptime(created_str[:10], "%Y-%m-%d")
-                    if (today - created).days >= 7:
-                        stagnant_count += 1
-                except Exception:
-                    pass
-
-        if len(active_goals) == 0:
-            return 0.0
-        stagnant_ratio = stagnant_count / len(active_goals)
-        # 半分以上停滞: -0.1、全部停滞: -0.15
-        if stagnant_ratio >= 0.5:
-            return min(0.15, stagnant_ratio * 0.15)
-        return 0.0
+        return _scoring.goal_stagnation_penalty(active_goals, today, datetime.datetime.strptime)
 
     def calculate_devotion(self) -> float:
         """
@@ -1408,19 +1313,7 @@ class MotivationManager:
                 except Exception as exc:
                     # 任意の補足を取得できなくても既存の余韻は残す。
                     print(f"  - [Emotion] 身体感覚の参考を省略しました: {type(exc).__name__}")
-        entries.sort(key=lambda item: (-item["current_intensity"], item["category"]))
-        lines = []
-        if names:
-            # 引用符で名前の境界を保ち、名前内の区切り記号も一つの項目として示す。
-            lines.append("\n利用できる独自感情項目（名前のみ）：" + json.dumps(names, ensure_ascii=False))
-            lines.append("残しておきたい余韻や変化は、必要なら持続感情として記録できます。申告は任意で、未申告から気持ちの有無は判断しません。")
-        if entries:
-            lines.append("\n### 前回申告した感情の余韻")
-            for entry in entries[:2]:
-                lines.append(f"- {entry['name']}: 申告時{entry['intensity']:.2f}、"
-                             f"{entry['elapsed_hours']:.1f}時間経過、時間減衰の参考値{entry['current_intensity']:.2f}。")
-            lines.append("今の感情はあなた自身で見直せます。")
-        return ("\n".join(lines) + "\n" if lines else ""), body
+        return _scoring.format_emotion_prompt(entries, names, body)
 
     def review_emotion(self, category: str, action: str, *, intensity: Optional[float] = None,
                        reason: str = "", expected_revision: Optional[str] = None,
@@ -1583,19 +1476,7 @@ class MotivationManager:
             "type": "persona", "category": category, "intensity": intensity,
         })
 
-    @staticmethod
-    def _relationship_level(intentions) -> float:
-        """未解消の意図だけから注意の強さを出す。感情の推定値は加えない。"""
-        if not isinstance(intentions, list):
-            return 0.0
-        values = []
-        for item in intentions:
-            if not isinstance(item, dict) or item.get("status") != "active":
-                continue
-            value = item.get("salience", 0.0)
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-                values.append(max(0.0, min(1.0, float(value))))
-        return min(1.0, max(values) + min(0.15, 0.05 * (len(values) - 1))) if values else 0.0
+    _relationship_level = staticmethod(_scoring._relationship_level)
 
     def get_relationship_intentions(self, *, active_only: bool = False) -> List[Dict]:
         """別インスタンスによる更新も含む最新の関係上の意図。"""
@@ -1900,53 +1781,7 @@ JSON配列のみを出力してください。説明文は不要です。
             return []
 
     def _parse_question_resolution_response(self, response: str) -> List[Dict]:
-        """問い解決判定のLLM応答を構造化する。旧形式の番号列にも対応。"""
-        if not response:
-            return []
-        text = response.strip()
-        if text.upper() == "NONE":
-            return []
-        try:
-            json_match = re.search(r"```json\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
-            content = json_match.group(1).strip() if json_match else text
-            data = json.loads(content)
-            if isinstance(data, dict):
-                data = data.get("results", [])
-            if isinstance(data, list):
-                normalized = []
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        idx = int(item.get("index"))
-                    except (TypeError, ValueError):
-                        continue
-                    state = str(item.get("state", "not_resolved")).strip().lower()
-                    if state not in ("resolved", "partial", "contradicted", "not_resolved"):
-                        state = "not_resolved"
-                    if state == "not_resolved":
-                        continue
-                    item["index"] = idx
-                    item["state"] = state
-                    normalized.append(item)
-                return normalized
-        except Exception:
-            pass
-
-        # 旧形式: "1,3"
-        # 根拠なしで解決済みにすると学びが失われるため、部分進捗扱いに留める。
-        results = []
-        for part in text.replace(" ", "").split(","):
-            try:
-                results.append({
-                    "index": int(part),
-                    "state": "partial",
-                    "progress_summary": "解決候補として検出されたが、回答要約と根拠が不足しているため保留",
-                    "evidence": "LLMが旧形式の番号のみを返した"
-                })
-            except ValueError:
-                continue
-        return results
+        return _scoring.parse_question_resolution_response(response)
 
     def decay_old_questions(self, days_threshold: int = 14) -> int:
         """

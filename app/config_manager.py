@@ -469,27 +469,8 @@ def _filter_tts_models_from_model_list(models: List[str]) -> List[str]:
     return result
 
 
-def _parse_tts_voice_response(data: Any) -> Dict[str, str]:
-    if isinstance(data, dict):
-        raw_voices = data.get("voices") or data.get("data") or data.get("items") or []
-    elif isinstance(data, list):
-        raw_voices = data
-    else:
-        raw_voices = []
-
-    voices = {}
-    for item in raw_voices:
-        if isinstance(item, str):
-            voices[item] = item
-            continue
-        if not isinstance(item, dict):
-            continue
-        voice_id = item.get("voice_id") or item.get("id") or item.get("name")
-        if not voice_id:
-            continue
-        label = item.get("name") or item.get("display_name") or item.get("label") or voice_id
-        voices[str(voice_id)] = str(label)
-    return voices
+import profile_parsing
+from profile_parsing import _parse_tts_voice_response
 
 
 def _fetch_xai_tts_voices(base_url: str, api_key: str) -> Dict[str, str]:
@@ -3504,46 +3485,21 @@ def get_effective_internal_model(role: str, *, config: dict | None = None) -> Tu
 
 DELEGATION_MODEL_PROVIDER_CATS = {"google", "openai", "openai_official", "anthropic", "local"}
 
-# 委任実行モデルを「規模/速度」で3分類し、ReActループの上限を寄せるための limit profile。
-# RSS上限は本体プロセスのメモリ（モデル非依存）なのでここでは扱わない。
-DELEGATION_LIMIT_PROFILES = {
-    "local": {"max_turns": 14, "timeout_seconds": 900},        # ローカルサーバは1呼び出しが遅め・能力依存。ターンは控えめ、待ち時間は長め。
-    "cloud_light": {"max_turns": 20, "timeout_seconds": 600},  # flash/mini/haiku 等。高速・安価なので反復は多めに許容、待ちは標準。
-    "cloud_heavy": {"max_turns": 16, "timeout_seconds": 1200}, # pro/opus/gpt-4級。少ない反復で済むが1呼び出しが遅いので待ちは長め。
-}
-# 「軽量クラウドモデル」と判定するモデル名トークン（区切りで分割した完全一致）。
-# 部分一致にすると "gemini" 内の "mini" 等を誤検出するため、トークン単位で判定する。
-# Gemma系はクラウド提供の26B/31B級が低速なため、"gemma" トークンだけでは軽量判定しない。
-# 小型Gemma（4b/9b等）はサイズトークン正規表現で拾う。
-_DELEGATION_LIGHT_MODEL_TOKENS = {
-    "flash", "mini", "haiku", "lite", "nano", "small", "tiny", "air",
-}
-# 小規模パラメータ（概ね9B以下）を示す "8b" 等のサイズトークン。
-_DELEGATION_LIGHT_SIZE_RE = re.compile(r"^[1-9]b$")
+import delegation_limits
+from delegation_limits import (
+    DELEGATION_LIMIT_PROFILES,
+    _DELEGATION_LIGHT_MODEL_TOKENS,
+    _DELEGATION_LIGHT_SIZE_RE,
+)
 
 
 def _delegation_limit_profile_override(model_name: str | None, overrides: dict | None = None) -> str:
-    name = str(model_name or "").strip().lower()
-    if not name:
-        return ""
-    if overrides is None:
+    if overrides is None and str(model_name or "").strip():
         settings = CONFIG_GLOBAL.get("agent_delegation_settings", {}) if isinstance(CONFIG_GLOBAL, dict) else {}
         overrides = settings.get("limit_profile_overrides") if isinstance(settings, dict) else {}
-    if not isinstance(overrides, dict):
-        return ""
-    normalized_overrides = {str(key or "").strip().lower(): value for key, value in overrides.items()}
-    raw_profile = normalized_overrides.get(name)
-    if raw_profile is None:
-        return ""
-    limit_profile = str(raw_profile or "").strip().lower()
-    if limit_profile in DELEGATION_LIMIT_PROFILES:
-        return limit_profile
-    logger.warning(
-        "invalid delegation limit_profile override for model %s: %r",
-        name,
-        raw_profile,
+    return delegation_limits._delegation_limit_profile_override(
+        model_name, overrides, profiles=DELEGATION_LIMIT_PROFILES, logger=logger,
     )
-    return ""
 
 
 def _classify_delegation_limit_profile(
@@ -3551,85 +3507,39 @@ def _classify_delegation_limit_profile(
     model_name: str | None,
     overrides: dict | None = None,
 ) -> str:
-    """委任実行モデルを local / cloud_light / cloud_heavy に分類する。"""
-    override = _delegation_limit_profile_override(model_name, overrides)
-    if override:
-        return override
-    cat = str(provider_cat or "").strip().lower()
-    if cat == "local":
-        return "local"
-    name = str(model_name or "").strip().lower()
-    tokens = [tok for tok in re.split(r"[^a-z0-9]+", name) if tok]
-    for tok in tokens:
-        if tok in _DELEGATION_LIGHT_MODEL_TOKENS or _DELEGATION_LIGHT_SIZE_RE.match(tok):
-            return "cloud_light"
-    return "cloud_heavy"
+    return delegation_limits._classify_delegation_limit_profile(
+        provider_cat, model_name, overrides, resolve_override=_delegation_limit_profile_override,
+        light_tokens=_DELEGATION_LIGHT_MODEL_TOKENS, light_size_re=_DELEGATION_LIGHT_SIZE_RE,
+    )
 
 
 def derive_delegation_limits(provider_cat: str | None, model_name: str | None, overrides: dict | None = None) -> dict:
-    """委任実行モデルから推奨上限（max_turns / timeout_seconds）と limit profile を返す。"""
-    limit_profile = _classify_delegation_limit_profile(provider_cat, model_name, overrides)
-    profile = DELEGATION_LIMIT_PROFILES.get(limit_profile, DELEGATION_LIMIT_PROFILES["cloud_light"])
-    return {
-        "limit_profile": limit_profile,
-        "max_turns": int(profile["max_turns"]),
-        "timeout_seconds": int(profile["timeout_seconds"]),
-    }
+    """委任実行モデルから推奨上限と limit profile を返す。"""
+    return delegation_limits.derive_delegation_limits(
+        provider_cat, model_name, overrides, classify=_classify_delegation_limit_profile,
+        profiles=DELEGATION_LIMIT_PROFILES,
+    )
 
 
 def _normalize_delegation_model_settings(settings: dict, *, room_scope: bool = False) -> Tuple[str, str, str] | None:
-    if not isinstance(settings, dict):
-        return None
-    provider_cat = str(settings.get("deleg_exec_provider_cat") or "").strip()
-    if room_scope and provider_cat in {"", "default"}:
-        return None
-    if not room_scope and provider_cat in {"", "default"}:
-        return None
-    if provider_cat == "claude_subscription":
-        # [SEALED] Claude SDK経路は封印中。直接指定は委任モデル解決から除外する。ADR: docs/decisions/010_claude_sdk_path_sealed_not_deleted.md
-        return None
-    if provider_cat not in DELEGATION_MODEL_PROVIDER_CATS:
-        return None
-    model_name = str(settings.get("deleg_exec_model") or "").strip()
-    if not model_name:
-        return None
-    profile_name = str(settings.get("deleg_exec_openai_profile") or CONFIG_GLOBAL.get("active_openai_profile", "OpenRouter") or "").strip()
-    return (provider_cat, model_name, profile_name)
+    return profile_parsing._normalize_delegation_model_settings(
+        settings, room_scope=room_scope, defaults=CONFIG_GLOBAL, provider_cats=DELEGATION_MODEL_PROVIDER_CATS,
+    )
 
 
 DELEGATION_MODEL_TIER_NAMES = {"fast", "balanced", "deep"}
 
 
 def _normalize_delegation_model_tier(value: Any) -> str:
-    model_tier = str(value or "").strip().lower()
-    return model_tier if model_tier in DELEGATION_MODEL_TIER_NAMES else ""
+    return profile_parsing._normalize_delegation_model_tier(
+        value, tier_names=DELEGATION_MODEL_TIER_NAMES,
+    )
 
 
 def _normalize_delegation_model_tier_settings(settings: dict, tier_name: str) -> Tuple[str, str, str] | None:
-    if not isinstance(settings, dict):
-        return None
-    tiers = settings.get("model_tiers") or {}
-    if not isinstance(tiers, dict):
-        return None
-    model_tier_config = tiers.get(tier_name) or {}
-    if not isinstance(model_tier_config, dict):
-        return None
-    provider_cat = str(model_tier_config.get("provider_cat") or "").strip()
-    if provider_cat == "claude_subscription":
-        # [SEALED] Claude SDK経路は封印中。model tier 設定でも委任モデル解決から除外する。ADR: docs/decisions/010_claude_sdk_path_sealed_not_deleted.md
-        return None
-    if provider_cat not in DELEGATION_MODEL_PROVIDER_CATS:
-        return None
-    model_name = str(model_tier_config.get("model") or "").strip()
-    if not model_name:
-        return None
-    profile_name = str(
-        model_tier_config.get("openai_profile")
-        or model_tier_config.get("profile")
-        or CONFIG_GLOBAL.get("active_openai_profile", "OpenRouter")
-        or ""
-    ).strip()
-    return (provider_cat, model_name, profile_name)
+    return profile_parsing._normalize_delegation_model_tier_settings(
+        settings, tier_name, defaults=CONFIG_GLOBAL, provider_cats=DELEGATION_MODEL_PROVIDER_CATS,
+    )
 
 
 def _resolve_delegation_model_tier_from_settings(
@@ -3638,19 +3548,10 @@ def _resolve_delegation_model_tier_from_settings(
     model_hint: str = "",
     task_kind: str = "",
 ) -> Tuple[str, str, str] | None:
-    if not isinstance(settings, dict):
-        return None
-    hinted_tier = _normalize_delegation_model_tier(model_hint)
-    if hinted_tier:
-        return _normalize_delegation_model_tier_settings(settings, hinted_tier)
-
-    normalized_task_kind = str(task_kind or "").strip().lower()
-    task_model_tiers = settings.get("task_model_tiers") or {}
-    if normalized_task_kind and isinstance(task_model_tiers, dict):
-        task_tier = _normalize_delegation_model_tier(task_model_tiers.get(normalized_task_kind))
-        if task_tier:
-            return _normalize_delegation_model_tier_settings(settings, task_tier)
-    return None
+    return profile_parsing._resolve_delegation_model_tier_from_settings(
+        settings, model_hint=model_hint, task_kind=task_kind,
+        normalize_tier=_normalize_delegation_model_tier, tier_settings=_normalize_delegation_model_tier_settings,
+    )
 
 
 def get_effective_delegation_model(room_name: str | None = None) -> Tuple[str, str, str] | None:

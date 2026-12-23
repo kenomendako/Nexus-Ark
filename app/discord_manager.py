@@ -16,6 +16,16 @@ from typing import Optional, List, Dict, Any
 
 import aiohttp
 
+import discord_formatting as _formatting
+from discord_formatting import (
+    _chunk_text,
+    _extract_log_timestamp,
+    _is_openai_voice_stt_model,
+    _normalize_openai_voice_stt_model,
+    _parse_id_list,
+    _parse_log_timestamp,
+    _safe_discord_group_log_part,
+)
 import config_manager
 import gemini_api
 from discord import app_commands
@@ -119,29 +129,6 @@ DISCORD_VOICE_STT_SAMPLE_RATE = 16000
 DISCORD_VOICE_STT_CHANNELS = 1
 
 
-def _parse_id_list(value) -> List[str]:
-    if isinstance(value, list):
-        return [str(v).strip() for v in value if str(v).strip()]
-    if isinstance(value, str):
-        return [v.strip() for v in value.split(",") if v.strip()]
-    return []
-
-
-def _is_openai_voice_stt_model(model_name: str) -> bool:
-    value = (model_name or "").strip().lower()
-    return value == "whisper-1" or value.startswith("openai:") or value.startswith("openai/")
-
-
-def _normalize_openai_voice_stt_model(model_name: str) -> str:
-    value = (model_name or "").strip()
-    lowered = value.lower()
-    if lowered.startswith("openai:"):
-        value = value.split(":", 1)[1].strip()
-    elif lowered.startswith("openai/"):
-        value = value.split("/", 1)[1].strip()
-    return value or "whisper-1"
-
-
 def _session_key(scope: str, room_name: Optional[str], token: str) -> str:
     if scope == "room" and room_name:
         return f"room:{room_name}"
@@ -165,31 +152,6 @@ def _save_read_state(data: Dict[str, Any]):
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
         logger.warning(f"Discord read state save failed: {e}")
-
-
-def _extract_log_timestamp(content: str) -> Optional[str]:
-    match = re.search(
-        r"(\d{4}-\d{2}-\d{2}\s*\([^)]+\)\s*\d{2}:\d{2}:\d{2})(?:\s*\|.*)?\s*$",
-        content or "",
-        re.MULTILINE,
-    )
-    return match.group(1) if match else None
-
-
-def _parse_log_timestamp(value: Optional[str]) -> Optional[datetime.datetime]:
-    if not value:
-        return None
-    try:
-        cleaned = re.sub(r"\s*\([^)]+\)\s*", " ", value).strip()
-        return datetime.datetime.strptime(cleaned, "%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return None
-
-
-def _chunk_text(text: str, limit: int = 1900) -> List[str]:
-    if not text:
-        return []
-    return [text[i:i + limit] for i in range(0, len(text), limit)]
 
 
 def _select_log_messages(messages: List[Dict[str, Any]], mode: str, limit: int) -> List[Dict[str, Any]]:
@@ -274,10 +236,6 @@ def _save_group_sessions(data: Dict[str, Any]):
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
         logger.warning(f"Discord group sessions save failed: {e}")
-
-
-def _safe_discord_group_log_part(value: Any) -> str:
-    return re.sub(r"[^0-9A-Za-z_.-]+", "_", str(value or "unknown")).strip("_") or "unknown"
 
 
 def _create_group_log_path(guild_id: Any, channel_id: Any, created_at: str) -> str:
@@ -381,13 +339,7 @@ def _get_room_bot_session(room_name: str) -> Optional[Dict[str, Any]]:
 
 
 def _parse_group_rounds(command_content: str) -> int:
-    match = re.search(r"(?:rounds|巡)\s*[:=]\s*(\d+)", command_content or "", re.IGNORECASE)
-    if not match:
-        return 1
-    try:
-        return max(1, min(int(match.group(1)), DISCORD_GROUP_MAX_ROUNDS))
-    except Exception:
-        return 1
+    return _formatting._parse_group_rounds(command_content, max_rounds=DISCORD_GROUP_MAX_ROUNDS)
 
 
 def _parse_group_continue_rounds(command_content: str) -> int:
@@ -418,21 +370,14 @@ def _replace_discord_mentions_with_room_names(content: str, mentioned_users: Lis
         if not room_name:
             continue
         label = _room_display_name(room_name)
-        normalized = re.sub(rf"<@!?{re.escape(str(user_id))}>", label, normalized)
+        normalized = _formatting.replace_mention(normalized, user_id, label)
     return normalized.strip()
 
 
 def _format_group_turn_context(turn_entries: List[Dict[str, str]]) -> str:
-    lines = []
-    for entry in turn_entries:
-        speaker = str(entry.get("speaker") or "").strip()
-        text = utils.clean_persona_text(utils.remove_ai_timestamp(str(entry.get("text") or ""))).strip()
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        if speaker and text:
-            lines.append(f"{speaker}: {text}")
-    if not lines:
-        return ""
-    return "【今回のDiscordグループ会話の共有ログ】\n" + "\n\n".join(lines)
+    return _formatting._format_group_turn_context(
+        turn_entries, clean_text=utils.clean_persona_text, remove_timestamp=utils.remove_ai_timestamp,
+    )
 
 
 def _is_user_authorized_for_room(user_id: Any, room_name: str) -> bool:
@@ -937,7 +882,7 @@ class NexusDiscordClient(discord.Client):
         return pattern.sub("", content or "").strip()
 
     def _command_content_without_mentions(self, content: str) -> str:
-        return re.sub(r"<@!?\d+>", "", content or "").strip()
+        return _formatting.command_content_without_mentions(content)
 
     def _is_mentioned(self, message: discord.Message) -> bool:
         if self.user and self.user.mentioned_in(message):

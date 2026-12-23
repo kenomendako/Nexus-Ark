@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, model_validator
 import constants
 from api import lite_features, lite_runtime_controls
 from api.lite_location_library import LiteLocationPresenceConflictError
+from api.lite_location_limits import MAX_SCENERY_TEXT_LENGTH, MAX_SOURCE_DESCRIPTION_LENGTH
 from file_lock_utils import locked_file
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,11 @@ def _read_receipts(path: Path) -> dict:
             raise ValueError("location generation receipt state is invalid")
         if not isinstance(row.get("fingerprint"), str) or len(row["fingerprint"]) != 64:
             raise ValueError("location generation receipt fingerprint is invalid")
-        for field, limit in (("scenery_text", 4000), ("source_description", 500), ("image_path", 4096)):
+        for field, limit in (
+            ("scenery_text", MAX_SCENERY_TEXT_LENGTH),
+            ("source_description", MAX_SOURCE_DESCRIPTION_LENGTH),
+            ("image_path", 4096),
+        ):
             field_value = row.get(field, "")
             if not isinstance(field_value, str) or len(field_value) > limit:
                 raise ValueError("location generation receipt payload is invalid")

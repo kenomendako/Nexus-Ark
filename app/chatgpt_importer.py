@@ -1,11 +1,10 @@
 import ijson
 import os
 import traceback
-import zipfile
-import tempfile
 import datetime
 from typing import Optional, Dict, Any, List
 
+from conversation_archive import resolve_export_path
 import room_manager
 
 def resolve_conversations_file_path(file_path: str) -> str:
@@ -15,40 +14,7 @@ def resolve_conversations_file_path(file_path: str) -> str:
     注意: 解凍された一時ファイルは明示的に削除されないため、OSのクリーンアップに依存するか、
     プロセス終了時に削除される場所を使用することを推奨。
     """
-    if not file_path.lower().endswith('.zip'):
-        return file_path
-
-    try:
-        # 解凍先の一時ディレクトリを作成
-        temp_dir = tempfile.mkdtemp()
-        print(f"[ChatGPT Importer] Extracting ZIP file to: {temp_dir}")
-        
-        with zipfile.ZipFile(file_path, 'r') as zip_ref:
-            zip_ref.extractall(temp_dir)
-            
-        # conversations.json を探す
-        json_path = os.path.join(temp_dir, 'conversations.json')
-        if os.path.exists(json_path):
-            print(f"[ChatGPT Importer] Found conversations.json at: {json_path}")
-            return json_path
-            
-        # 見つからない場合、ルートにある .json ファイルを探索してみる
-        for root, dirs, files in os.walk(temp_dir):
-            for file in files:
-                if file.endswith('.json'):
-                     potential_path = os.path.join(root, file)
-                     print(f"[ChatGPT Importer] conversations.json not found, using alternative JSON: {potential_path}")
-                     return potential_path
-        
-        print(f"[ChatGPT Importer] WARNING: No JSON file found in ZIP.")
-        return file_path # 失敗したので元のパスを返す
-        
-    except zipfile.BadZipFile:
-        print(f"[ChatGPT Importer] Error: File is not a valid ZIP file.")
-        return file_path
-    except Exception as e:
-        print(f"[ChatGPT Importer] Error extracting ZIP: {e}")
-        return file_path
+    return resolve_export_path(file_path, "[ChatGPT Importer]")
 
 def _find_conversation_data(file_path: str, conversation_id: str) -> Optional[Dict[str, Any]]:
     """

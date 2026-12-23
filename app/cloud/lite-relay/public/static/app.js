@@ -1,3 +1,9 @@
+import { formatConnectionError, formatWorkerDiagnostic } from "./lite-connection-messages.js?v=118";
+import { redactHtml } from "./lite-redactions.js?v=118";
+import { generatedProfileText, itemChosenImage } from "./lite-item-preview.js?v=118";
+import { describePushDevices, formatResponseNotification, responseNotificationText } from "./lite-notifications.js?v=118";
+import { formatLetterDatetime, formatLocalDateTime, formatMessageTimestamp, statusDatetime } from "./lite-datetime.js?v=118";
+import { attachmentDescriptor, attachmentIsImage, attachmentPreviewKind, selectedFileSignature } from "./lite-attachments.js?v=118";
 import { splitChatImageDetails } from "./chat-image-details.js?v=118";
 import { travelAdapter, withConnectionTimeout, LITE_CONNECTION_TIMEOUT_MS } from "./travel-adapter.js?v=118";
 import { parsePairingHandoff } from "./pairing-handoff.js?v=118";
@@ -478,17 +484,6 @@ function pendingAgeMs(pending) {
   return Number.isFinite(timestamp) ? Date.now() - timestamp : Number.POSITIVE_INFINITY;
 }
 
-function selectedFileSignature(file) {
-  if (!file) {
-    return null;
-  }
-  return {
-    name: file.name || "",
-    size: Number(file.size || 0),
-    lastModified: Number(file.lastModified || 0)
-  };
-}
-
 function canReleaseUnconfirmedPending(pending) {
   if (!pending || pending.roomId !== state.roomId) {
     return false;
@@ -520,7 +515,7 @@ async function notifyResponseIfWanted(message, pending = state.pendingSend) {
   if (state.pushSubscriptionCount > 0) {
     return false;
   }
-  return showLiteNotification("Nexus Ark Lite", message || responseNotificationText());
+  return showLiteNotification("Nexus Ark Lite", message || responseNotificationText(currentRoomDisplayName()));
 }
 
 function currentRoomDisplayName() {
@@ -528,22 +523,8 @@ function currentRoomDisplayName() {
   return room?.display_name || state.roomId || "Nexus Ark Lite";
 }
 
-function responseNotificationText() {
-  return `${currentRoomDisplayName()}からのメッセージがあります。`;
-}
-
 function responseNotificationBody(reply) {
-  const speaker = currentRoomDisplayName();
-  if (!state.responsePreviewEnabled) {
-    return responseNotificationText();
-  }
-  const excerpt = String(reply || "").replace(/\s+/g, " ").trim();
-  if (!excerpt) {
-    return responseNotificationText();
-  }
-  const limit = 42;
-  const clipped = excerpt.length > limit ? `${excerpt.slice(0, limit).trim()}...` : excerpt;
-  return `${speaker}「${clipped}」`;
+  return formatResponseNotification(currentRoomDisplayName(), reply, state.responsePreviewEnabled);
 }
 
 function clearSelectedImage() {
@@ -1084,12 +1065,13 @@ function workerFailureDiagnostic(health) {
   } catch {
     // 不正URLは「未設定」のまま表示し、元文字列を再表示しない。
   }
-  const primary = [health.browser_error, health.browser_message].filter(Boolean).join(": ") || "記録なし";
-  const fallback = [health.fallback_error, health.fallback_message].filter(Boolean).join(": ") || "記録なし";
-  const response = health.http_status
-    ? `HTTP ${health.http_status} / ${health.content_type || "type不明"} / schema ${health.api_schema_version ?? "不明"}`
-    : "HTTP応答なし";
-  return `UI ${LITE_UI_BUILD} / PWA ${window.location.origin} / Worker ${workerOrigin} / online ${navigator.onLine} / secure ${window.isSecureContext} / ${response} / fetch ${primary} / no-cors ${fallback}`;
+  return formatWorkerDiagnostic(health, {
+    uiBuild: LITE_UI_BUILD,
+    origin: window.location.origin,
+    workerOrigin,
+    online: navigator.onLine,
+    secure: window.isSecureContext,
+  });
 }
 
 function renderConnectivityNextAction() {
@@ -1234,17 +1216,6 @@ async function updatePwaShell() {
     setSyncStatus(`画面の更新を保留しました: ${error.message}`, "warn");
     return false;
   }
-}
-
-function formatConnectionError(error) {
-  const message = String(error?.message || error || "");
-  if (message.startsWith("401 ")) {
-    return "Tokenを入力して接続してください。";
-  }
-  if (message.startsWith("403 ")) {
-    return "Tokenが未設定または一致していません。";
-  }
-  return message || "接続できませんでした。";
 }
 
 function showConnectionError(error) {
@@ -1483,46 +1454,7 @@ function renderRulesList() {
 }
 
 function applyRedactions(text) {
-  let result = escapeHtml(text || "");
-  if (!state.redactionEnabled || !state.redactionRules || state.redactionRules.length === 0) {
-    return result;
-  }
-  for (const rule of state.redactionRules) {
-    const findStr = rule.find;
-    if (!findStr) continue;
-    const replaceStr = rule.replace || "";
-    const color = /^#[0-9a-f]{6}$/i.test(rule.color || "") ? rule.color : "";
-
-    const escapedFind = escapeHtml(findStr);
-    const escapedReplace = escapeHtml(replaceStr);
-
-    const escapedRegex = escapedFind.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-    const regex = new RegExp(escapedRegex, 'g');
-
-    if (color) {
-      const replacementHtml = `<span style="background-color: ${color}; color: #ffffff; padding: 2px 4px; border-radius: 3px; font-weight: bold;">${escapedReplace}</span>`;
-      result = result.replace(regex, () => replacementHtml);
-    } else {
-      result = result.replace(regex, () => escapedReplace);
-    }
-  }
-  return result;
-}
-
-function escapeHtml(string) {
-  if (typeof string !== 'string') {
-    return string;
-  }
-  return string.replace(/[&<>"']/g, function (match) {
-    const map = {
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      '"': '&quot;',
-      "'": '&#039;'
-    };
-    return map[match];
-  });
+  return redactHtml(text, state.redactionEnabled, state.redactionRules);
 }
 
 async function requestNotificationPermission() {
@@ -1670,36 +1602,6 @@ async function subscribeWebPush({ updateDetail = true } = {}) {
   return response;
 }
 
-function describePushDevices(response) {
-  const subscriptions = Array.isArray(response?.subscriptions) ? response.subscriptions : [];
-  const deviceText = subscriptions
-    .slice(0, 3)
-    .map((item, index) => {
-      const label = item.endpoint_host || `Push端末 ${index + 1}`;
-      const failures = Number(item.failure_count || 0);
-      return failures > 0 ? `${label}(失敗${failures})` : label;
-    })
-    .join(", ");
-  const cleanupText = response?.cleaned_count ? ` / 古い購読掃除 ${response.cleaned_count}` : "";
-  return `Push保存: subscriptions=${response?.subscription_count || 0}${deviceText ? ` / ${deviceText}` : ""}${cleanupText}`;
-}
-
-function formatPushDate(value) {
-  if (!value) {
-    return "-";
-  }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return String(value);
-  }
-  return date.toLocaleString(undefined, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit"
-  });
-}
-
 function renderPushDevices(response) {
   if (!els.pushDeviceList) {
     return;
@@ -1723,7 +1625,7 @@ function renderPushDevices(response) {
     title.textContent = item.endpoint_host || `Push端末 ${index + 1}`;
     const meta = document.createElement("span");
     const failureText = Number(item.failure_count || 0) > 0 ? ` / 失敗 ${item.failure_count}` : "";
-    meta.textContent = `更新 ${formatPushDate(item.updated_at)} / 成功 ${formatPushDate(item.last_success_at)}${failureText}`;
+    meta.textContent = `更新 ${formatLocalDateTime(item.updated_at)} / 成功 ${formatLocalDateTime(item.last_success_at)}${failureText}`;
     text.append(title, meta);
 
     const button = document.createElement("button");
@@ -3371,22 +3273,6 @@ async function sendTravelMessage(message) {
   }
 }
 
-function attachmentExtension(name) {
-  const value = String(name || "").toLowerCase();
-  const dot = value.lastIndexOf(".");
-  return dot >= 0 ? value.slice(dot) : "";
-}
-
-function attachmentDescriptor(raw) {
-  if (typeof raw !== "string" || !raw) return null;
-  return { path: raw, name: raw.split(/[\\/]/).pop() || "添付ファイル" };
-}
-
-function attachmentIsImage(descriptor) {
-  return [".png", ".jpg", ".jpeg", ".webp", ".gif", ".apng", ".bmp", ".avif", ".tif", ".tiff", ".heic", ".heif"]
-    .includes(attachmentExtension(descriptor?.name));
-}
-
 async function loadAttachmentBlob(attachmentPath, roomId) {
   const assetPath = roomId ? "/api/v1/rooms/" + encodeURIComponent(roomId) + "/assets" : "/api/v1/assets";
   const response = await fetch(state.apiBase + assetPath + "?path=" + encodeURIComponent(attachmentPath), {
@@ -3408,25 +3294,22 @@ async function loadAttachmentImage(img, attachmentPath, roomId) {
 }
 
 function appendLoadedAttachmentContent(card, descriptor, loaded) {
-  const type = String(loaded.mediaType || loaded.blob.type || "application/octet-stream").toLowerCase();
+  const kind = attachmentPreviewKind(descriptor.name, loaded.mediaType || loaded.blob.type);
   const media = document.createElement("div");
   media.className = "message-attachment-media";
-  if (type.startsWith("audio/")) {
+  if (kind === "audio") {
     const audio = document.createElement("audio");
     audio.controls = true;
     audio.preload = "metadata";
     audio.src = loaded.objectUrl;
     media.appendChild(audio);
-  } else if (type.startsWith("video/")) {
+  } else if (kind === "video") {
     const video = document.createElement("video");
     video.controls = true;
     video.preload = "metadata";
     video.src = loaded.objectUrl;
     media.appendChild(video);
-  } else if (type.startsWith("text/") || [
-    ".md", ".markdown", ".txt", ".py", ".json", ".html", ".htm", ".css",
-    ".js", ".ts", ".tsx", ".jsx", ".csv", ".xml", ".yaml", ".yml"
-  ].includes(attachmentExtension(descriptor.name))) {
+  } else if (kind === "text") {
     const preview = document.createElement("details");
     const summary = document.createElement("summary");
     summary.textContent = "本文を表示";
@@ -4082,19 +3965,6 @@ function scrollMessagesToBottom() {
   els.newMessageButton.hidden = true;
 }
 
-function formatMessageTimestamp(value) {
-  const date = new Date(value || "");
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-  return new Intl.DateTimeFormat("ja-JP", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit"
-  }).format(date);
-}
-
 function appendThoughtDetails(item, thoughts) {
   const thoughtText = String(thoughts || "").trim();
   if (!thoughtText) {
@@ -4449,12 +4319,6 @@ function setMeter(el, value) {
   el.value = Math.max(0, Math.min(1, Number(value) || 0));
 }
 
-function statusDatetime(value) {
-  if (!value) return "日時不明";
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toLocaleString("ja-JP") : "日時不明";
-}
-
 function statusNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
     ? value.toFixed(2) : "—";
@@ -4650,17 +4514,6 @@ function setLetterboxStatus(text, mode = "idle") {
   els.letterboxSummaryStatus.dataset.mode = mode;
 }
 
-function formatLetterDatetime(value) {
-  if (!value) {
-    return "";
-  }
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) {
-    return String(value);
-  }
-  return parsed.toLocaleString("ja-JP", { dateStyle: "medium", timeStyle: "short" });
-}
-
 function renderLetterbox(response) {
   els.letterboxList.replaceChildren();
   els.letterboxReader.hidden = true;
@@ -4842,22 +4695,6 @@ async function loadAutonomy() {
   renderAutonomy(response);
 }
 
-function formatNoteDate(value) {
-  if (!value) {
-    return "-";
-  }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return String(value);
-  }
-  return date.toLocaleString(undefined, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit"
-  });
-}
-
 function setNoteEditing(editing) {
   state.noteEditing = editing;
   els.noteViewer.hidden = editing;
@@ -4875,7 +4712,7 @@ function renderNote(response) {
   const content = String(response.content || "").trim();
   els.noteViewer.textContent = content || "このノートは空です。";
   const sizeKb = Math.max(0, Number(response.size || 0) / 1024).toFixed(1);
-  els.noteMeta.textContent = `${response.title || "ノート"} / 更新 ${formatNoteDate(response.updated_at)} / ${sizeKb}KB`;
+  els.noteMeta.textContent = `${response.title || "ノート"} / 更新 ${formatLocalDateTime(response.updated_at)} / ${sizeKb}KB`;
   state.currentNote = {
     type: response.note_type || els.noteTypeSelect.value || "research",
     content: String(response.content || ""),
@@ -4988,7 +4825,7 @@ async function loadNoteSection() {
     };
     els.noteEditButton.disabled = !response.editable;
     const sizeKb = Math.max(0, Number(response.size || 0) / 1024).toFixed(1);
-    els.noteMeta.textContent = `${response.title || "ノート"} / 更新 ${formatNoteDate(response.updated_at)} / ${sizeKb}KB`;
+    els.noteMeta.textContent = `${response.title || "ノート"} / 更新 ${formatLocalDateTime(response.updated_at)} / ${sizeKb}KB`;
   } catch (error) {
     if (!isCurrent()) return;
     els.noteViewer.textContent = `ノートを読み込めませんでした: ${error.message}`;
@@ -5786,32 +5623,6 @@ function itemManualProfile(input) {
   const profile = { description: input.base_description, flavor_text: homeElement("item-create-sensory").value.trim() };
   if (input.kind === "food") profile.taste_profile = {};
   return profile;
-}
-
-function itemChosenImage(draft) {
-  return draft.imageSource === "generated" ? draft.imagePath : draft.photoPath;
-}
-
-function generatedProfileText(profile) {
-  const labels = {
-    flavor_text: "紹介文", description: "説明", appearance: "外観", color: "色", design: "形・デザイン",
-    taste_profile: "味覚", sweetness: "甘味", saltiness: "塩味", sourness: "酸味", bitterness: "苦味", umami: "旨味",
-    time_profile: "味の変化", time: "味の変化", top: "第一印象", middle: "中盤", last: "後味",
-    onset: "口に入れた時", development: "味わっている時", finish: "余韻", design_detail: "デザイン",
-    physical_sensation: "身体感覚", physical: "物理的な特徴", temperature: "温度", texture: "質感",
-    astringency: "渋み", viscosity: "とろみ", weight: "重み", synesthesia: "イメージ", emotion: "感情", landscape: "情景",
-  };
-  const lines = (data, depth = 0) => Object.entries(data || {}).flatMap(([key, value]) => {
-    if (["name", "category", "kind", "base_description", "id", "creator", "amount", "image_path", "is_new"].includes(key) || value == null) return [];
-    if (key === "physical" && data.physical_sensation) return [];
-    const prefix = "  ".repeat(depth);
-    const label = labels[key] || (key.endsWith("_desc") && labels[key.slice(0, -5)]
-      ? `${labels[key.slice(0, -5)]}の特徴` : key);
-    return typeof value === "object" && !Array.isArray(value)
-      ? [`${prefix}${label}`, ...lines(value, depth + 1)]
-      : [`${prefix}${label}: ${Array.isArray(value) ? value.join("、") : String(value)}`];
-  });
-  return lines(profile).join("\n");
 }
 
 function renderItemGeneration() {

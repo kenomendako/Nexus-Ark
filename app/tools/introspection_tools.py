@@ -9,32 +9,16 @@ from pydantic import BaseModel, Field
 from langchain_core.tools import tool
 
 
+from tools._introspection_helpers import (
+    _goal_lines,
+    _match_question_topic,
+    _normalize_goal_action,
+    _render_unresolved_list,
+    _resolution_episode,
+)
+
 logger = logging.getLogger(__name__)
 
-
-def _render_unresolved_list(unresolved) -> str:
-    """未解決の問い一覧を1始まりの番号付きで整形して返す。
-
-    'list' アクションの表示と、番号ミス時のエラーメッセージの両方で使い、
-    AI が正しい番号をその場で確認して即リトライできるようにする。
-    """
-    if not unresolved:
-        return "📭 未解決の問いはありません。"
-    lines = ["📋 **未解決の問い一覧**\n"]
-    for ui_idx, (_, q) in enumerate(unresolved, 1):
-        topic = q.get("topic", "")
-        priority = q.get("priority", 0.5)
-        context = q.get("context", "")
-        asked = "質問済" if q.get("asked_at") else "未質問"
-
-        priority_bar = "●" * int(priority * 5) + "○" * (5 - int(priority * 5))
-        lines.append(f"{ui_idx}. 【{priority_bar}】{topic}")
-        if context:
-            lines.append(f"   └ {context[:50]}...")
-        lines.append(f"   ({asked})")
-
-    lines.append(f"\n合計: {len(unresolved)}件")
-    return "\n".join(lines)
 
 
 def _resolve_target_question(unresolved, question_index, topic):
@@ -64,31 +48,7 @@ def _resolve_target_question(unresolved, question_index, topic):
             + _render_unresolved_list(unresolved)
         )
 
-    # 2) topic 指定（番号を推測せず確実に対象を選べる代替手段）
-    if topic and topic.strip():
-        needle = topic.strip()
-        matches = [pair for pair in unresolved if pair[1].get("topic", "") == needle]
-        if not matches:
-            low = needle.lower()
-            matches = [pair for pair in unresolved if low in pair[1].get("topic", "").lower()]
-        if len(matches) == 1:
-            return matches[0], None
-        if not matches:
-            return None, (
-                f"【エラー】topic「{needle}」に一致する未解決の問いが見つかりません。"
-                "下の一覧から番号か正確な topic を指定してください。\n\n"
-                + _render_unresolved_list(unresolved)
-            )
-        return None, (
-            f"【エラー】topic「{needle}」が複数の問いに一致しました。question_index で指定してください。\n\n"
-            + _render_unresolved_list(unresolved)
-        )
-
-    # 3) どちらも無い
-    return None, (
-        "【エラー】question_index（番号）または topic を指定してください。\n\n"
-        + _render_unresolved_list(unresolved)
-    )
+    return _match_question_topic(unresolved, topic, _render_unresolved_list)
 
 
 def _sync_purpose_profile_question_closure(room_name: str, topic: str, action: str) -> None:
@@ -235,22 +195,7 @@ def _create_curiosity_resolved_episode(room_name: str, topic: str, context: str,
         today = datetime.datetime.now().strftime('%Y-%m-%d')
         now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         
-        # 意味のある記憶を構築
-        summary = f"問い「{topic}」を解決した。"
-        if reflection:
-            summary += f"\n\n【経験と教訓】\n{reflection}"
-        elif context:
-            summary += f"\n（背景: {context[:100]}）"
-        
-        em._append_single_episode({
-            "date": today,
-            "summary": summary,
-            "arousal": 0.8,        # 高Arousal
-            "arousal_max": 0.8,
-            "type": "curiosity_resolved",
-            "topic": topic,
-            "created_at": now_str
-        })
+        em._append_single_episode(_resolution_episode(topic, context, reflection, today, now_str))
         print(f"  ✨ 問い解決エピソード記憶を生成: {topic[:30]}...")
         return True
     except Exception as e:
@@ -372,12 +317,7 @@ def manage_goals(
     """
     from goal_manager import GoalManager
 
-    action_aliases = {
-        "record_progress": "progress",
-        "update_progress": "progress",
-        "add_progress": "progress",
-    }
-    action = action_aliases.get(action, action)
+    action = _normalize_goal_action(action)
     
     gm = GoalManager(room_name)
     
@@ -389,27 +329,7 @@ def manage_goals(
         if not short_term and not long_term and not paused:
             return "📭 保存中の目標はありません。"
         
-        lines = ["🎯 **アクティブな目標一覧**\n"]
-        
-        if short_term:
-            lines.append("▼ 短期目標:")
-            for i, g in enumerate(short_term, 1):
-                priority = g.get("priority", 1)
-                goal_text = g.get("goal", "")
-                created = g.get("created_at", "").split(" ")[0]
-                lines.append(f"  {i}. [{g['id']}] [優先度{priority}] {goal_text} (作成: {created})")
-        
-        if long_term:
-            lines.append("\n▼ 長期目標:")
-            for i, g in enumerate(long_term, 1):
-                priority = g.get("priority", 1)
-                goal_text = g.get("goal", "")
-                lines.append(f"  {i}. [{g['id']}] [優先度{priority}] {goal_text}")
-        
-        if paused:
-            lines.append("\n▼ 保留中（操作はgoal_idで指定。期限で自動再開しません）:")
-            for g in paused:
-                lines.append(f"  [{g['id']}] {g.get('goal', '')} / 理由: {g.get('review_reason', '')} / 再確認: {g.get('review_after', '未指定')}")
+        lines = _goal_lines(short_term, long_term, paused)
         stats = gm.get_goal_statistics()
         lines.append(f"\n統計: 短期{stats['short_term_count']}件 / 長期{stats['long_term_count']}件 / 達成{stats['completed_count']}件 / 放棄{stats['abandoned_count']}件 / 保留{stats['paused_count']}件")
         return "\n".join(lines)

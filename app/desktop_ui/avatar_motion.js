@@ -2,6 +2,7 @@ import {randomUUID} from './crypto_compat.js';
 import {AvatarHeartbeat} from './avatar_heartbeat.js';
 import {avatarRegionId,avatarRegionName,avatarTouchWording,avatarTouchParticle,avatarTouchPhrase,describeAvatarTouch,resolveAvatarTouchExpression} from './avatar_touch_journal.js';
 import {labels} from './avatar_expressions.js';
+import {percentage,validPosition,validRegion,bounded,normalizedStep,pace} from './avatar_motion_math.js';
 
 const $=id=>document.getElementById(id);
 const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -15,12 +16,6 @@ const isContact=value=>Object.hasOwn(contacts,value)||avatarRegionId(value);
 const defaultContacts=()=>Object.entries(contacts).map(([id,name])=>({id,name}));
 const contactLimit=15;
 const fields=['x','y','width','height'];
-const percentage=value=>Math.min(100,Math.max(0,Math.round(value*100)));
-const validNumber=(value,min=0)=>Number.isInteger(value)&&value>=min&&value<=100;
-const validPosition=point=>point&&validNumber(point.x)&&validNumber(point.y);
-const validRegion=region=>validPosition(region)&&validNumber(region.width,4)&&validNumber(region.height,4)
-  &&typeof region.enabled==='boolean';
-const bounded=(value,min,max)=>Math.min(max,Math.max(min,value));
 const defaultRegion=()=>({x:50,y:50,width:24,height:24,enabled:false});
 const isImageRevision=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
 const validParticleMap=map=>Object.fromEntries(wordingKeys
@@ -57,11 +52,6 @@ const pokeDuration=450;
 const holdDuration=600;
 const twoFingerStartGap=150;
 const twoFingerDuration=300;
-const normalizedStep=(dx,dy,{width,height})=>Math.hypot(dx/width,dy/height);
-const pace=(distance,duration)=>{
-  const perSecond=distance*1000/Math.max(1,duration);
-  return perSecond<.33?'slow':perSecond>=.85?'fast':'normal';
-};
 const hoverMoveThreshold=3;
 const hoverDistanceThreshold=28;
 const hoverSpanThreshold=12;

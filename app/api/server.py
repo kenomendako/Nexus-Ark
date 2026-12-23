@@ -1299,12 +1299,10 @@ def rooms() -> list[RoomSummary]:
     return service.list_rooms()
 
 
-@app.get("/api/v1/rooms/{room_id}/status", response_model=RoomStatus, dependencies=[Depends(require_api_auth)])
-def room_status(room_id: str) -> RoomStatus:
-    try:
-        return service.get_room_status(room_id)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+from api.room_status_routes import register_room_status_route
+
+
+room_status = register_room_status_route(app, require_api_auth, get_service=lambda: service)
 
 
 @app.get(
@@ -1319,90 +1317,17 @@ def room_capabilities(room_id: str) -> ApiCapabilitiesResponse:
         raise HTTPException(status_code=404, detail=str(e)) from e
 
 
-@app.get("/api/v1/rooms/{room_id}/chat/history", response_model=ChatHistoryResponse, dependencies=[Depends(require_api_auth)])
-def room_chat_history(
-    room_id: str,
-    limit: int = Query(12, ge=1, le=50),
-    include_thoughts: bool = False,
-    request: Request = None,
-) -> ChatHistoryResponse:
-    if include_thoughts:
-        # read_chat grants cover the ordinary transcript only. Thought text is
-        # an explicit owner opt-in and still follows the room display setting.
-        settings = _settings()
-        local_without_auth = not settings.get("require_auth", True) and not _is_public_bind_host(
-            str(settings.get("host") or "127.0.0.1")
-        )
-        authorization = request.headers.get("authorization", "") if request is not None else ""
-        token = _expected_token()
-        supplied = authorization[len("Bearer "):].strip() if authorization.startswith("Bearer ") else ""
-        if not local_without_auth and not (token and secrets.compare_digest(supplied, token)):
-            raise HTTPException(status_code=403, detail="Thought logs require the owner token")
-    try:
-        if include_thoughts:
-            return service.get_recent_chat_history(room_id, limit, include_thoughts=True)
-        return service.get_recent_chat_history(room_id, limit)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+from api.history_routes import register_history_routes
 
 
-@app.get(
-    "/api/v1/rooms/{room_id}/chat/history/page",
-    response_model=ChatHistoryPageResponse,
-    dependencies=[Depends(require_api_auth)],
+room_chat_history, room_chat_history_page, room_chat_history_search = register_history_routes(
+    app, require_api_auth, _require_desktop_owner,
+    get_service=lambda: service,
+    settings_for_request=lambda: _settings(),
+    is_public_bind_host=lambda host: _is_public_bind_host(host),
+    expected_token=lambda: _expected_token(),
+    search_history=lambda *args: desktop_conversation_voice.search_history(*args),
 )
-def room_chat_history_page(
-    room_id: str,
-    limit: int = Query(50, ge=1, le=50),
-    before_cursor: Optional[str] = Query(default=None, max_length=16 * 1024),
-    after_cursor: Optional[str] = Query(default=None, max_length=16 * 1024),
-    include_thoughts: bool = False,
-    request: Request = None,
-) -> ChatHistoryPageResponse:
-    if include_thoughts:
-        # 思考本文は既存historyと同じく所有者Tokenとroom設定を要する。
-        settings = _settings()
-        local_without_auth = not settings.get("require_auth", True) and not _is_public_bind_host(
-            str(settings.get("host") or "127.0.0.1")
-        )
-        authorization = request.headers.get("authorization", "") if request is not None else ""
-        token = _expected_token()
-        supplied = authorization[len("Bearer "):].strip() if authorization.startswith("Bearer ") else ""
-        if not local_without_auth and not (token and secrets.compare_digest(supplied, token)):
-            raise HTTPException(status_code=403, detail="Thought logs require the owner token")
-    try:
-        return service.get_chat_history_page(
-            room_id,
-            limit=limit,
-            before_cursor=before_cursor,
-            after_cursor=after_cursor,
-            include_thoughts=include_thoughts,
-        )
-    except ValueError as exc:
-        from api.chat_history_pagination import HistoryCursorError
-
-        if isinstance(exc, HistoryCursorError):
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"code": exc.code, "message": str(exc)},
-            ) from exc
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.get("/api/v1/rooms/{room_id}/chat/history/search", dependencies=[Depends(_require_desktop_owner)])
-def room_chat_history_search(
-    room_id: str,
-    response: Response,
-    q: str = Query(..., min_length=1, max_length=200),
-    limit: int = Query(30, ge=1, le=100),
-) -> dict:
-    response.headers["Cache-Control"] = "no-store"
-    try:
-        return desktop_conversation_voice.search_history(room_id, q, limit)
-    except RecordNotesError as exc:
-        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": str(exc)}) from None
-    except (OSError, ValueError):
-        raise HTTPException(503, detail={"message": "会話履歴を検索できませんでした。"}) from None
 
 
 @app.get(
@@ -1783,105 +1708,23 @@ def room_asset(room_id: str, path: str = Query(..., min_length=1)) -> FileRespon
         raise HTTPException(status_code=404, detail=str(e)) from e
 
 
-@app.post("/api/v1/rooms/{room_id}/events", response_model=EventResponse, dependencies=[Depends(require_api_auth)])
-def room_events(room_id: str, request: EventRequest) -> EventResponse:
-    try:
-        return service.record_event(room_id, request)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+from api.notification_routes import register_notification_routes
 
 
-@app.get(
-    "/api/v1/notifications/events/settings",
-    response_model=EventNotificationSettingsResponse,
-    dependencies=[Depends(require_api_auth)],
+(
+    room_events,
+    event_notification_settings,
+    update_event_notification_settings,
+    push_vapid_public_key,
+    room_push_subscribe,
+    room_push_vapid_public_key,
+    room_push_unsubscribe,
+    room_push_status,
+    room_push_test,
+) = register_notification_routes(
+    app, require_api_auth, lambda: service,
+    audit_success=lambda *args: _audit_management_success(*args),
 )
-def event_notification_settings() -> EventNotificationSettingsResponse:
-    return service.get_event_notification_settings()
-
-
-@app.put(
-    "/api/v1/notifications/events/settings",
-    response_model=EventNotificationSettingsResponse,
-    dependencies=[Depends(require_api_auth)],
-)
-def update_event_notification_settings(
-    request: Request,
-    settings_request: EventNotificationSettingsRequest,
-) -> EventNotificationSettingsResponse:
-    try:
-        response = service.update_event_notification_settings(settings_request)
-        _audit_management_success(request, "event_notification_settings")
-        return response
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-
-@app.get("/api/v1/push/vapid-public-key", response_model=PushPublicKeyResponse, dependencies=[Depends(require_api_auth)])
-def push_vapid_public_key() -> PushPublicKeyResponse:
-    return service.get_push_public_key()
-
-
-@app.post(
-    "/api/v1/rooms/{room_id}/push/subscriptions",
-    response_model=PushSubscriptionResponse,
-    dependencies=[Depends(require_api_auth)],
-)
-def room_push_subscribe(room_id: str, request: PushSubscriptionRequest) -> PushSubscriptionResponse:
-    try:
-        return service.subscribe_push(room_id, request)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-
-@app.get(
-    "/api/v1/rooms/{room_id}/push/vapid-public-key",
-    response_model=PushPublicKeyResponse,
-    dependencies=[Depends(require_api_auth)],
-)
-def room_push_vapid_public_key(room_id: str) -> PushPublicKeyResponse:
-    try:
-        return service.get_room_push_public_key(room_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-
-@app.delete(
-    "/api/v1/rooms/{room_id}/push/subscriptions/{subscription_id}",
-    response_model=PushSubscriptionResponse,
-    dependencies=[Depends(require_api_auth)],
-)
-def room_push_unsubscribe(request: Request, room_id: str, subscription_id: str) -> PushSubscriptionResponse:
-    try:
-        response = service.unsubscribe_push(room_id, subscription_id)
-        _audit_management_success(request, "push_unsubscribe", f"room={room_id} status={response.status}")
-        return response
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-
-@app.get(
-    "/api/v1/rooms/{room_id}/push/status",
-    response_model=PushStatusResponse,
-    dependencies=[Depends(require_api_auth)],
-)
-def room_push_status(room_id: str) -> PushStatusResponse:
-    try:
-        return service.get_push_status(room_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-
-@app.post(
-    "/api/v1/rooms/{room_id}/push/test",
-    response_model=PushSendResponse,
-    dependencies=[Depends(require_api_auth)],
-)
-def room_push_test(room_id: str, request: PushTestRequest) -> PushSendResponse:
-    try:
-        return service.send_push_test(room_id, request)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @app.get("/api/v1/rooms/{room_id}/memory/search", response_model=MemorySearchResponse, dependencies=[Depends(require_api_auth)])
@@ -1896,46 +1739,12 @@ def memory_search(
         raise HTTPException(status_code=404, detail=str(e)) from e
 
 
-@app.get("/api/v1/rooms/{room_id}/letters", response_model=LetterListResponse, dependencies=[Depends(require_api_auth)])
-def room_letters(
-    room_id: str,
-    limit: int = Query(100, ge=1, le=200, description="取得する最大件数（新しい順）"),
-) -> LetterListResponse:
-    try:
-        return service.list_letters(room_id, limit=limit)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+from api.letter_routes import register_letter_routes
 
 
-@app.get("/api/v1/rooms/{room_id}/letters/{letter_id}", response_model=LetterDetailResponse, dependencies=[Depends(require_api_auth)])
-def room_letter(
-    room_id: str,
-    letter_id: str,
-) -> LetterDetailResponse:
-    try:
-        return service.get_letter(room_id, letter_id, mark_read=False)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
-
-
-@app.post("/api/v1/rooms/{room_id}/letters/{letter_id}/read", response_model=LetterDetailResponse,
-          dependencies=[Depends(_require_desktop_owner)])
-def room_mark_letter_read(room_id: str, letter_id: str) -> LetterDetailResponse:
-    try:
-        return service.get_letter(room_id, letter_id, mark_read=True)
-    except ValueError as exc:
-        raise HTTPException(404, str(exc)) from exc
-
-
-@app.delete("/api/v1/rooms/{room_id}/letters/{letter_id}", dependencies=[Depends(_require_desktop_owner)])
-def room_delete_letter(room_id: str, letter_id: str, confirmed: bool = Query(False)) -> dict:
-    if not confirmed:
-        raise HTTPException(400, "手紙の削除には確認が必要です。")
-    try:
-        service.delete_letter(room_id, letter_id)
-    except ValueError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    return {"room_id": room_id, "id": letter_id, "deleted": True}
+room_letters, room_letter, room_mark_letter_read, room_delete_letter = register_letter_routes(
+    app, require_api_auth, _require_desktop_owner, lambda: service,
+)
 
 
 @app.post("/api/v1/rooms/{room_id}/avatar-touch-events", dependencies=[Depends(_require_desktop_owner)])
@@ -2742,53 +2551,15 @@ def room_stored_records(
         raise HTTPException(status_code=503, detail={"code":"record_read_failed","message":"記録を取得できません。空として扱わず保留します。"}) from e
 
 
-@app.get("/api/v1/rooms/{room_id}/notes/{note_type}", response_model=NoteResponse, dependencies=[Depends(require_api_auth)])
-def room_note(
-    room_id: str,
-    note_type: str,
-    headings_only: bool = Query(False, description="見出しリストだけを返す"),
-    heading: str = Query("", description="特定の見出しセクションだけを返す"),
-    latest: bool = Query(False, description="見出し取得なしで最新の一件を返す"),
-    strict_read: bool = Query(False, description="読取失敗を空扱いせず、移行・修復なしで読む（G2）"),
-) -> NoteResponse:
-    try:
-        options = {"headings_only": headings_only, "heading": heading, "latest": latest}
-        if strict_read:
-            options["strict_read"] = True
-        return lite_features.get_memory_note(room_id, note_type, **options)
-    except RecordNotesError as e:
-        raise HTTPException(status_code=e.status_code, detail={"code": e.code, "message": str(e)}) from e
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+from api.note_routes import register_note_routes
 
 
-@app.put("/api/v1/rooms/{room_id}/notes/notepad", response_model=NoteResponse, dependencies=[Depends(_require_desktop_owner)])
-def room_shared_notepad_update(room_id: str, request: SharedNotepadUpdateRequest) -> NoteResponse:
-    try:
-        service._require_room(room_id)
-        if service.lite_travel.is_presence_locked(room_id):
-            raise RecordNotesError("presence_locked", "独立お出かけ中はメモ帳を保存できません。", 409)
-        return save_shared_notepad(room_id, request.content, request.base_hash)
-    except RecordNotesError as e:
-        raise HTTPException(status_code=e.status_code, detail={"code": e.code, "message": str(e)}) from e
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
-    except OSError as e:
-        raise HTTPException(status_code=503, detail={"code":"notepad_save_unconfirmed","message":"保存結果を確認できません。編集内容を保持して照合してください。"}) from e
-
-
-@app.put("/api/v1/rooms/{room_id}/notes/{note_type}", response_model=NoteResponse, dependencies=[Depends(require_api_auth)])
-def room_note_update(
-    room_id: str,
-    note_type: str,
-    request: NoteUpdateRequest,
-) -> NoteResponse:
-    try:
-        return service.update_note(room_id, note_type, request)
-    except service.NoteConflictError as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+room_note, room_shared_notepad_update, room_note_update = register_note_routes(
+    app, require_api_auth, _require_desktop_owner,
+    get_service=lambda: service,
+    get_lite_features=lambda: lite_features,
+    save_shared_notepad=lambda *args: save_shared_notepad(*args),
+)
 
 
 @app.get("/api/v1/rooms/{room_id}/items", response_model=ItemListResponse, dependencies=[Depends(require_api_auth)])
@@ -2825,69 +2596,19 @@ def room_item_action(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
-@app.get("/api/v1/rooms/{room_id}/calendar/events", response_model=CalendarEventsResponse, dependencies=[Depends(require_api_auth)])
-def room_calendar_events(
-    room_id: str,
-    days: int = Query(7, ge=1, le=31),
-) -> CalendarEventsResponse:
-    try:
-        return service.get_calendar_events(room_id, days)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+from api.calendar_routes import register_calendar_routes
 
 
-@app.post("/api/v1/rooms/{room_id}/calendar/events", response_model=CalendarEventCreateResponse, dependencies=[Depends(require_api_auth)])
-def room_calendar_event_create(
-    room_id: str,
-    request: CalendarEventCreateRequest,
-) -> CalendarEventCreateResponse:
-    try:
-        return service.create_calendar_event(room_id, request)
-    except PermissionError as e:
-        raise HTTPException(status_code=403, detail=str(e)) from e
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+room_calendar_events, room_calendar_event_create = register_calendar_routes(app, require_api_auth, lambda: service)
 
 
-@app.get("/api/v1/rooms/{room_id}/twitter/drafts", response_model=TwitterDraftListResponse, dependencies=[Depends(require_api_auth)])
-def twitter_drafts(room_id: str) -> TwitterDraftListResponse:
-    try:
-        return service.list_twitter_drafts(room_id)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+from api.twitter_routes import register_twitter_routes
 
 
-@app.post(
-    "/api/v1/rooms/{room_id}/twitter/drafts/{draft_id}/approve",
-    response_model=TwitterDraftActionResponse,
-    dependencies=[Depends(require_api_auth)],
+twitter_drafts, twitter_draft_approve, twitter_draft_reject = register_twitter_routes(
+    app, require_api_auth, get_service=lambda: service,
+    audit_success=lambda *args: _audit_management_success(*args),
 )
-def twitter_draft_approve(
-    http_request: Request,
-    room_id: str,
-    draft_id: str,
-    request: TwitterDraftActionRequest,
-) -> TwitterDraftActionResponse:
-    try:
-        response = service.approve_twitter_draft(room_id, draft_id, request)
-        _audit_management_success(http_request, "twitter_draft_approve", f"room={room_id} posted={response.posted}")
-        return response
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-
-@app.post(
-    "/api/v1/rooms/{room_id}/twitter/drafts/{draft_id}/reject",
-    response_model=TwitterDraftActionResponse,
-    dependencies=[Depends(require_api_auth)],
-)
-def twitter_draft_reject(http_request: Request, room_id: str, draft_id: str) -> TwitterDraftActionResponse:
-    try:
-        response = service.reject_twitter_draft(room_id, draft_id)
-        _audit_management_success(http_request, "twitter_draft_reject", f"room={room_id} status={response.status}")
-        return response
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @app.get("/api/v1/rooms/{room_id}/locations", response_model=LocationListResponse, dependencies=[Depends(require_api_auth)])

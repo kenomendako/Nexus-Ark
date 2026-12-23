@@ -660,7 +660,7 @@ function Invoke-SecureHostMaintenance {
             throw ('更新の準備を安全に完了できないため、Nexus Arkを起動していません。' + "`r`n" + $safeReasons[$kind] + "`r`n確認コード: " + $kind)
         }
         $result = $outputText | ConvertFrom-Json
-        if ([string]$result.state -notin @('legacy', 'known_old', 'known_old8', 'known_077', 'known_085', 'known_088', 'known_new', 'repair_pending', 'incomplete_089')) {
+        if ([string]$result.state -notin @('legacy', 'known_old', 'known_old8', 'known_077', 'known_085', 'known_088', 'known_093', 'known_095', 'known_603', 'known_new', 'repair_pending', 'incomplete_089')) {
             throw '更新host準備の結果を検証できません。'
         }
         if (-not $InspectOnly -and [string]$result.state -notin @('legacy', 'known_new')) {
@@ -672,13 +672,15 @@ function Invoke-SecureHostMaintenance {
 }
 
 function Invoke-SecureLauncherRefresh {
-    param([hashtable]$Source, [hashtable]$Target)
+    param([hashtable]$Source, [hashtable]$Target, [switch]$AllowRolledBackNext)
     $arguments = @(
         '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', (ConvertTo-WindowsArgument $Source.SecureLauncher),
         '-TargetRoot', (ConvertTo-WindowsArgument $Target.Root),
         '-TemplatePath', (ConvertTo-WindowsArgument $Source.Start)
-    ) -join ' '
+    )
+    if ($AllowRolledBackNext) { $arguments += '-AllowRolledBackNext' }
+    $arguments = $arguments -join ' '
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = Join-Path $PSHOME 'powershell.exe'
     $psi.Arguments = $arguments

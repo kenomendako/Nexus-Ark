@@ -1,29 +1,12 @@
 import {encodeImage, frameAnimationImage, INITIAL_FRAMING} from './avatar_animation.js';
 import {labels} from './avatar_expressions.js';
 import {AvatarWebGLRenderer, defaultGazeSettings} from './avatar_webgl.js';
+import {TOTAL_BLINK_MS, blinkProgressAt, blinkFrames, blinkFrameAt} from './avatar_blink_timing.js';
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-const CLOSE_MS = 85;
-const HOLD_MS = 60;
-const OPEN_MS = 120;
-const TOTAL_BLINK_MS = CLOSE_MS + HOLD_MS + OPEN_MS;
-
-function blinkProgressAt(elapsed) {
-  if (elapsed <= 0) return 0;
-  if (elapsed < CLOSE_MS) {
-    const t = elapsed / CLOSE_MS;
-    return 0.5 - 0.5 * Math.cos(Math.PI * t);
-  }
-  if (elapsed < CLOSE_MS + HOLD_MS) return 1;
-  const t = (elapsed - CLOSE_MS - HOLD_MS) / OPEN_MS;
-  if (t >= 1) return 0;
-  return (1 - t) * (1 - t);
-}
 
 function playBlink(closed, half, show, done, slow = false) {
-  const frames = half
-    ? [['half', half, 42], ['closed', closed, 72], ['half', half, 78]]
-    : [['closed', closed, 150]];
+  const frames = blinkFrames(closed, half);
   let timer;
   function step(index) {
     if (index === frames.length) {
@@ -49,13 +32,7 @@ function playSmoothBlink(half, onStep, done, speed, depth) {
       return;
     }
     const progress = blinkProgressAt(elapsed) * depth;
-    let frame = null;
-    if (half) {
-      if (progress >= 0.85) frame = 'closed';
-      else if (progress >= 0.2) frame = 'half';
-    } else if (progress >= 0.5) {
-      frame = 'closed';
-    }
+    const frame = blinkFrameAt(progress, half);
     onStep(progress, frame);
     raf = requestAnimationFrame(step);
   }

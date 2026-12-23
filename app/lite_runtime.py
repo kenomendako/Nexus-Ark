@@ -13,10 +13,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from update_host.runtime import validate_runtime_tree
+from lite_runtime_versions import EXPECTED_WRANGLER_VERSION, MINIMUM_NODE_MAJOR
 
 
-MINIMUM_NODE_MAJOR = 22
-EXPECTED_WRANGLER_VERSION = "4.149.0"
 _VERSION_OUTPUT = re.compile(r"(?<!\d)(\d+)\.(\d+)\.(\d+)(?!\d)")
 _APP_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
 

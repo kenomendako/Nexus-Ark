@@ -77,12 +77,6 @@ from tts_text_policy import TTS_MODE_SPLIT, prepare_tts_text_plan
 # session_hash -> {"completed": bool, "time": float, "room": str}
 _session_init_states = {}
 
-def _ensure_value_in_choices(choices: list, value) -> list:
-    """valueがchoicesに含まれない場合、先頭に追加したリストを返す。"""
-    if value and value not in choices:
-        return [value] + list(choices)
-    return list(choices)
-
 def _perf_log(label: str, start: float, enabled: bool = True) -> float:
     now = time.perf_counter()
     if enabled:
@@ -1216,15 +1210,6 @@ def handle_pause_room_gemini_explicit_cache(room_name: str, is_switching_room: b
         _hide_token_count_display(room_name),
     )
 
-def _format_token_number(value: Any) -> str:
-    try:
-        number = int(value or 0)
-    except (TypeError, ValueError):
-        number = 0
-    if number <= 0:
-        return "-"
-    return f"{number / 1000:.1f}k" if number >= 1000 else str(number)
-
 def _usage_int(usage: dict, *keys: str) -> int:
     for key in keys:
         try:
@@ -1238,40 +1223,6 @@ def _usage_int(usage: dict, *keys: str) -> int:
         except (TypeError, ValueError):
             return 0
     return 0
-
-def _estimate_turn_cost(usage: dict) -> Optional[dict]:
-    return pricing.estimate_turn_cost(usage)
-
-def _format_usd_estimate(value: float) -> str:
-    return pricing.format_usd_estimate(value)
-
-def _format_turn_cost_display(usage: dict) -> str:
-    estimate = _estimate_turn_cost(usage)
-    if not estimate:
-        if usage.get("model_name") or usage.get("model"):
-            return " / 💰 概算なし（料金・使用量未確認）"
-        return ""
-    basis = estimate.get("cost_estimate_basis")
-    if basis == "provider_reported":
-        display = f" / 💰 OpenRouter報告 ${float(estimate['cost']):.6f}"
-    elif basis == "vertex_list_before_credits":
-        display = f" / 💰 概算（クレジット適用前） {_format_usd_estimate(float(estimate['cost']))}"
-    else:
-        display = f" / 💰 概算 {_format_usd_estimate(float(estimate['cost']))}"
-    savings = float(estimate.get("savings") or 0.0)
-    if estimate.get("is_registration"):
-        suffix = "（新規登録ターン）" if estimate.get("storage_excluded") else "（登録コスト）"
-    elif savings > 0:
-        suffix = f"（節約 {_format_usd_estimate(savings)}）"
-    else:
-        suffix = ""
-    if estimate.get("storage_excluded"):
-        suffix += "（保存料別）"
-    if estimate.get("is_paid") is False:
-        suffix += "（無料キー・課金なし／参考）"
-    if suffix:
-        return f"{display}{suffix}"
-    return display
 
 def _format_prompt_cache_display(usage: dict) -> str:
     # キャッシュ使用量が取得できたターンのみ表示する。
@@ -1403,190 +1354,6 @@ def _explicit_cache_standing_indicator(room_name: str) -> str:
         return " / 💾 明示キャッシュ ⚠️（条件未達で無効）"
     return " / 💾 明示キャッシュ ON（有料・待機中）"
 
-def _usage_provider_label(provider: str) -> str:
-    return {
-        "anthropic": "Anthropic",
-        "openai": "OpenAI",
-        "openrouter": "OpenRouter",
-        "vertex": "Vertex AI",
-        "mixed": "複数接続先",
-        "gemini_implicit": "Gemini暗黙",
-        "gemini_explicit": "Gemini明示",
-        "gemini_image": "Gemini画像",
-        "openai_image": "OpenAI画像",
-        "pollinations_image": "Pollinations画像",
-        "huggingface_image": "Hugging Face画像",
-    }.get(str(provider or ""), str(provider or "不明"))
-
-def _usage_source_label(source: str) -> str:
-    return {
-        "chat": "本処理",
-        "autonomous": "自律",
-        "internal": "内部処理",
-        "delegation": "委任",
-        "image": "画像生成",
-        "travel": "お出かけ",
-    }.get(str(source or ""), str(source or "不明"))
-
-def _usage_table_cell(value: object) -> str:
-    """API使用量のMarkdown表で区切り文字が列を壊さないようにする。"""
-    return str(value or "-").replace("|", "\\|").replace("\n", " ")
-
-def _usage_bucket_amount(data: dict) -> str:
-    amount = pricing.format_usd_estimate(float(data.get("cost") or 0.0))
-    unknown = int(data.get("unknown_price_count") or 0)
-    if unknown:
-        return f"{amount}＋不明{unknown}件" if float(data.get("cost") or 0.0) else f"不明{unknown}件"
-    return amount
-
-
-def _usage_period_label(period: str, aggregate: dict, *, include_month: bool = False) -> str:
-    label = str(aggregate.get("period_label") or period)
-    if include_month and period == "month":
-        label = f"{label}（{datetime.datetime.now().month}月）"
-    return label
-
-
-def _format_usage_detail_card(period: str, aggregate: dict) -> str:
-    label = _usage_period_label(period, aggregate, include_month=True)
-    count = int(aggregate.get("count") or 0)
-
-    lines = [f"### {label}"]
-    if count <= 0:
-        lines.append("まだ記録がありません。")
-        return "\n".join(lines)
-    unknown_price_count = int(aggregate.get("unknown_price_count") or 0)
-    if unknown_price_count:
-        lines.append(f"⚠️ 金額不明: **{unknown_price_count}件**（既知額へは加算していません）")
-
-    # 内訳（用途別・モデル別・プロバイダ別）は有料キー分のみ集計される。
-    # 有料利用が無い期間は見出しだけが浮いて次セクションと紛らわしいため、明示する。
-    if float(aggregate.get("total_cost_paid") or 0.0) <= 0.0 and not (aggregate.get("by_model") or {}):
-        free_cost = pricing.format_usd_estimate(float(aggregate.get("total_cost_free") or 0.0))
-        lines.append(f"この期間は有料キーの利用がありません（無料キー参考: {free_cost}・{count}回）。")
-        return "\n".join(lines)
-
-    by_source = aggregate.get("by_source") or {}
-    if by_source:
-        lines.extend(["", "#### 用途別", "| 用途 | 概算（有料キー） |", "|---|---:|"])
-        for source, data in sorted(by_source.items()):
-            lines.append(
-                f"| {_usage_table_cell(_usage_source_label(source))} | "
-                f"{_usage_bucket_amount(data)} |"
-            )
-
-    by_model = aggregate.get("by_model") or {}
-    if by_model:
-        lines.extend([
-            "",
-            "#### モデル別",
-            "| モデル | プロバイダ | 概算 | 節約 | 回数 | 入力 | 出力 |",
-            "|---|---|---:|---:|---:|---:|---:|",
-        ])
-        for model, data in sorted(by_model.items(), key=lambda item: float(item[1].get("cost") or 0.0), reverse=True):
-            lines.append(
-                f"| `{_usage_table_cell(model)}` | "
-                f"{_usage_table_cell(_usage_provider_label(data.get('provider', '')))} | "
-                f"{_usage_bucket_amount(data)} | "
-                f"{pricing.format_usd_estimate(max(0.0, float(data.get('savings') or 0.0)))} | "
-                f"{int(data.get('count') or 0)} | {_format_token_number(data.get('prompt_tokens'))} | "
-                f"{_format_token_number(data.get('completion_tokens'))} |"
-            )
-
-    by_provider = aggregate.get("by_provider") or {}
-    if by_provider:
-        lines.extend(["", "#### プロバイダ別", "| プロバイダ | 概算 | 節約 |", "|---|---:|---:|"])
-        for provider, data in sorted(by_provider.items()):
-            lines.append(
-                f"| {_usage_table_cell(_usage_provider_label(provider))} | "
-                f"{_usage_bucket_amount(data)} | "
-                f"{pricing.format_usd_estimate(max(0.0, float(data.get('savings') or 0.0)))} |"
-            )
-    return "\n".join(lines)
-
-def _get_usage_period_aggregates() -> list[tuple[str, dict]]:
-    return [
-        (period, usage_ledger.aggregate(period))
-        for period in ("today", "week", "month")
-    ]
-
-
-def _format_usage_compact_cost(value: object) -> str:
-    amount = float(value or 0.0)
-    if amount == 0:
-        return "$0.00"
-    if abs(amount) < 0.01:
-        return pricing.format_usd_estimate(amount)
-    return f"≈${amount:.2f}"
-
-
-def _format_usage_summary_compact(period_aggregates: list[tuple[str, dict]]) -> str:
-    items = []
-    for period, aggregate in period_aggregates:
-        label = _usage_period_label(period, aggregate)
-        # 有料キー基準の金額のみ表示（`or`での無料額フォールバックは誤表示になるため禁止）
-        amount = _format_usage_compact_cost(aggregate.get("total_cost_paid") or 0.0)
-        unknown = int(aggregate.get("unknown_price_count") or 0)
-        if unknown:
-            amount += f"＋金額不明{unknown}件"
-        items.append(
-            f'<span class="usage-summary-period">{_usage_table_cell(label)} '
-            f'<span class="usage-summary-amount">{amount}</span></span>'
-        )
-    return f'<span class="usage-summary-compact">{"".join(items)}</span>'
-
-
-def _format_usage_summary_detail(period_aggregates: list[tuple[str, dict]]) -> str:
-    parts = [
-        "# 📊 API使用量の概算",
-        "",
-        "## 概算サマリー",
-        "| 期間 | 概算（有料キー） | 金額不明 | 節約 | 無料キー参考 | 回数 |",
-        "|---|---:|---:|---:|---:|---:|",
-    ]
-    for period, aggregate in period_aggregates:
-        # 注意: `or` フォールバック禁止。有料額0のとき無料額を「有料キー」列に
-        # 出してしまい、「今日 > 今週」のような矛盾表示になる実害があった（2026-07-10）。
-        parts.append(
-            f"| {_usage_table_cell(_usage_period_label(period, aggregate, include_month=True))} | "
-            f"{pricing.format_usd_estimate(float(aggregate.get('total_cost_paid') or 0.0))} | "
-            f"{int(aggregate.get('unknown_price_count') or 0)}件 | "
-            f"{pricing.format_usd_estimate(max(0.0, float(aggregate.get('total_savings_paid') or 0.0)))} | "
-            f"{pricing.format_usd_estimate(float(aggregate.get('total_cost_free') or 0.0))} | "
-            f"{int(aggregate.get('count') or 0)} |"
-        )
-    for period, aggregate in period_aggregates:
-        parts.extend(["", _format_usage_detail_card(period, aggregate)])
-    parts.extend([
-        "",
-        "---",
-        "⚠️ 概算は接続先別の登録料金で計算します。料金不明分は合計に含みません。Vertexはクレジット適用前、明示キャッシュの保存料は別です。",
-        "本処理・自律・内部処理・委任・画像生成・お出かけを集計し、金額は有料キー基準、無料キー分は参考表示です。",
-        "料金・使用量が未確認の呼出は0円とみなさず、既知額とは別に件数を表示します。",
-        "画像生成は登録済みモデルの代表的な1枚単価で概算し、単価未登録モデルは金額0で回数だけ記録します。",
-        "音声合成（TTS）は集計に含みません。料金不明のテキスト・ローカル呼出は件数だけ記録し、概算額の合計には加算しません。最終的な請求は各プロバイダの画面で確認してください。",
-    ])
-    return "\n".join(parts)
-
-
-def handle_refresh_usage_summary() -> str:
-    """サイドバー用のAPI使用量概算を一行で更新する。"""
-    try:
-        return _format_usage_summary_compact(_get_usage_period_aggregates())
-    except Exception as e:
-        traceback.print_exc()
-        return f'<span class="usage-summary-compact">⚠️ 読み込み失敗: {_usage_table_cell(e)}</span>'
-
-
-def open_usage_detail():
-    """API使用量の詳細を既存のドキュメントビューアーへ表示する。"""
-    try:
-        content = _format_usage_summary_detail(_get_usage_period_aggregates())
-    except Exception as e:
-        traceback.print_exc()
-        content = f"# 📊 API使用量の概算\n\n⚠️ 使用量概算の読み込みに失敗しました: {e}"
-    return gr.update(visible=True), content
-
 def _hide_token_count_display(room_name: Optional[str] = None):
     """互換名。現在は推定値ではなく、直近の実送信トークン数を表示する。"""
     return gr.update(value=_actual_token_display_text(room_name), visible=True)
@@ -1648,19 +1415,6 @@ def _ensure_output_count(values_tuple: tuple, expected_count: int) -> tuple:
         # 多すぎる分を切り捨てる
         print(f"⚠️ [Gradio Safety] 出力数が多すぎます (返却:{len(values_tuple)} > 期待:{expected_count})。超過分を無視します。")
         return values_tuple[:expected_count]
-
-
-def _closet_image_gallery_value(reference_images: list) -> list:
-    gallery_items = []
-    for rel_path in reference_images or []:
-        if rel_path and os.path.exists(rel_path):
-            gallery_items.append(rel_path)
-    return gallery_items
-
-
-def _closet_image_dropdown_update(reference_images: list):
-    choices = list(reference_images or [])
-    return gr.update(choices=choices, value=choices[0] if choices else None)
 
 
 def load_closet_profile_ui(room_name: str):
@@ -1783,121 +1537,6 @@ def handle_remove_closet_reference_image(room_name: str, rel_path: str):
         return _ensure_output_count((gr.update(), gr.update(), f"クローゼット: 画像削除失敗 ({e})"), 3)
 
 
-def _closet_catalog_selector_update(items: list):
-    choices = [f"{item.get('name', '名称未設定')} [{item.get('part', 'その他')}] [{item.get('id', '')}]" for item in items]
-    return gr.update(choices=choices, value=choices[0] if choices else None, interactive=bool(choices))
-
-
-def _extract_closet_id_from_choice(choice_str):
-    if not choice_str:
-        return None
-    import re
-    matches = re.findall(r"\[([^\]]+)\]", str(choice_str))
-    return matches[-1] if matches else None
-
-
-def _render_closet_catalog_table(room_name: str) -> str:
-    items = closet_manager.list_closet_items(room_name) if room_name else []
-    profile = closet_manager.load_persona_profile(room_name) if room_name else {}
-    worn_ids = set((profile.get("current", {}) or {}).get("worn") or [])
-    if not items:
-        return "<p class='info-text'>着用可能なクローゼット項目はまだありません。</p>"
-    rows = []
-    for item in items:
-        worn = "着用中" if item.get("id") in worn_ids else ""
-        rows.append(
-            "<tr>"
-            f"<td>{html.escape(str(item.get('name', '名称未設定')))}</td>"
-            f"<td>{html.escape(str(item.get('part', 'その他')))}</td>"
-            f"<td>{html.escape(worn)}</td>"
-            f"<td>{html.escape(str(item.get('source', '')))}</td>"
-            f"<td>{html.escape(str(item.get('linked_item_id', '')))}</td>"
-            f"<td><code>{html.escape(str(item.get('id', '')))}</code></td>"
-            "</tr>"
-        )
-    return (
-        "<table class='unified-inventory-table'>"
-        "<thead><tr><th>名前</th><th>部位</th><th>状態</th><th>由来</th><th>リンク元</th><th>ID</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody>"
-        "</table>"
-    )
-
-
-def _closet_item_detail_markdown(room_name: str, closet_id: str) -> str:
-    item = closet_manager.get_closet_item(room_name, closet_id) if room_name and closet_id else None
-    if not item:
-        return "クローゼット項目を選択してください。"
-    lines = [
-        f"### {item.get('name', '名称未設定')}",
-        f"- ID: `{item.get('id', '')}`",
-        f"- 部位: {item.get('part', 'その他')}",
-        f"- 由来: {item.get('source', '')}",
-    ]
-    if item.get("linked_item_id"):
-        lines.append(f"- リンク元アイテムID: `{item.get('linked_item_id')}`")
-    if item.get("description"):
-        lines.extend(["", item.get("description")])
-    if item.get("reference_image"):
-        lines.append(f"\n参照画像: `{item.get('reference_image')}`")
-    tags = item.get("tags") or []
-    if tags:
-        lines.append(f"タグ: {', '.join(tags)}")
-    return "\n".join(lines)
-
-
-def _current_outfit_markdown(room_name: str) -> str:
-    if not room_name:
-        return "現在の装い: ルーム未選択"
-    profile = closet_manager.load_persona_profile(room_name)
-    current = profile.get("current", {}) or {}
-    worn_ids = current.get("worn") or []
-    lines = ["### 現在の装い"]
-    note = str(current.get("note") or "").strip()
-    lines.append(f"メモ: {note}" if note else "メモ: （未入力）")
-    if not worn_ids:
-        lines.append("着用中: （なし）")
-        return "\n".join(lines)
-    lines.append("着用中:")
-    for closet_id in worn_ids:
-        item = closet_manager.get_closet_item(room_name, closet_id)
-        if item:
-            lines.append(f"- {item.get('name')} [{item.get('part')}] `{closet_id}`")
-    return "\n".join(lines)
-
-
-def load_closet_catalog_ui(room_name: str):
-    """Load closet catalog values for the item tab."""
-    if not room_name:
-        return _ensure_output_count(
-            ("<p class='info-text'>ルームを選択してください。</p>", gr.update(choices=[], value=None, interactive=False), "クローゼット項目を選択してください。", "", "現在の装い: ルーム未選択", "クローゼット: ルーム未選択"),
-            6,
-        )
-    try:
-        items = closet_manager.list_closet_items(room_name)
-        profile = closet_manager.load_persona_profile(room_name)
-        current = profile.get("current", {}) or {}
-        selected = items[0].get("id") if items else None
-        return _ensure_output_count(
-            (
-                _render_closet_catalog_table(room_name),
-                _closet_catalog_selector_update(items),
-                _closet_item_detail_markdown(room_name, selected),
-                current.get("note", ""),
-                _current_outfit_markdown(room_name),
-                "クローゼット: 読み込み済み",
-            ),
-            6,
-        )
-    except Exception as e:
-        traceback.print_exc()
-        return _ensure_output_count((gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), f"クローゼット: 読み込み失敗 ({e})"), 6)
-
-
-def handle_closet_catalog_selection(room_name: str, choice_str: str):
-    closet_id = _extract_closet_id_from_choice(choice_str)
-    return closet_id, _closet_item_detail_markdown(room_name, closet_id)
-
-
 def _closet_catalog_outputs(room_name: str, status: str):
     items = closet_manager.list_closet_items(room_name)
     selected = items[0].get("id") if items else None
@@ -1961,44 +1600,6 @@ def handle_save_closet_current_note_ui(room_name: str, note: str):
         return _ensure_output_count((gr.update(), f"クローゼット: メモ保存失敗 ({e})"), 2)
 
 
-def _get_inventory_item_for_closet(room_name: str, target: str, item_id: str):
-    from src.features.item_manager import ItemManager
-    if not room_name or not item_id:
-        return None
-    im = ItemManager(room_name)
-    return im.get_item(item_id, is_user=(target == "ユーザー"))
-
-
-def _inventory_item_description(item: dict) -> str:
-    values = []
-    for key in ("description", "base_info", "flavor_text"):
-        value = str(item.get(key) or "").strip()
-        if value:
-            values.append(value)
-    appearance = item.get("appearance") if isinstance(item.get("appearance"), dict) else {}
-    for key in ("description", "design", "texture"):
-        value = str(appearance.get(key) or "").strip()
-        if value:
-            values.append(value)
-    return "\n".join(dict.fromkeys(values))
-
-
-def handle_prepare_closet_bridge(room_name: str, target: str, item_id: str):
-    item = _get_inventory_item_for_closet(room_name, target, item_id)
-    if not item:
-        return _ensure_output_count(("", "", "", gr.update(value="⚠️ アイテムを選択してください", visible=True)), 4)
-    tags = [str(item.get("category") or "").strip()] if item.get("category") else []
-    return _ensure_output_count(
-        (
-            item.get("name", ""),
-            _inventory_item_description(item),
-            ", ".join(tags),
-            gr.update(value="クローゼット登録用に入力しました。", visible=True),
-        ),
-        4,
-    )
-
-
 def handle_register_inventory_item_to_closet_ui(room_name: str, target: str, item_id: str, part: str, name: str, description: str, tags: str):
     if not room_name or not item_id:
         return _ensure_output_count((gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), "クローゼット: アイテム未選択"), 6)
@@ -2024,149 +1625,6 @@ def handle_register_inventory_item_to_closet_ui(room_name: str, target: str, ite
     except Exception as e:
         traceback.print_exc()
         return _ensure_output_count((gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), f"クローゼット: 登録失敗 ({e})"), 6)
-
-
-def _user_closet_scope_for_room(room_name: str) -> str:
-    return "common" if closet_manager.is_user_closet_common(room_name) else "room"
-
-
-def _user_closet_items(scope: str, room_name: str) -> list:
-    return closet_manager.list_user_closet_items_for_scope(scope, room_name)
-
-
-def _user_closet_profile(scope: str, room_name: str) -> dict:
-    return closet_manager.load_user_profile_for_scope(scope, room_name)
-
-
-def _user_closet_selector_update(items: list):
-    choices = [f"{item.get('name', '名称未設定')} [{item.get('part', 'その他')}] [{item.get('id', '')}]" for item in items]
-    return gr.update(choices=choices, value=choices[0] if choices else None, interactive=bool(choices))
-
-
-def _render_user_closet_table(scope: str, room_name: str) -> str:
-    items = _user_closet_items(scope, room_name)
-    profile = _user_closet_profile(scope, room_name)
-    worn_ids = set((profile.get("current", {}) or {}).get("worn") or [])
-    if not items:
-        return "<p class='info-text'>ユーザークローゼット項目はまだありません。</p>"
-    rows = []
-    for item in items:
-        worn = "着用中" if item.get("id") in worn_ids else ""
-        rows.append(
-            "<tr>"
-            f"<td>{html.escape(str(item.get('name', '名称未設定')))}</td>"
-            f"<td>{html.escape(str(item.get('part', 'その他')))}</td>"
-            f"<td>{html.escape(worn)}</td>"
-            f"<td>{html.escape(str(item.get('source', '')))}</td>"
-            f"<td>{html.escape(str(item.get('linked_item_id', '')))}</td>"
-            f"<td><code>{html.escape(str(item.get('id', '')))}</code></td>"
-            "</tr>"
-        )
-    return (
-        "<table class='unified-inventory-table'>"
-        "<thead><tr><th>名前</th><th>部位</th><th>状態</th><th>由来</th><th>リンク元</th><th>ID</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody>"
-        "</table>"
-    )
-
-
-def _user_closet_detail_markdown(scope: str, room_name: str, closet_id: str) -> str:
-    item = closet_manager.get_user_closet_item(scope, room_name, closet_id) if closet_id else None
-    if not item:
-        return "ユーザークローゼット項目を選択してください。"
-    lines = [
-        f"### {item.get('name', '名称未設定')}",
-        f"- ID: `{item.get('id', '')}`",
-        f"- 部位: {item.get('part', 'その他')}",
-        f"- 由来: {item.get('source', '')}",
-    ]
-    if item.get("linked_item_id"):
-        lines.append(f"- リンク元アイテムID: `{item.get('linked_item_id')}`")
-    if item.get("description"):
-        lines.extend(["", item.get("description")])
-    if item.get("reference_image"):
-        lines.append(f"\n参照画像: `{item.get('reference_image')}`")
-    tags = item.get("tags") or []
-    if tags:
-        lines.append(f"タグ: {', '.join(tags)}")
-    return "\n".join(lines)
-
-
-def _user_current_outfit_markdown(scope: str, room_name: str) -> str:
-    profile = _user_closet_profile(scope, room_name)
-    current = profile.get("current", {}) or {}
-    worn_ids = current.get("worn") or []
-    lines = ["### ユーザーの現在の装い"]
-    note = str(current.get("note") or "").strip()
-    lines.append(f"メモ: {note}" if note else "メモ: （未入力）")
-    if not worn_ids:
-        lines.append("着用中: （なし）")
-        return "\n".join(lines)
-    lines.append("着用中:")
-    for closet_id in worn_ids:
-        item = closet_manager.get_user_closet_item(scope, room_name, closet_id)
-        if item:
-            lines.append(f"- {item.get('name')} [{item.get('part')}] `{closet_id}`")
-    return "\n".join(lines)
-
-
-def _load_user_closet_scope_values(scope: str, room_name: str, status: str):
-    profile = _user_closet_profile(scope, room_name)
-    base = profile.get("base", {}) or {}
-    images = base.get("reference_images") or []
-    items = _user_closet_items(scope, room_name)
-    selected = items[0].get("id") if items else None
-    return (
-        bool(profile.get("enabled", False)),
-        base.get("description", ""),
-        _closet_image_gallery_value(images),
-        _closet_image_dropdown_update(images),
-        _render_user_closet_table(scope, room_name),
-        _user_closet_selector_update(items),
-        _user_closet_detail_markdown(scope, room_name, selected),
-        (profile.get("current", {}) or {}).get("note", ""),
-        _user_current_outfit_markdown(scope, room_name),
-        status,
-    )
-
-
-def load_user_closet_common_ui():
-    try:
-        return _ensure_output_count(_load_user_closet_scope_values("common", "", "ユーザー外見（共通）: 読み込み済み"), 10)
-    except Exception as e:
-        traceback.print_exc()
-        return _ensure_output_count((False, "", [], gr.update(choices=[], value=None), gr.update(), gr.update(), gr.update(), "", gr.update(), f"ユーザー外見（共通）: 読み込み失敗 ({e})"), 10)
-
-
-def load_user_closet_room_ui(room_name: str):
-    if not room_name:
-        return _ensure_output_count((True,) + (gr.update(),) * 9 + ("ユーザー外見（このルーム）: ルーム未選択", gr.update()), 12)
-    try:
-        use_common = closet_manager.is_user_closet_common(room_name)
-        scope = "common" if use_common else "room"
-        status = "ユーザー外見（このルーム）: 共通設定を表示中" if use_common else "ユーザー外見（このルーム）: ルーム専用設定を表示中"
-        values = _load_user_closet_scope_values(scope, room_name, status)
-        interactive = not use_common
-        return _ensure_output_count(
-            (
-                use_common,
-                gr.update(value=values[0], interactive=interactive),
-                gr.update(value=values[1], interactive=interactive),
-                values[2],
-                values[3],
-                values[4],
-                values[5],
-                values[6],
-                gr.update(value=values[7], interactive=interactive),
-                values[8],
-                values[9],
-                gr.update(interactive=interactive),
-            ),
-            12,
-        )
-    except Exception as e:
-        traceback.print_exc()
-        return _ensure_output_count((gr.update(),) * 10 + (f"ユーザー外見（このルーム）: 読み込み失敗 ({e})", gr.update()), 12)
 
 
 def handle_set_user_closet_common(room_name: str, use_common: bool):
@@ -2239,11 +1697,6 @@ def handle_remove_user_reference_image(scope: str, room_name: str, rel_path: str
         traceback.print_exc()
         gr.Error(f"ユーザー外見の参照画像削除に失敗しました: {e}")
         return _ensure_output_count((gr.update(),) * 9 + (f"ユーザー外見: 画像削除失敗 ({e})",), 10)
-
-
-def handle_user_closet_selection(scope: str, room_name: str, choice_str: str):
-    closet_id = _extract_closet_id_from_choice(choice_str)
-    return closet_id, _user_closet_detail_markdown(scope, room_name, closet_id)
 
 
 def handle_add_user_real_closet_item(scope: str, room_name: str, file_value, name: str, part: str, description: str, tags: str):
@@ -2535,10 +1988,6 @@ def extract_expression_from_response(response_text: str, room_name: str) -> str:
     return default_expression
 
 
-DAY_MAP_EN_TO_JA = {"mon": "月", "tue": "火", "wed": "水", "thu": "木", "fri": "金", "sat": "土", "sun": "日"}
-
-DAY_MAP_JA_TO_EN = {v: k for k, v in DAY_MAP_EN_TO_JA.items()}
-
 def handle_search_provider_change(provider: str):
     """
     検索プロバイダの変更をCONFIG_GLOBALとconfig.jsonに保存する。
@@ -2645,23 +2094,6 @@ def handle_save_zhipu_key(api_key: str):
         gr.Info("Zhipu APIキーは既に保存されています。")
 
 
-def handle_save_moonshot_key(key_value: str):
-    """Moonshot AI APIキーを保存する"""
-    if not key_value or not key_value.strip():
-        gr.Warning("APIキーを入力してください。")
-        return
-
-    key_value = key_value.strip()
-
-    # config.jsonに保存
-    if config_manager.save_config_if_changed("moonshot_api_key", key_value):
-        # グローバル変数も更新
-        config_manager.MOONSHOT_API_KEY = key_value
-        gr.Info("Moonshot AI APIキーを保存しました。")
-    else:
-        gr.Info("Moonshot AI APIキーは既に保存されています。")
-
-
 def handle_save_groq_key(api_key: str):
     """
     Groq APIキーを保存する。
@@ -2679,24 +2111,6 @@ def handle_save_groq_key(api_key: str):
         gr.Info("Groq APIキーを保存しました。")
     else:
         gr.Info("Groq APIキーは既に保存されています。")
-
-def handle_save_local_model_path(path: str):
-    """
-    ローカル GGUF モデルのパスを保存する。
-    """
-    if not path or not path.strip():
-        gr.Warning("モデルパスが空です。")
-        return
-
-    path = path.strip()
-
-    # config.jsonに保存
-    if config_manager.save_config_if_changed("local_model_path", path):
-        # グローバル変数も更新
-        config_manager.LOCAL_MODEL_PATH = path
-        gr.Info("ローカルGGUFモデルのパスを保存しました。")
-    else:
-        gr.Info("モデルパスは既に保存されています。")
 
 def handle_save_anthropic_key(api_key: str):
     """
@@ -3091,71 +2505,6 @@ def handle_save_local_model_path(model_path: str):
     else:
         if _initialization_completed:
             gr.Info("ローカルモデルパスは既に保存されています。")
-
-def _get_location_choices_for_ui(room_name: str) -> list:
-    """
-    UIの移動先Dropdown用の、エリアごとにグループ化された選択肢リストを生成する。
-    """
-    if not room_name: return []
-
-    world_settings_path = get_world_settings_path(room_name)
-    world_data = utils.parse_world_file(world_settings_path)
-
-    return _world_location_choices(world_data)
-
-
-def _world_location_choices(world_data):
-    if not world_data: return []
-
-    choices = []
-    for area_name in sorted(world_data.keys()):
-        choices.append((f"[{area_name}]", f"__AREA_HEADER_{area_name}"))
-
-        places = world_data[area_name]
-        for place_name in sorted(places.keys()):
-            if place_name.startswith("__"): continue
-            choices.append((f"\u00A0\u00A0→ {place_name}", place_name))
-
-    return choices
-
-def _create_redaction_df_from_rules(rules: List[Dict]) -> pd.DataFrame:
-    """
-    ルールの辞書リストから、UI表示用のDataFrameを作成するヘルパー関数。
-    この関数で、キーと列名のマッピングを完結させる。
-    """
-    if not rules:
-        return pd.DataFrame(columns=["元の文字列 (Find)", "置換後の文字列 (Replace)", "背景色"])
-    df_data = [
-        {
-            "元の文字列 (Find)": r.get("find", ""),
-            "置換後の文字列 (Replace)": r.get("replace", ""),
-            "背景色": r.get("color", "#FFFF00")
-        } for r in rules
-    ]
-    return pd.DataFrame(df_data)
-
-
-def _apply_redaction_rules_to_display_content(content: str, rules: List[Dict]) -> str:
-    if not content or not rules:
-        return content
-    redacted = content
-    for rule in rules:
-        find_str = rule.get("find")
-        if not find_str:
-            continue
-        replace_str = rule.get("replace", "")
-        color = rule.get("color")
-        escaped_replace = html.escape(str(replace_str))
-        replacement = f'<span style="background-color: {color};">{escaped_replace}</span>' if color else escaped_replace
-        if rule.get("regex"):
-            try:
-                redacted = re.sub(str(find_str), replacement, redacted)
-            except re.error:
-                redacted = redacted.replace(html.escape(str(find_str)), replacement)
-        else:
-            redacted = redacted.replace(html.escape(str(find_str)), replacement)
-    return redacted
-
 
 def _room_switch_display_history_limit(limit_key: Any) -> Any:
     """ルーム切替時のUI再描画は直近20件までに抑え、API用履歴設定は別stateで保持する。"""
@@ -3941,18 +3290,6 @@ def handle_room_change_chat_fast(room_name: str, api_key_val: str, request: gr.R
         {"history": len(chat_history) if has_valid_key else 0, "mapping": len(mapping_list) if has_valid_key else 0}
     )
     return result
-
-
-def _get_safe_dropdown_update(room_name: str, note_type: str, default_filename: str) -> gr.update:
-    """ドロップダウンの選択肢に値が含まれているか確認し、安全な更新オブジェクトを返すヘルパー"""
-    choices = room_manager.get_note_files(room_name, note_type)
-    if default_filename in choices:
-        return gr.update(choices=choices, value=default_filename)
-    elif choices:
-        return gr.update(choices=choices, value=choices[0]) # デフォルトがない場合は先頭
-    else:
-        # 選択肢がない場合はNoneにする（警告回避）
-        return gr.update()
 
 
 def handle_initial_load(room_name: str = None, expected_count: int = 250, request: gr.Request = None):
@@ -6851,22 +6188,6 @@ def handle_claude_file_upload(file_obj: Optional[Any]) -> Tuple[gr.update, gr.up
         traceback.print_exc()
         return gr.update(), gr.update(visible=False), []
 
-def handle_claude_thread_selection(choices_list: list, selected_ids: list) -> gr.update:
-    """
-    Claudeの会話スレッドが選択されたとき、そのタイトルをルーム名テキストボックスにコピーする。
-    multiselect=Trueに対応し、最後に選択された（リストの最後の）スレッドのタイトルを使用する。
-    """
-    if not selected_ids:
-        return gr.update()
-
-    # 最後に選択されたIDを取得 (Gradioのmultiselect listは値のリスト)
-    target_id = selected_ids[-1] if isinstance(selected_ids, list) else selected_ids
-
-    for name, uuid in choices_list:
-        if uuid == target_id:
-            return gr.update(value=name)
-    return gr.update()
-
 def handle_claude_import_button_click(
     file_obj: Optional[Any],
     conversation_uuids: Union[str, List[str]], # multiselect対応
@@ -6935,31 +6256,6 @@ def handle_chatgpt_file_upload(file_obj: Optional[Any]) -> Tuple[gr.update, gr.u
         print(f"Error processing ChatGPT export file: {e}")
         traceback.print_exc()
         return gr.update(), gr.update(visible=False), []
-
-
-def handle_chatgpt_thread_selection(choices_list: list, selected_ids: list) -> gr.update:
-    """
-    会話スレッドが選択されたとき、そのタイトルをルーム名テキストボックスにコピーする。
-    multiselect=Trueに対応し、最後に選択された（リストの最後の）スレッドのタイトルを使用する。
-    """
-    try:
-        if not selected_ids:
-            return gr.update()
-
-        # 最後に選択されたIDを取得 (multiselectのリスト順序は選択順とは限らないが、Gradioの仕様による)
-        # ここではリストの最後の要素を「主」として扱う
-        target_id = selected_ids[-1]
-
-        # choices_listの中から、IDが一致するもののタイトルを探す
-        for title, convo_id in choices_list:
-            if convo_id == target_id:
-                return gr.update(value=title)
-
-    except Exception as e:
-        print(f"[WARNING] handle_chatgpt_thread_selection failed: {e}")
-        return gr.update()
-
-    return gr.update() # 見つからなかった場合は何もしない
 
 
 def handle_chatgpt_import_button_click(
@@ -7925,17 +7221,6 @@ def reload_chat_log(
 
     return history, mapping_list
 
-def handle_wb_add_place_button_click(area_selector_value: Optional[str]):
-    if not area_selector_value:
-        gr.Warning("まず、場所を追加したいエリアを選択してください。")
-        return "place", gr.update(visible=False), "#### 新しい場所の作成"
-    return "place", gr.update(visible=True), "#### 新しい場所の作成"
-
-
-
-
-
-
 # --- 主観的記憶（日記）：エントリベースのハンドラ（新規追加） ---
 
 
@@ -7978,62 +7263,6 @@ def handle_wb_add_place_button_click(area_selector_value: Optional[str]):
 
 
 
-
-# --- [Goal Memory] Goals Display Handlers ---
-
-def handle_refresh_goals(room_name: str):
-    """目標（goals.json）を読み込んで表示用にフォーマットする"""
-    if not room_name:
-        return "", "", "ルームが選択されていません"
-
-    try:
-        from goal_manager import GoalManager
-        gm = GoalManager(room_name)
-        goals = gm._load_goals()
-
-        # 短期目標のフォーマット
-        short_term_text = ""
-        for g in goals.get("short_term", []):
-            status_emoji = {"active": "🔥", "paused": "⏸️ 保留", "completed": "✅", "abandoned": "終了"}.get(g.get("status", "active"), "状態不明")
-            short_term_text += f"{status_emoji} {g.get('goal', '(不明)')}\n"
-            short_term_text += f"   作成: {g.get('created_at', '-')}\n"
-            if g.get("progress_notes"):
-                for note in g["progress_notes"][-2:]:  # 最新2件のみ
-                    short_term_text += f"   📝 {note}\n"
-            short_term_text += "\n"
-
-        if not short_term_text:
-            short_term_text = "（短期目標はまだありません）"
-
-        # 長期目標のフォーマット
-        long_term_text = ""
-        for g in goals.get("long_term", []):
-            status_emoji = {"active": "🌟", "paused": "⏸️ 保留", "completed": "✅", "abandoned": "終了"}.get(g.get("status", "active"), "状態不明")
-            long_term_text += f"{status_emoji} {g.get('goal', '(不明)')}\n"
-            long_term_text += f"   作成: {g.get('created_at', '-')}\n"
-            if g.get("related_values"):
-                long_term_text += f"   価値観: {', '.join(g['related_values'])}\n"
-            long_term_text += "\n"
-
-        if not long_term_text:
-            long_term_text = "（長期目標はまだありません）"
-
-        # メタデータのフォーマット
-        meta = goals.get("meta", {})
-        level_names = {1: "日次", 2: "週次", 3: "月次"}
-        last_level = meta.get("last_reflection_level", 0)
-        meta_text = (
-            f"最終省察レベル: {level_names.get(last_level, '未実行')} ({last_level})\n"
-            f"週次省察: {meta.get('last_level2_date', '未実行')} / "
-            f"月次省察: {meta.get('last_level3_date', '未実行')}"
-        )
-
-        return short_term_text.strip(), long_term_text.strip(), meta_text
-
-    except Exception as e:
-        print(f"Goal refresh error: {e}")
-        traceback.print_exc()
-        return "", "", f"エラー: {e}"
 
 # --- [Project Morpheus] Dream Journal Handlers ---
 
@@ -8157,155 +7386,6 @@ def handle_refresh_goals(room_name: str):
 
 
 
-
-def render_alarms_as_dataframe():
-    alarms = sorted(alarm_manager.load_alarms(), key=lambda x: x.get("time", "")); all_rows = []
-    for a in alarms:
-        schedule_display = "単発"
-        if a.get("date"):
-            try:
-                date_obj, today = datetime.datetime.strptime(a["date"], "%Y-%m-%d").date(), datetime.date.today()
-                if date_obj == today: schedule_display = "今日"
-                elif date_obj == today + datetime.timedelta(days=1): schedule_display = "明日"
-                else: schedule_display = date_obj.strftime("%m/%d")
-            except: schedule_display = "日付不定"
-        elif a.get("days"): schedule_display = ",".join([DAY_MAP_EN_TO_JA.get(d.lower(), d.upper()) for d in a["days"]])
-        all_rows.append({"ID": a.get("id"), "状態": a.get("enabled", False), "時刻": a.get("time"), "予定": schedule_display, "ルーム": a.get("character"), "内容": a.get("context_memo") or ""})
-    return pd.DataFrame(all_rows, columns=["ID", "状態", "時刻", "予定", "ルーム", "内容"])
-
-def get_display_df(df_with_id: pd.DataFrame):
-    if df_with_id is None or df_with_id.empty: return pd.DataFrame(columns=["状態", "時刻", "予定", "ルーム", "内容"])
-    return df_with_id[["状態", "時刻", "予定", "ルーム", "内容"]] if 'ID' in df_with_id.columns else df_with_id
-
-def handle_alarm_selection(evt: gr.SelectData, df_with_id: pd.DataFrame) -> List[str]:
-    if not hasattr(evt, 'index') or evt.index is None or df_with_id is None or df_with_id.empty:
-        return []
-    row_index = evt.index[0]
-    if 0 <= row_index < len(df_with_id):
-        selected_id = str(df_with_id.iloc[row_index]['ID'])
-        return [selected_id]
-    return []
-
-def handle_alarm_selection_for_all_updates(evt: gr.SelectData, df_with_id: pd.DataFrame):
-    selected_ids = handle_alarm_selection(evt, df_with_id)
-    feedback_text = "アラームを選択してください" if not selected_ids else f"{len(selected_ids)} 件のアラームを選択中"
-
-    all_rooms = room_manager.get_room_list_for_ui()
-    default_room = all_rooms[0][1] if all_rooms else "Default"
-
-    if len(selected_ids) == 1:
-        alarm = next((a for a in alarm_manager.load_alarms() if a.get("id") == selected_ids[0]), None)
-        if alarm:
-            h, m = alarm.get("time", "08:00").split(":")
-            # DAY_MAP_EN_TO_JA を直接使用
-            days_ja = [DAY_MAP_EN_TO_JA.get(d.lower(), d.upper()) for d in alarm.get("days", [])]
-
-            form_updates = (
-                "アラーム更新", alarm.get("context_memo", ""), alarm.get("character", default_room),
-                days_ja, alarm.get("is_emergency", False), h, m, selected_ids[0]
-            )
-            cancel_button_visibility = gr.update(visible=True)
-        else:
-            form_updates = ("アラーム追加", "", default_room, [], False, "08", "00", None)
-            cancel_button_visibility = gr.update(visible=False)
-    else:
-        form_updates = ("アラーム追加", "", default_room, [], False, "08", "00", None)
-        cancel_button_visibility = gr.update(visible=False)
-
-    return (selected_ids, feedback_text) + form_updates + (cancel_button_visibility,)
-
-def toggle_selected_alarms_status(selected_ids: list, target_status: bool):
-    if not selected_ids: gr.Warning("状態を変更するアラームが選択されていません。")
-    else:
-        current_alarms = alarm_manager.load_alarms()
-        modified = any(a.get("id") in selected_ids and a.update({"enabled": target_status}) is None for a in current_alarms)
-        if modified:
-            alarm_manager.alarms_data_global = current_alarms; alarm_manager.save_alarms()
-            gr.Info(f"{len(selected_ids)}件のアラームの状態を「{'有効' if target_status else '無効'}」に変更しました。")
-    new_df_with_ids = render_alarms_as_dataframe(); return new_df_with_ids, get_display_df(new_df_with_ids)
-
-def handle_delete_alarms_and_update_ui(selected_ids: list):
-    if not selected_ids:
-        gr.Warning("削除するアラームが選択されていません。")
-        df_with_ids = render_alarms_as_dataframe()
-        return df_with_ids, get_display_df(df_with_ids), gr.update(), gr.update()
-
-    deleted_count = 0
-    for sid in selected_ids:
-        if alarm_manager.delete_alarm(str(sid)):
-            deleted_count += 1
-
-    if deleted_count > 0:
-        gr.Info(f"{deleted_count}件のアラームを削除しました。")
-
-    new_df_with_ids = render_alarms_as_dataframe()
-    display_df = get_display_df(new_df_with_ids)
-    new_selected_ids = []
-    feedback_text = "アラームを選択してください"
-    return new_df_with_ids, display_df, new_selected_ids, feedback_text
-
-def handle_cancel_alarm_edit():
-    all_rooms = room_manager.get_room_list_for_ui()
-    default_room = all_rooms[0][1] if all_rooms else "Default" # ← 戻り値の形式変更にも対応
-    return (
-        "アラーム追加", "", gr.update(choices=all_rooms, value=default_room),
-        [], False, "08", "00", None, [], "アラームを選択してください",
-        gr.update(visible=False)
-    )
-
-def handle_add_or_update_alarm(editing_id, h, m, room, context, days_ja, is_emergency):
-    from tools.alarm_tools import set_personal_alarm
-    context_memo = context.strip() if context and context.strip() else "時間になりました"
-    days_en = [DAY_MAP_JA_TO_EN.get(d) for d in days_ja if d in DAY_MAP_JA_TO_EN]
-
-    if editing_id:
-        alarm_manager.delete_alarm(editing_id)
-        gr.Info(f"アラームID:{editing_id} を更新しました。")
-    else:
-        gr.Info(f"新しいアラームを追加しました。")
-
-    set_personal_alarm.func(time=f"{h}:{m}", context_memo=context_memo, room_name=room, days=days_en, date=None, is_emergency=is_emergency)
-
-    new_df_with_ids = render_alarms_as_dataframe()
-    all_rooms = room_manager.get_room_list_for_ui()
-    default_room = all_rooms[0][1] if all_rooms else "Default" # ← 戻り値の形式変更にも対応
-
-    return (
-        new_df_with_ids, get_display_df(new_df_with_ids),
-        "アラーム追加", "", gr.update(choices=all_rooms, value=default_room),
-        [], False, "08", "00", None, [], "アラームを選択してください",
-        gr.update(visible=False)
-    )
-
-def handle_timer_submission(timer_type, duration, work, brk, cycles, room, work_theme, brk_theme, api_key_name, normal_theme):
-    if not room:
-        return "エラー：通知先のルームを選択してください。"
-
-    try:
-        if timer_type == "通常タイマー":
-            result_message = timer_tools.set_timer.func(
-                duration_minutes=int(duration),
-                theme=normal_theme or "時間になりました！",
-                room_name=room
-            )
-            gr.Info("通常タイマーを設定しました。")
-        elif timer_type == "ポモドーロタイマー":
-            result_message = timer_tools.set_pomodoro_timer.func(
-                work_minutes=int(work),
-                break_minutes=int(brk),
-                cycles=int(cycles),
-                work_theme=work_theme or "休憩終了。作業を再開しましょう。",
-                break_theme=brk_theme or "作業終了。休憩に入ってください。",
-                room_name=room
-            )
-            gr.Info("ポモドーロタイマーを設定しました。")
-        else:
-            result_message = "エラー: 不明なタイマー種別です。"
-        return result_message
-
-    except Exception as e:
-        traceback.print_exc()
-        return f"タイマー開始エラー: {e}"
 
 def handle_auto_memory_change(auto_memory_enabled: bool):
     config_manager.save_memos_config("auto_memory_enabled", auto_memory_enabled)
@@ -8446,98 +7526,6 @@ def handle_importer_stop(pid: int):
 
 
 # --- Screenshot Redaction Rules Handlers ---
-
-def handle_redaction_rule_select(rules_df: pd.DataFrame, evt: gr.SelectData) -> Tuple[Optional[int], str, str, str]:
-    """DataFrameの行が選択されたときに、その内容を編集フォームに表示する。"""
-    if not evt.index:
-        # 選択が解除された場合
-        return None, "", "", "#FFFF00"
-    try:
-        selected_index = evt.index[0]
-        if rules_df is None or not (0 <= selected_index < len(rules_df)):
-             return None, "", "", "#FFFF00"
-
-        selected_row = rules_df.iloc[selected_index]
-        find_text = selected_row.get("元の文字列 (Find)", "")
-        replace_text = selected_row.get("置換後の文字列 (Replace)", "")
-        color = selected_row.get("背景色", "#FFFF00")
-        # 選択された行のインデックスを返す
-        return selected_index, str(find_text), str(replace_text), str(color)
-    except (IndexError, KeyError) as e:
-        print(f"ルール選択エラー: {e}")
-        return None, "", "", "#FFFF00"
-
-def handle_add_or_update_redaction_rule(
-    current_rules: List[Dict],
-    selected_index: Optional[int],
-    find_text: str,
-    replace_text: str,
-    color: str
-) -> Tuple[pd.DataFrame, List[Dict], None, str, str, str]:
-    """ルールを追加または更新し、ファイルに保存してUIを更新する。"""
-    find_text = find_text.strip()
-    replace_text = replace_text.strip()
-
-    if not find_text:
-        gr.Warning("「元の文字列」は必須です。")
-        df = _create_redaction_df_from_rules(current_rules)
-        return df, current_rules, selected_index, find_text, replace_text, color
-
-    if current_rules is None:
-        current_rules = []
-
-    new_rule = {"find": find_text, "replace": replace_text, "color": color}
-
-    # 更新モード
-    if selected_index is not None and 0 <= selected_index < len(current_rules):
-        # findの値が、自分以外のルールで既に使われていないかチェック
-        for i, rule in enumerate(current_rules):
-            if i != selected_index and rule["find"] == find_text:
-                gr.Warning(f"ルール「{find_text}」は既に存在します。")
-                df = _create_redaction_df_from_rules(current_rules)
-                return df, current_rules, selected_index, find_text, replace_text, color
-        current_rules[selected_index] = new_rule
-        gr.Info(f"ルール「{find_text}」を更新しました。")
-    # 新規追加モード
-    else:
-        if any(rule["find"] == find_text for rule in current_rules):
-            gr.Warning(f"ルール「{find_text}」は既に存在します。更新する場合はリストから選択してください。")
-            df = _create_redaction_df_from_rules(current_rules)
-            return df, current_rules, selected_index, find_text, replace_text, color
-        current_rules.append(new_rule)
-        gr.Info(f"新しいルール「{find_text}」を追加しました。")
-
-    config_manager.save_redaction_rules(current_rules)
-
-    df_for_ui = _create_redaction_df_from_rules(current_rules)
-
-    return df_for_ui, current_rules, None, "", "", "#62827e"
-
-def handle_delete_redaction_rule(
-    current_rules: List[Dict],
-    selected_index: Optional[int]
-) -> Tuple[pd.DataFrame, List[Dict], None, str, str, str]:
-    """選択されたルールを削除する。"""
-    if current_rules is None:
-        current_rules = []
-
-    if selected_index is None or not (0 <= selected_index < len(current_rules)):
-        gr.Warning("削除するルールをリストから選択してください。")
-        df = _create_redaction_df_from_rules(current_rules)
-        return df, current_rules, None, "", "", "#62827e"
-
-    # Pandasの.dropではなく、Pythonのdel文でリストの要素を直接削除する
-    deleted_rule_name = current_rules[selected_index]["find"]
-    del current_rules[selected_index]
-
-    config_manager.save_redaction_rules(current_rules)
-    gr.Info(f"ルール「{deleted_rule_name}」を削除しました。")
-
-    df_for_ui = _create_redaction_df_from_rules(current_rules)
-
-    # フォームと選択状態をリセット
-    return df_for_ui, current_rules, None, "", "", "#62827e"
-
 
 def update_model_state(model):
     if config_manager.save_config_if_changed("last_model", model):
@@ -8692,36 +7680,6 @@ def _resolve_tts_request_settings(
         "volumeScale": float(res_volume),
     }
 
-def _prepare_audio_for_gradio_playback(audio_filepath: str) -> str:
-    """Gradio再生用にASCIIパスへコピーし、ブラウザ側のURL解決を安定させる。"""
-    if not audio_filepath or not os.path.exists(audio_filepath):
-        return audio_filepath
-
-    source_path = os.path.abspath(audio_filepath)
-    playback_dir = os.path.abspath(os.path.join("data", "audio_playback"))
-    os.makedirs(playback_dir, exist_ok=True)
-
-    _, extension = os.path.splitext(source_path)
-    extension = extension if extension else ".wav"
-    digest = hashlib.sha1(source_path.encode("utf-8")).hexdigest()[:12]
-    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    playback_path = os.path.join(playback_dir, f"{timestamp}_{digest}{extension}")
-    shutil.copy2(source_path, playback_path)
-
-    try:
-        files = sorted(
-            (os.path.join(playback_dir, name) for name in os.listdir(playback_dir)),
-            key=os.path.getmtime,
-            reverse=True,
-        )
-        for old_path in files[30:]:
-            if os.path.isfile(old_path):
-                os.remove(old_path)
-    except Exception as e:
-        print(f"--- [Audio Playback Cache] 古い再生用音声の整理に失敗: {e} ---")
-
-    return playback_path
-
 def handle_tts_provider_change(provider_display: str, room_name: str):
     """TTSプロバイダ変更時に、モデルと声、およびその他の個別パラメータを切り替え、キャッシュから復元する。"""
     provider = config_manager.tts_provider_key_from_display(provider_display)
@@ -8868,28 +7826,6 @@ def handle_refresh_speakers(room_name: str, provider_display: str, model_display
         gr.Error(f"エラーが発生しました: {e}")
 
     return gr.update()
-
-
-def handle_play_tts_segment(segment_path: str, playlist_paths: Optional[List[str]] = None):
-    """分割TTSの選択された音声ファイルを再生する。"""
-    if not segment_path:
-        raise gr.Error("再生する分割音声が選択されていません。")
-    playlist_paths = playlist_paths or []
-    current_index = playlist_paths.index(segment_path) if segment_path in playlist_paths else 0
-    return gr.update(value=segment_path, visible=True), current_index
-
-
-def handle_play_next_tts_segment(playlist_paths: Optional[List[str]], current_index: int = 0):
-    """分割TTSの次の音声ファイルを自動再生する。"""
-    playlist_paths = playlist_paths or []
-    try:
-        current_index = int(current_index or 0)
-    except (TypeError, ValueError):
-        current_index = 0
-    next_index = current_index + 1
-    if next_index >= len(playlist_paths):
-        return gr.update(), current_index
-    return gr.update(value=playlist_paths[next_index], visible=True), next_index
 
 
 def handle_play_audio_button_click(selected_message: Optional[Dict[str, str]], room_name: str, api_key_name: str, playback_mode: str = "trim"):
@@ -9208,38 +8144,6 @@ def handle_voice_preview(
         gr.Error(audio_filepath or "音声の生成に失敗しました。")
         yield gr.update(visible=False), gr.update(interactive=True), gr.update(value="試聴", interactive=True)
 
-def _parse_llm_error_to_readable(e: Exception) -> str:
-    """
-    LLMからの多様なエラー（ResourceExhausted 等）を、
-    ユーザーに分かりやすい短い日本語メッセージに変換する。
-    """
-    err_str = str(e)
-
-    # API 429
-    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-        return "APIの利用制限(429)に達しました。しばらく待つか、別のAPIキーを試してください。"
-
-    # API 500 / 503
-    if "500" in err_str or "503" in err_str or "Service Unavailable" in err_str:
-        return "サーバーが一時的に混み合っているか、停止しています(503)。時間をおいて再試行してください。"
-
-    # 認証エラー
-    if "API_KEY_INVALID" in err_str or "401" in err_str:
-        return "APIキーが無効です。設定を確認してください。"
-
-    # それ以外は元のメッセージを最大限簡略化して返す
-    # (JSON的な中身があれば、最初の100文字程度を抽出)
-    if "{" in err_str and "message" in err_str:
-        try:
-            # 簡易的な抽出
-            match = re.search(r'"message":\s*"(.*?)"', err_str)
-            if match:
-                return match.group(1)
-        except:
-            pass
-
-    return err_str[:150] + "..." if len(err_str) > 150 else err_str
-
 def _generate_scenery_prompt(room_name: str, api_key_name: Optional[str], style_choice: str) -> str:
     import scenery_images
 
@@ -9334,42 +8238,6 @@ def handle_api_connection_test(api_key_name: str):
         gr.Error(error_message)
 
 import world_settings_editor as world_editor
-
-def _load_world_snapshot(room_name):
-    if not room_name:
-        return {}
-    try:
-        return world_editor.get_world_settings(room_name)
-    except (OSError, ValueError, RuntimeError):
-        gr.Warning("世界設定を読み込めませんでした。")
-        return {}
-
-
-def handle_world_builder_load(room_name: str):
-    snapshot = _load_world_snapshot(room_name)
-    if not snapshot:
-        return {}, gr.update(choices=[], value=None), "", gr.update(choices=[], value=None)
-    world_data = snapshot["areas"]
-    area_choices = sorted(world_data)
-    raw_content = snapshot["raw"]
-
-    current_location = utils.get_current_location(room_name)
-    selected_area = None
-    place_choices_for_selected_area = []
-
-    if current_location:
-        for area_name, places in world_data.items():
-            if current_location in places:
-                selected_area = area_name
-                place_choices_for_selected_area = sorted(places.keys())
-                break
-
-    return (
-        snapshot,
-        gr.update(choices=area_choices, value=selected_area),
-        raw_content,
-        gr.update(choices=place_choices_for_selected_area, value=current_location)
-    )
 
 def handle_room_change_for_all_tabs(room_name: str, api_key_val: str, expected_count: int, request: gr.Request = None, preserve_chat_area: bool = False):
     """
@@ -9557,19 +8425,6 @@ def handle_end_session(main_room: str, active_participants: list) -> tuple:
     return [], "現在、1対1の会話モードです。", gr.update(value=[])
 
 
-def handle_wb_area_select(snapshot: Dict, area_name: str):
-    places = sorted(snapshot.get("areas", {}).get(area_name, {}))
-    return gr.update(choices=places, value=None)
-
-
-def handle_wb_place_select(snapshot: Dict, area_name: str, place_name: str):
-    places = snapshot.get("areas", {}).get(area_name, {})
-    if not place_name or place_name not in places:
-        return gr.update(value="", visible=False), gr.update(visible=False), gr.update(visible=False), {}
-    binding = (snapshot["room_id"], snapshot["version"], area_name, place_name)
-    return gr.update(value=places[place_name], visible=True), gr.update(visible=True), gr.update(visible=True), binding
-
-
 def _save_world_edit(room_name, snapshot, operation, **changes):
     if not room_name or snapshot.get("room_id") != room_name or not snapshot.get("version"):
         gr.Warning("保存する前に、このルームの世界設定を読み込んでください。入力は保持しました。")
@@ -9585,10 +8440,6 @@ def _save_world_edit(room_name, snapshot, operation, **changes):
     except (OSError, ValueError, RuntimeError):
         gr.Warning("世界設定の保存を確認できませんでした。入力は保持しました。")
     return None
-
-
-def _world_locations(snapshot):
-    return gr.update(choices=_world_location_choices(snapshot["areas"]))
 
 
 def handle_wb_save(room_name: str, snapshot: Dict, area_name: str, place_name: str, content: str, binding):
@@ -9750,18 +8601,6 @@ def _get_paid_key_ui_updates(paid_key_names: Optional[List[str]] = None):
     )
 
 
-def _normalize_paid_key_names(paid_key_names: List[str], valid_key_names: set[str]) -> List[str]:
-    """CheckboxGroupの値を、保存可能なキー名リストへ正規化する。"""
-    normalized_paid_keys = []
-    for key_name in paid_key_names:
-        if not isinstance(key_name, str):
-            continue
-        cleaned_key_name = key_name.strip()
-        if cleaned_key_name in valid_key_names and cleaned_key_name not in normalized_paid_keys:
-            normalized_paid_keys.append(cleaned_key_name)
-    return normalized_paid_keys
-
-
 def handle_paid_keys_change(paid_key_names: List[str]):
     """有料キーチェックボックスが変更されたら即時保存する。"""
     if not isinstance(paid_key_names, list):
@@ -9835,177 +8674,6 @@ def handle_save_moonshot_key(api_key: str):
 
 
 
-def handle_weather_search(city_name: str) -> gr.update:
-    """都市名をGeocoding APIで検索し、選択肢ドロップダウンを更新する"""
-    if not city_name or not city_name.strip():
-        gr.Warning("検索する都市名を入力してください。")
-        return gr.update()
-        
-    service = WeatherService()
-    results = service.search_city(city_name)
-    if not results:
-        gr.Warning(f"「{city_name}」に一致する場所が見つかりませんでした。英語名でもお試しください。")
-        return gr.update(choices=[])
-        
-    choices = []
-    for item in results:
-        admin_part = f", {item['admin1']}" if item.get("admin1") else ""
-        label = f"{item['name']}{admin_part} ({item['country']}) - 緯度:{item['latitude']:.2f}, 経度:{item['longitude']:.2f}"
-        val = f"{item['latitude']},{item['longitude']}|{item['name']}"
-        choices.append((label, val))
-        
-    gr.Info(f"{len(results)}件の候補が見つかりました。")
-    return gr.update(choices=choices, value=choices[0][1] if choices else None)
-
-
-def handle_weather_candidate_change(candidate_val: str) -> Tuple[gr.update, gr.update]:
-    """ドロップダウン候補選択時に、経緯度表示用数値を更新する"""
-    if not candidate_val or "|" not in candidate_val:
-        return gr.update(value=None), gr.update(value=None)
-        
-    coords_part, _ = candidate_val.split("|")
-    try:
-        lat_str, lon_str = coords_part.split(",")
-        return gr.update(value=float(lat_str)), gr.update(value=float(lon_str))
-    except Exception:
-        return gr.update(value=None), gr.update(value=None)
-
-
-def handle_save_weather_settings(city_name: str, candidate_val: str, enable_context: bool, enable_scenery: bool) -> Tuple[gr.update, gr.update]:
-    """天気設定をconfig.jsonにアトミックに保存し、現在の天気プレビューとステータスメッセージを更新する"""
-    if not candidate_val or "|" not in candidate_val:
-        gr.Warning("検索結果リストから場所を選択してください。")
-        return gr.update(), "⚠️ 保存に失敗しました。場所が選択されていません。"
-        
-    coords_part, resolved_city_name = candidate_val.split("|")
-    try:
-        lat_str, lon_str = coords_part.split(",")
-        lat = float(lat_str)
-        lon = float(lon_str)
-    except Exception:
-        gr.Warning("緯度経度のパースに失敗しました。再度検索してください。")
-        return gr.update(), "⚠️ 保存に失敗しました。経緯度データが破損しています。"
-        
-    # 新しい設定マップの作成
-    weather_settings = {
-        "city_name": resolved_city_name,
-        "latitude": lat,
-        "longitude": lon,
-        "enable_persona_context": enable_context,
-        "enable_scenery_reflection": enable_scenery
-    }
-    
-    # アトミック保存
-    if config_manager.save_config_if_changed("weather_settings", weather_settings):
-        gr.Info("天気・環境連携設定を保存しました。")
-    else:
-        gr.Info("設定に変更はありませんでした。")
-        
-    # グローバル設定の再ロード
-    config_manager.load_config()
-    
-    # プレビュー生成 (即時API叩いて現在の天気を確認)
-    service = WeatherService()
-    weather_data = service.fetch_weather(lat, lon)
-    
-    if weather_data:
-        service.set_cached_weather(weather_data)
-        # 日出・日没ベースの時間帯と、気温ベースの季節を計算してみる
-        now_time = datetime.datetime.now().time()
-        now_month = datetime.datetime.now().month
-        
-        season_ja, _ = service.get_enhanced_season(weather_data.temperature, now_month)
-        time_ja, _ = service.get_enhanced_time_of_day(now_time, weather_data.sunrise, weather_data.sunset)
-        
-        status_md = (
-            f"### 🌤️ 現在の環境ステータス (取得成功)\n"
-            f"- **設定地域**: {resolved_city_name} (緯度: {lat:.4f}, 経度: {lon:.4f})\n"
-            f"- **現在の天気**: {weather_data.weather_description} (気温: {weather_data.temperature:.1f}℃ / 体感: {weather_data.apparent_temperature:.1f}℃)\n"
-            f"- **湿度 / 降水量**: {weather_data.humidity}% / {weather_data.precipitation}mm\n"
-            f"- **日出 / 日没**: {weather_data.sunrise} / {weather_data.sunset}\n"
-            f"- **動的季節判定**: **{season_ja}**\n"
-            f"- **動的時間帯判定**: **{time_ja}**\n"
-            f"\n*※ 30分間はキャッシュが利用され、APIリクエストを削減します。*\n"
-            f"*※ 会話への反映は会話のたびに自動更新されます（最大30分間隔）。このパネルは「🔄 最新の天気に更新」または共通タブを開くと再評価します。*"
-        )
-    else:
-        status_md = (
-            f"### 🌤️ 現在の環境ステータス\n"
-            f"- **設定地域**: {resolved_city_name} (緯度: {lat:.4f}, 経度: {lon:.4f})\n"
-            f"- **天気情報**: ⚠️ API取得エラー。ネットワーク接続を確認してください。\n"
-        )
-        
-    return gr.update(value=status_md), "共通設定: 最新状態を保存済み"
-
-
-def handle_weather_manual_refresh() -> str:
-    """設定を変更せず、天気を強制再取得してパネルを最新化する。"""
-    config = config_manager.load_config_file()
-    weather_settings = config.get("weather_settings", {})
-    if (
-        not weather_settings.get("city_name")
-        or weather_settings.get("latitude") is None
-        or weather_settings.get("longitude") is None
-    ):
-        gr.Warning("先に地域を検索して保存してください。")
-        return get_weather_status_preview_html()
-
-    service = WeatherService()
-    weather_data = service.get_cached_weather(force_refresh=True)
-    if weather_data is None:
-        gr.Warning("天気の取得に失敗しました。ネットワーク接続を確認してください。")
-    else:
-        gr.Info("最新の天気に更新しました。")
-    return get_weather_status_preview_html()
-
-
-def get_weather_status_preview_html() -> str:
-    """起動時またはルーム切替時の天気プレビュー表示用Markdownテキストを返す"""
-    config = config_manager.load_config_file()
-    weather_settings = config.get("weather_settings", {})
-    city_name = weather_settings.get("city_name")
-    lat = weather_settings.get("latitude")
-    lon = weather_settings.get("longitude")
-    
-    if not city_name or lat is None or lon is None:
-        return "*環境連携は未設定です。都市名を入力して検索し、保存してください。*"
-        
-    # キャッシュ経由で天気情報表示 (フリーズ防止)
-    service = WeatherService()
-    weather_data = service.get_cached_weather(cache_only=True)
-    
-    if weather_data:
-        now_time = datetime.datetime.now().time()
-        now_month = datetime.datetime.now().month
-        season_ja, _ = service.get_enhanced_season(weather_data.temperature, now_month)
-        time_ja, _ = service.get_enhanced_time_of_day(now_time, weather_data.sunrise, weather_data.sunset)
-
-        # 取得時刻（fetched_at は ISO8601）。いつの天気かが分かるよう "YYYY-MM-DD HH:MM" で表示。
-        fetched_display = str(weather_data.fetched_at or "")
-        try:
-            fetched_display = datetime.datetime.fromisoformat(weather_data.fetched_at).strftime("%Y-%m-%d %H:%M")
-        except (ValueError, TypeError):
-            pass
-
-        return (
-            f"### 🌤️ 現在の環境ステータス (キャッシュ接続)\n"
-            f"- **設定地域**: {city_name} (緯度: {lat:.4f}, 経度: {lon:.4f})\n"
-            f"- **現在の天気**: {weather_data.weather_description} (気温: {weather_data.temperature:.1f}℃ / 体感: {weather_data.apparent_temperature:.1f}℃)\n"
-            f"- **湿度 / 降水量**: {weather_data.humidity}% / {weather_data.precipitation}mm\n"
-            f"- **日出 / 日没**: {weather_data.sunrise} / {weather_data.sunset}\n"
-            f"- **動的季節判定**: **{season_ja}**\n"
-            f"- **動的時間帯判定**: **{time_ja}**\n"
-            f"- **取得時刻**: {fetched_display}\n"
-            f"\n*※ 会話への反映は会話のたびに自動更新されます（最大30分間隔）。このパネルは「🔄 最新の天気に更新」または共通タブを開くと再評価します。*"
-        )
-    else:
-        return (
-            f"### 🌤️ 現在の環境ステータス (未取得)\n"
-            f"- **設定地域**: {city_name} (緯度: {lat:.4f}, 経度: {lon:.4f})\n"
-            f"- **天気情報**: まだ取得されていません（「🔄 最新の天気に更新」で取得できます）。"
-        )
-
-
 # =====================================================================
 # Googleカレンダー連携設定（共通タブ・グローバル接続設定）
 # OAuthは手動コード方式（ワーカーをブロックしない）を採用。
@@ -10016,116 +8684,12 @@ def get_weather_status_preview_html() -> str:
 _GCAL_REDIRECT_URI = "http://localhost"
 
 
-def _gcal_settings() -> dict:
-    return config_manager.load_config_file().get("google_calendar_settings", {}) or {}
-
-
 def _save_gcal_partial(updates: dict) -> None:
     """既存の google_calendar_settings へマージ保存（refresh_token 等を温存）。"""
     settings = dict(_gcal_settings())
     settings.update(updates)
     config_manager.save_config_if_changed("google_calendar_settings", settings)
     config_manager.load_config()
-
-
-def get_gcal_status_md() -> str:
-    """Googleカレンダー連携の接続ステータスを返す。"""
-    s = _gcal_settings()
-    if not s.get("client_id") or not s.get("client_secret"):
-        return "🔴 **未設定** — Client ID / Client Secret を入力して保存してください。"
-    if not s.get("refresh_token"):
-        return "🔴 **未認証** — 認証URLを生成し、コードを貼り付けて認証してください。"
-    try:
-        import google_calendar_service as gcal
-        cache = gcal.load_cache()
-        last = cache.get("last_synced_at") or "未同期"
-    except Exception:
-        last = "不明"
-    cals = s.get("selected_calendars") or []
-    state = "🟢 **有効・接続済み**" if s.get("enabled") else "⚪ **無効（同期停止中）・接続済み**"
-    return f"{state}\n- 同期対象カレンダー: {len(cals)}件\n- 最終同期: {last}"
-
-
-def _gcal_calendar_choices() -> list:
-    """認証済みアカウントのカレンダー一覧を選択肢（label, id）にして返す。"""
-    import google_calendar_service as gcal
-    svc = gcal.GoogleCalendarService()
-    out = []
-    for c in svc.list_calendars():
-        label = c.get("summary") or c.get("id")
-        if c.get("primary"):
-            label = f"{label}（メイン）"
-        out.append((label, c.get("id")))
-    return out
-
-
-def refresh_gcal_settings_ui():
-    """
-    共通カレンダー設定UIを現在の保存値から復元する（ブラウザのページリロード対策）。
-    ブラウザのリロードはPython側のUI構築を再実行しないため、build時の古い値（起動時のまま）
-    が表示され、保存済みの同期対象カレンダー等が巻き戻って見える問題を防ぐ。
-
-    【freeze対策】`.change` を持つ gcal_enabled_cb はここでは触らない（GRADIO_STARTUP_EVENT_WAR.md）。
-    他のコンポーネントは .change を持たないため値設定は安全。
-    Returns: (status_md, client_id, client_secret, calendar_select, sync_interval,
-              exclude_keywords, mask_private, reminder_sync) の gr.update。
-    """
-    s = _gcal_settings()
-    selected = list(s.get("selected_calendars") or [])
-    pf = s.get("privacy_filter_default") or {}
-    return (
-        gr.update(value=get_gcal_status_md()),
-        gr.update(value=s.get("client_id", "")),
-        gr.update(value=s.get("client_secret", "")),
-        gr.update(choices=[(c, c) for c in selected], value=selected),
-        gr.update(value=s.get("sync_interval_minutes", 30)),
-        gr.update(value=", ".join(pf.get("exclude_keywords", []))),
-        gr.update(value=bool(pf.get("mask_private_events", True))),
-        gr.update(value=bool(s.get("reminder_sync_enabled", True))),
-    )
-
-
-def load_room_calendar_settings(room_name: str):
-    """
-    ルーム切替時に、このルームのカレンダー個別設定を
-    UIへ読み込む。ネットワークには触れず、設定とキャッシュのみ参照する。
-    Returns: (inject_cb, reminder_cb, read_mode, read_calendars, write_dropdown) の gr.update タプル。
-    """
-    try:
-        import google_calendar_service as gcal
-        cfg = gcal.get_room_calendar_override(room_name) if room_name else {}
-        # 書き込み先カレンダー候補 = グローバルで同期対象に選択済みのカレンダー
-        settings = gcal._get_settings()
-        selected = settings.get("selected_calendars") or []
-        visible = cfg.get("visible_calendars")
-        if visible is None:
-            read_mode = "inherit"
-            read_value = list(selected)
-        elif visible:
-            read_mode = "custom"
-            read_value = list(visible)
-        else:
-            read_mode = "none"
-            read_value = []
-        read_choices = [(cid, cid) for cid in selected]
-        for cid in read_value:
-            if cid not in selected:
-                read_choices.append((cid, cid))
-        choices = [("（書き込み無効）", "")] + [(cid, cid) for cid in selected]
-        write_id = (cfg.get("persona_write_calendar_id") or "").strip()
-        # 選択肢に無いIDが保存されていても表示できるよう補う
-        if write_id and write_id not in selected:
-            choices.append((write_id, write_id))
-        return (
-            gr.update(value=bool(cfg.get("inject_context", False))),
-            gr.update(value=bool(cfg.get("reminder_enabled", False))),
-            gr.update(value=read_mode),
-            gr.update(choices=read_choices, value=read_value, interactive=read_mode == "custom"),
-            gr.update(choices=choices, value=write_id),
-        )
-    except Exception:
-        traceback.print_exc()
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
 
 
 def handle_save_room_calendar_read_mode(
@@ -10225,20 +8789,6 @@ def handle_gcal_exchange_code(client_id: str, client_secret: str, code: str):
         gr.Warning(f"カレンダー一覧の取得に失敗しました（後で再取得できます）: {e}")
         choices = []
     return get_gcal_status_md(), gr.update(choices=choices)
-
-
-def handle_gcal_refresh_calendars() -> gr.update:
-    """認証済みアカウントのカレンダー一覧を再取得する。"""
-    if not _gcal_settings().get("refresh_token"):
-        gr.Warning("先に認証を完了してください。")
-        return gr.update()
-    try:
-        choices = _gcal_calendar_choices()
-    except Exception as e:
-        gr.Warning(f"カレンダー一覧の取得に失敗しました: {e}")
-        return gr.update()
-    gr.Info(f"{len(choices)}件のカレンダーを取得しました。")
-    return gr.update(choices=choices)
 
 
 def handle_gcal_revoke():
@@ -10671,138 +9221,6 @@ def get_avatar_mode_for_room(room_name: str) -> gr.update:
 
 
 # ===== 表情リスト管理ハンドラ =====
-
-def refresh_expressions_ui(room_name: str) -> str:
-    """
-    表情リストをカード形式のHTMLとして生成する。
-    """
-    if not room_name:
-        return '<div style="padding:20px; text-align:center; color:var(--text-color-secondary);">ルームを選択してください。</div>'
-
-    # ルーム設定から現在のモードを取得
-    effective_settings = config_manager.get_effective_settings(room_name)
-    avatar_mode = effective_settings.get("avatar_mode", "static")
-    avatar_dir = os.path.join(constants.ROOMS_DIR, room_name, constants.AVATAR_DIR)
-
-    image_exts = [".png", ".jpg", ".jpeg", ".webp"]
-    video_exts = [".mp4", ".webm", ".gif"]
-
-    expressions_config = room_manager.get_expressions_config(room_name)
-
-    html = '<div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; margin-top: 10px;">'
-
-    # 順序の定義
-    fixed_at_top = ["idle", "thinking"]
-    standard_emotions = constants.DEFAULT_EXPRESSIONS # neutral, joy, anxious, sadness, anger
-
-    # 重複を除去しつつ全ての表情をリスト化
-    all_registered = expressions_config.get("expressions", [])
-    custom_exprs = [e for e in all_registered if e not in fixed_at_top and e not in standard_emotions]
-
-    all_to_show = fixed_at_top + standard_emotions + sorted(custom_exprs)
-
-    for expr in all_to_show:
-        # モードに応じて優先的にファイルを探す
-        file_path = None
-        if avatar_mode == "static":
-            # 静止画優先
-            for ext in image_exts:
-                p = os.path.join(avatar_dir, f"{expr}{ext}")
-                if os.path.exists(p):
-                    file_path = p
-                    break
-            if not file_path: # フォールバック
-                for ext in video_exts:
-                    p = os.path.join(avatar_dir, f"{expr}{ext}")
-                    if os.path.exists(p):
-                        file_path = p
-                        break
-        else:
-            # 動画優先
-            for ext in video_exts:
-                p = os.path.join(avatar_dir, f"{expr}{ext}")
-                if os.path.exists(p):
-                    file_path = p
-                    break
-            if not file_path: # フォールバック
-                for ext in image_exts:
-                    p = os.path.join(avatar_dir, f"{expr}{ext}")
-                    if os.path.exists(p):
-                        file_path = p
-                        break
-
-        preview_html = ""
-
-        if file_path and os.path.exists(file_path):
-            try:
-                # Base64で埋め込み（get_avatar_htmlと同様）
-                with open(file_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode("utf-8")
-
-                ext = os.path.splitext(file_path)[1].lower()
-                if ext in [".mp4", ".webm"]:
-                    mime = f"video/{ext[1:]}"
-                    preview_html = f'<video src="data:{mime};base64,{encoded}" style="width:100%; height:110px; object-fit:cover; border-radius:6px; background:#000;" muted loop autoplay playsinline></video>'
-                elif ext == ".gif":
-                    preview_html = f'<img src="data:image/gif;base64,{encoded}" style="width:100%; height:110px; object-fit:cover; border-radius:6px; background:#000;" />'
-                else:
-                    mime = "image/png" if ext == ".png" else "image/jpeg"
-                    preview_html = f'<img src="data:{mime};base64,{encoded}" style="width:100%; height:110px; object-fit:cover; border-radius:6px; background:#000;" />'
-            except Exception as e:
-                preview_html = f'<div style="width:100%; height:110px; background:#333; border-radius:6px; display:flex; align-items:center; justify-content:center; color:#f66; font-size:10px;">エラー: {str(e)[:20]}</div>'
-        else:
-            preview_html = '<div style="width:100%; height:110px; background:var(--background-fill-primary); border-radius:6px; display:flex; align-items:center; justify-content:center; color:var(--text-color-secondary); font-size:12px; border:1px dashed var(--border-color-primary);">未登録</div>'
-
-        # ラベルとスタイルの決定
-        is_fixed = expr in fixed_at_top
-        is_standard = expr in standard_emotions
-
-        jp_name = constants.EXPRESSION_NAMES_JP.get(expr, "")
-        display_label = f"{expr} ({jp_name})" if jp_name else expr
-
-        if is_fixed:
-            tag_text = "固定"
-            tag_style = "background:var(--secondary-500); color:white;"
-        elif is_standard:
-            tag_text = "感情"
-            tag_style = "background:var(--primary-500); color:white;"
-        else:
-            tag_text = "カスタム"
-            tag_style = "background:var(--neutral-500); color:white;"
-
-        html += f'''
-        <div style="background: var(--background-fill-secondary); padding: 10px; border-radius:10px; border: 1px solid var(--border-color-primary); box-shadow: var(--shadow-sm);">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                <span style="font-size: 13px; font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{display_label}</span>
-                <span style="font-size: 10px; padding: 2px 6px; border-radius: 4px; {tag_style}">{tag_text}</span>
-            </div>
-            {preview_html}
-        </div>
-        '''
-
-    html += '</div>'
-    return html
-
-def refresh_expressions_list(room_name: str) -> gr.update:
-    """[DEPRECATED] 表情リストをカードHTMLとして返すように更新"""
-    return gr.update(value=refresh_expressions_ui(room_name))
-
-
-def get_all_expression_choices(room_name: str) -> list:
-    """
-    ドロップダウン用の統合表情リストを返す。
-    idle, thinking + expressions.json + DEFAULT_EXPRESSIONS（重複除去）
-    """
-    base = ["idle", "thinking"]
-    config_expressions = room_manager.get_expressions_config(room_name).get("expressions", []) if room_name else []
-
-    result = base.copy()
-    for e in config_expressions + constants.DEFAULT_EXPRESSIONS:
-        if e not in result:
-            result.append(e)
-    return result
-
-
 
 def handle_add_expression(room_name: str, expression_name: str) -> tuple:
     """
@@ -11420,10 +9838,6 @@ def handle_open_audio_folder(room_name: str):
 
 
 
-def handle_row_selection(df: pd.DataFrame, evt: gr.SelectData) -> Optional[int]:
-    """【教訓21】DataFrameの行選択イベントを処理し、選択された行のインデックスを返す汎用ハンドラ。"""
-    return evt.index[0] if evt.index else None
-
 # --- Attachment Management Handlers ---
 
 def _get_attachments_df(room_name: str) -> pd.DataFrame:
@@ -11596,37 +10010,6 @@ def update_token_count_after_attachment_change(
     """廃止済みトークン数表示の互換ハンドラ。"""
     return _hide_token_count_display()
 
-def _reset_play_audio_on_failure():
-    """「選択した発言を再生」ボタンが失敗したときに、UIを元の状態に戻す。"""
-    return (
-        gr.update(visible=False), # audio_player
-        gr.update(value="🔊 選択した発言を再生", interactive=True), # play_audio_button
-        gr.update(interactive=True), # rerun_button
-        gr.update(choices=[], value=None, interactive=False), # tts_segment_dropdown
-        gr.update(interactive=False), # play_tts_segment_button
-        [], # tts_playlist_state
-        0, # tts_playlist_index_state
-    )
-
-def _reset_play_audio_on_failure_basic():
-    """旧式の本体UI向けの音声再生失敗時リセット。"""
-    return (
-        gr.update(visible=False),
-        gr.update(value="🔊 選択した発言を再生", interactive=True),
-        gr.update(interactive=True),
-    )
-
-def _reset_preview_on_failure():
-    """「試聴」ボタンが失敗したときに、UIを元の状態に戻す。"""
-    print("--- [DEBUG:Preview] _reset_preview_on_failure が呼び出されました！ ---")
-    import traceback
-    traceback.print_stack()
-    return (
-        gr.update(visible=False), # audio_player
-        gr.update(interactive=True), # play_audio_button
-        gr.update(value="試聴", interactive=True) # room_preview_voice_button
-    )
-
 # --- Theme Management Handlers (v2) ---
 
 
@@ -11764,56 +10147,6 @@ def handle_room_provider_change(provider_choice: str, room_name: str = ""):
 
 # --- [Internal Model Settings Handlers] ---
 
-def handle_internal_category_change(category: str, profile_name: str = None, current_model: str = None):
-    """
-    内部処理モデル（思考・要約・翻訳）のカテゴリが変更された時の処理。
-    """
-    is_openai = (category == "openai")
-
-    # カテゴリに応じた初期モデルリストを取得
-    choices = []
-    if category == "google":
-        choices = config_manager.AVAILABLE_MODELS_GLOBAL
-    elif category == "anthropic":
-        # Anthropicの最新リスト（constants.ANTHROPIC_MODELSのようなものがあれば良いが、現状はハードコードを拡充）
-        choices = ["claude-3-7-sonnet-20250219", "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022", "claude-3-opus-20240229"]
-    elif category == "local":
-        choices = ["Local GGUF"]
-    elif category == "openai":
-        # 指定されたプロファイルから取得
-        target_profile_name = profile_name or config_manager.get_active_openai_profile_name()
-        active_profile = config_manager.get_openai_setting_by_name(target_profile_name) or {}
-        choices = active_profile.get("available_models", [])
-    elif category == "openai_official":
-        choices = ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-4", "gpt-3.5-turbo", "o1-preview", "o1-mini", "o3-mini"]
-        active_profile = config_manager.get_openai_setting_by_name("OpenAI") or config_manager.get_openai_setting_by_name("OpenAI Official") or {}
-        prof_choices = active_profile.get("available_models", [])
-        for c in prof_choices:
-            if c not in choices:
-                choices.append(c)
-
-    # [2026-04-23 FIX] 現在のモデルが選択肢に含まれていれば、それを維持する
-    selected_value = current_model
-    if not selected_value or selected_value not in choices:
-        selected_value = choices[0] if choices else ""
-
-    return gr.update(visible=is_openai), gr.update(choices=choices, value=selected_value)
-
-def handle_internal_profile_change(profile_name: str, current_model: str = None):
-    """
-    内部処理モデルでOpenAIプロファイルが変更された時のモデルリスト更新。
-    """
-    settings_list = config_manager.get_openai_settings_list()
-    target_setting = next((s for s in settings_list if s["name"] == profile_name), {})
-    choices = target_setting.get("available_models", [])
-
-    # [2026-04-23 FIX] 現在のモデルが選択肢に含まれていれば、それを維持する
-    selected_value = current_model
-    if not selected_value or selected_value not in choices:
-        selected_value = choices[0] if choices else ""
-
-    return gr.update(choices=choices, value=selected_value)
-
 def handle_fetch_internal_models(category: str, profile_name: str, current_model: str = None):
     """
     内部処理設定の「取得」ボタンが押された時の処理。
@@ -11845,38 +10178,6 @@ def handle_fetch_internal_models(category: str, profile_name: str, current_model
     return gr.update()
 
 
-
-
-def handle_internal_embedding_provider_change(provider: str):
-    """
-    エンベディングプロバイダが変更されたときにモデルリストを更新する。
-    """
-    choices = []
-    default_val = ""
-
-    if provider == "google":
-        choices = [
-            ("gemini-embedding-2 (最新・推奨)", "gemini-embedding-2"),
-            ("gemini-embedding-001 (旧推奨・8月廃止予定)", "gemini-embedding-001")
-        ]
-        current = config_manager.get_internal_model_settings().get("embedding_model", "")
-        default_val = current if current in ["gemini-embedding-2", "gemini-embedding-001"] else "gemini-embedding-2"
-    elif provider == "openai":
-        choices = [
-            ("text-embedding-3-small (安価・高速)", "text-embedding-3-small"),
-            ("text-embedding-3-large (高精度)", "text-embedding-3-large"),
-            ("text-embedding-ada-002 (旧式)", "text-embedding-ada-002")
-        ]
-        default_val = "text-embedding-3-small"
-    elif provider == "local":
-        choices = [
-            ("multilingual-e5-large (推奨)", "intfloat/multilingual-e5-large"),
-            ("multilingual-e5-base", "intfloat/multilingual-e5-base"),
-            ("multilingual-e5-small", "intfloat/multilingual-e5-small")
-        ]
-        default_val = "intfloat/multilingual-e5-large"
-
-    return gr.update(choices=choices, value=default_val)
 
 
 def _is_redundant_log_update(last_log_content: str, new_content: str) -> bool:
@@ -11913,40 +10214,6 @@ def _is_redundant_log_update(last_log_content: str, new_content: str) -> bool:
         return True
 
     return False
-
-def handle_save_openai_config(profile_name: str, base_url: str, api_key: str, default_model: str):
-    """
-    OpenAI互換設定の保存ボタンが押された時の処理。
-    """
-    if not profile_name:
-        gr.Warning("プロファイルが選択されていません。")
-        return
-
-    settings_list = config_manager.get_openai_settings_list()
-
-    # 既存の設定を更新、なければ新規作成（今回は既存更新が主）
-    target_index = -1
-    for i, s in enumerate(settings_list):
-        if s["name"] == profile_name:
-            target_index = i
-            break
-
-    new_setting = {
-        "name": profile_name,
-        "base_url": base_url.strip(),
-        "api_key": api_key.strip(),
-        "default_model": default_model.strip(),
-        # available_modelsは既存を維持するか、簡易的にリスト化
-        "available_models": [default_model.strip()]
-    }
-
-    if target_index >= 0:
-        settings_list[target_index].update(new_setting)
-    else:
-        settings_list.append(new_setting)
-
-    config_manager.save_openai_settings_list(settings_list)
-    gr.Info(f"プロファイル「{profile_name}」の設定を保存しました。")
 
 # --- [Multi-Provider UI Handlers] ---
 
@@ -12037,36 +10304,6 @@ def handle_test_claude_subscription_connection(oauth_token: str, default_model: 
         return "\n\n".join(details)
     except Exception as e:
         return f"❌ 接続失敗: {type(e).__name__}: {e}"
-
-
-def _claude_subscription_model_choices(models: list[dict]) -> list[tuple[str, str]]:
-    choices: list[tuple[str, str]] = []
-    for model in models:
-        value = str(model.get("value") or "").strip()
-        if not value:
-            continue
-        display_name = str(model.get("displayName") or value).strip()
-        choices.append((f"{display_name} ({value})", value))
-    return choices
-
-
-def _claude_subscription_model_descriptions(models: list[dict], *, fallback: bool, auth_source: str | None = None) -> str:
-    lines = []
-    if fallback:
-        lines.append("⚠️ モデル一覧を取得できなかったため、既定リストを表示しています。")
-    else:
-        lines.append(f"✅ Claudeサブスクリプションのモデル一覧を取得しました（auth.source: `{auth_source or 'unknown'}`）。")
-    for model in models[:8]:
-        value = str(model.get("value") or "").strip()
-        display_name = str(model.get("displayName") or value).strip()
-        description = str(model.get("description") or "").strip()
-        if description:
-            lines.append(f"- `{value}`: {display_name} - {description}")
-        else:
-            lines.append(f"- `{value}`: {display_name}")
-    if len(models) > 8:
-        lines.append(f"- ...ほか {len(models) - 8} 件")
-    return "\n".join(lines)
 
 
 def handle_fetch_claude_subscription_models(oauth_token: str, current_model: str = None):
@@ -13467,35 +11704,6 @@ def handle_export_outing_from_preview(preview_text: str, room_name: str):
 
 # ===== 専用タブ用ハンドラ =====
 
-def _build_outing_mode_updates(mode: str):
-    """お出かけ画面内の各モードを、タブを増やさず切り替える。"""
-    selected = mode if mode in {"lite_setup", "lite_independent", "export", "import"} else "lite_setup"
-    lite_selected = selected in {"lite_setup", "lite_independent"}
-    setup_visible = selected == "lite_setup"
-    daily_visible = selected == "lite_independent"
-    export_visible = selected == "export"
-    import_visible = selected == "import"
-    return (
-        gr.update(visible=setup_visible),
-        gr.update(visible=daily_visible),
-        gr.update(visible=export_visible),
-        gr.update(visible=import_visible),
-        gr.update(variant="primary" if lite_selected else "secondary"),
-        gr.update(variant="primary" if export_visible else "secondary"),
-        gr.update(variant="primary" if import_visible else "secondary"),
-    )
-
-
-def handle_outing_show_lite():
-    """Nexus Ark Liteのモード選択・接続設定を表示する。"""
-    return _build_outing_mode_updates("lite_setup")
-
-
-def handle_outing_show_lite_independent():
-    """Lite独立モードの準備・日常操作を表示する。"""
-    return _build_outing_mode_updates("lite_independent")
-
-
 def _lite_has_daily_setup(room_name=""):
     settings = lite_travel.get_settings()
     presence = lite_travel.presence_status(room_name) if room_name else None
@@ -13553,50 +11761,6 @@ def build_lite_outing_preferences(room_name, room_choices):
         "recent_message_limit": bounded_integer("recent_message_limit", 40, 40),
         "restored": bool(raw),
     }
-
-
-def build_lite_outing_focus(room_name, room_choices):
-    """本体のチャット選択と独立に、帰宅対象を明示して選べるようにする。"""
-    choices, active = [], []
-    for item in room_choices:
-        label, key = item if isinstance(item, (tuple, list)) else (item, item)
-        status = str((lite_travel.presence_status(key) or {}).get("status") or "")
-        if status in {"armed", "active", "returning"}:
-            active.append(key)
-        choices.append((label, key))
-    valid = [key for _, key in choices]
-    selected = room_name if room_name in active else (
-        active[0] if active else room_name if room_name in valid else valid[0] if valid else None
-    )
-    return choices, selected
-
-
-def handle_lite_start_choice(mode: str):
-    """Liteの入口で選んだ使い方だけを開き、もう一方を閉じる。"""
-    independent = str(mode or "") == "independent"
-    return (
-        gr.update(open=not independent),
-        gr.update(open=independent),
-        gr.update(open=independent, visible=independent),
-    )
-
-
-def handle_lite_start_connected():
-    return handle_lite_start_choice("connected")
-
-
-def handle_lite_start_independent():
-    return handle_lite_start_choice("independent")
-
-
-def handle_outing_show_export():
-    """外部AIへの持ち出し画面を表示する。"""
-    return _build_outing_mode_updates("export")
-
-
-def handle_outing_show_import():
-    """外部AIからの帰宅画面を表示する。"""
-    return _build_outing_mode_updates("import")
 
 
 def handle_outing_load_all_sections(
@@ -13696,43 +11860,6 @@ def handle_outing_load_all_sections(
         char_str = "文字数: エラー"
         return empty, char_str, empty, char_str, empty, char_str, empty, char_str, empty, char_str, empty, "📝 合計文字数: エラー"
 
-def handle_outing_update_preview(
-    sys_text, sys_enabled,
-    perm_text, perm_enabled,
-    diary_text, diary_enabled,
-    ep_text, ep_enabled,
-    logs_text, logs_enabled,
-    wrap_logs_with_tags=True
-):
-    """
-    各セクションの内容と有効フラグに基づいて、エクスポート用の結合テキストを生成する。
-    """
-    sections = []
-
-    if sys_enabled and sys_text and sys_text.strip():
-        sections.append(f"## システムプロンプト\n\n{sys_text.strip()}")
-
-    if perm_enabled and perm_text and perm_text.strip():
-        sections.append(f"## コアメモリ（永続記憶）\n\n{perm_text.strip()}")
-
-    if diary_enabled and diary_text and diary_text.strip():
-        sections.append(f"## コアメモリ（日記要約）\n\n{diary_text.strip()}")
-
-    if ep_enabled and ep_text and ep_text.strip():
-        sections.append(f"## エピソード記憶\n\n{ep_text.strip()}")
-
-    if logs_enabled and logs_text and logs_text.strip():
-        log_content = logs_text.strip()
-        if wrap_logs_with_tags:
-            log_content = f"<nexus_ark_past_logs>\n{log_content}\n</nexus_ark_past_logs>"
-        sections.append(f"## 直近の会話ログ\n\n{log_content}")
-
-    if not sections:
-        return ""
-
-    combined = "\n\n---\n\n".join(sections)
-    return combined
-
 def handle_outing_export_from_preview(preview_text: str, room_name: str):
     """
     プレビューエリアの内容をファイルにエクスポートする。
@@ -13822,25 +11949,6 @@ def handle_outing_compress_section(text: str, section_name: str, room_name: str)
         return text, f"文字数: {len(text):,}"
 
 
-def _strip_past_logs(text: str) -> str:
-    """
-    <nexus_ark_past_logs>...</nexus_ark_past_logs> タグで囲まれた部分を除去する。
-    「## 直近の会話ログ」見出しがその直前にある場合は、それも含めて除去する。
-    """
-    if not text:
-        return ""
-
-    # 1. 見出し + タグのパターン（改行や空白の揺らぎを許容）
-    # ※ re.DOTALL により改行を含めてマッチング。見出しとタグの間の任意の空白・改行に対応。
-    header_with_tag = re.compile(r'#+\s*直近の会話ログ\s*[\r\n\s]*<nexus_ark_past_logs>.*?</nexus_ark_past_logs>', re.DOTALL)
-    text = header_with_tag.sub('', text)
-
-    # 2. 見出しがない単独タグのパターン
-    tag_only = re.compile(r'<nexus_ark_past_logs>.*?</nexus_ark_past_logs>', re.DOTALL)
-    text = tag_only.sub('', text)
-
-    return text.strip()
-
 def handle_outing_export_sections(
     room_name: str,
     system_prompt: str, sys_enabled: bool,
@@ -13904,31 +12012,6 @@ def handle_outing_export_sections(
         gr.Error(f"エクスポートエラー: {e}")
         traceback.print_exc()
         return gr.update(visible=False)
-
-def handle_outing_update_total_chars(
-    sys_text: str, sys_enabled: bool,
-    perm_text: str, perm_enabled: bool,
-    diary_text: str, diary_enabled: bool,
-    ep_text: str, ep_enabled: bool,
-    logs_text: str, logs_enabled: bool
-):
-    """
-    有効なセクションの合計文字数を計算して返す
-    """
-    total = 0
-    if sys_enabled:
-        total += len(sys_text) if sys_text else 0
-    if perm_enabled:
-        total += len(perm_text) if perm_text else 0
-    if diary_enabled:
-        total += len(diary_text) if diary_text else 0
-    if ep_enabled:
-        total += len(ep_text) if ep_text else 0
-    if logs_enabled:
-        total += len(logs_text) if logs_text else 0
-
-    return f"📝 合計文字数: **{total:,}** 文字"
-
 
 def handle_outing_reload_episodic(room_name: str, episode_days: int):
     """
@@ -14012,69 +12095,6 @@ def handle_outing_reload_core_memory(room_name: str):
     diary_chars = len(diary)
 
     return permanent, f"文字数: **{perm_chars:,}**", diary, f"文字数: **{diary_chars:,}**"
-
-
-def handle_outing_import_preview(file_obj, source_name, user_header, agent_header, include_marker):
-    """
-    帰宅インポート ステップ1: ファイルを読み込み、パースして内部保存形式(## ROLE)でプレビューを生成する
-    """
-    if file_obj is None:
-        return gr.update(), gr.update(visible=False), "ステータス: ⚠️ ファイルが選択されていません"
-
-    if not source_name:
-        source_name = "外出先"
-
-    try:
-        # UTF-8で読み込みを試みる
-        try:
-            with open(file_obj.name, "r", encoding="utf-8") as f:
-                content = f.read()
-        except UnicodeDecodeError:
-            with open(file_obj.name, "r", encoding="cp932") as f:
-                content = f.read()
-
-        # 過去ログタグを除去（重複防止ロジック）
-        content = _strip_past_logs(content)
-
-        # 正規表現で分割
-        user_h = re.escape(user_header)
-        agent_h = re.escape(agent_header)
-        pattern = re.compile(f"(^{user_h}|^{agent_h})", re.MULTILINE)
-
-        parts = pattern.split(content)
-        if len(parts) <= 1:
-            return gr.update(), gr.update(visible=False), "ステータス: ⚠️ ヘッダーが見つかりませんでした。設定を確認してください。"
-
-        preview_entries = []
-        for i in range(1, len(parts), 2):
-            header = parts[i]
-            text = parts[i+1].strip()
-            if not text: continue
-
-            # 保存用形式に変換してプレビュー表示
-            if header == user_header:
-                internal_header = "## USER:user"
-            else:
-                internal_header = f"## AGENT:外出先({source_name})"
-
-            preview_entries.append(f"{internal_header}\n{text}")
-
-        if not preview_entries:
-            return gr.update(), gr.update(visible=False), "ステータス: ⚠️ メッセージが見つかりませんでした"
-
-        preview_text = "\n\n".join(preview_entries)
-
-        # マーカーありの場合はプレビューの前後に追加
-        if include_marker:
-            marker_start = f"## SYSTEM:外出\n\n--- {source_name} での会話開始 ---"
-            marker_end = f"## SYSTEM:外出\n\n--- {source_name} での会話終了 ---"
-            preview_text = f"{marker_start}\n\n{preview_text}\n\n{marker_end}"
-
-        return gr.update(value=preview_text, visible=True), gr.update(visible=True), "ステータス: 📝 内容を確認・編集してください"
-
-    except Exception as e:
-        print(f"Import Preview Error: {e}")
-        return gr.update(), gr.update(visible=False), f"ステータス: ❌ エラー: {str(e)}"
 
 
 def handle_outing_import_finalize(
@@ -14249,324 +12269,6 @@ LITE_CLOUD_NEW_SETUP_RELEASE_ENABLED = LITE_CLOUD_NEW_SETUP_RELEASE_CHANNEL in (
     version_manager.LITE_CLOUD_RELEASE_CHANNEL_STAGE2_CANARY,
     version_manager.LITE_CLOUD_RELEASE_CHANNEL_LIMITED_BETA,
 )
-
-
-def build_lite_cloud_setup_release_gate_notice() -> str:
-    """新規作成gateの状態と外部変更境界を一般向けに表示する。"""
-
-    if not LITE_CLOUD_NEW_SETUP_RELEASE_ENABLED:
-        return (
-            "⚠️ **最終安全確認前**：作成計画と公開URLは確認できますが、"
-            "実CloudflareでのE2E確認と開放承認が完了するまで実行ボタンは無効です。"
-        )
-    if (
-        LITE_CLOUD_NEW_SETUP_RELEASE_CHANNEL
-        == version_manager.LITE_CLOUD_RELEASE_CHANNEL_LIMITED_BETA
-    ):
-        return (
-            "🧪 **Lite用クラウド限定ベータ**  \n"
-            "Windows版で先行提供中です。CloudflareとAIサービスはご自身のアカウントを使います。"
-            "契約や利用量によって料金が発生する場合があります。"
-            "作成したLite用クラウドと保存データは、ほかの利用者とは共有されません。"
-        )
-    return (
-        "⚠️ **Stage 2外部変更検証版です**：表示された資源・料金・保持を確認した後だけ非公開の準備を行い、"
-        "公開は別の最終確認後に実行します。チェック前はCloudflareを変更しません。"
-    )
-
-
-def build_lite_cloud_setup_prepare_consent_label() -> str:
-    """配布区分に対応する第1確認の同意文を返す。"""
-
-    if (
-        LITE_CLOUD_NEW_SETUP_RELEASE_CHANNEL
-        == version_manager.LITE_CLOUD_RELEASE_CHANNEL_LIMITED_BETA
-    ):
-        return (
-            "限定ベータの利用条件と、表示された資源・料金の可能性・中断時の保持を確認し、"
-            "自分のCloudflareアカウントで非公開の準備を行うことに同意します"
-        )
-    return (
-        "表示された資源・料金の可能性・中断時の保持を確認し、"
-        "非公開の準備を行うことに同意します"
-    )
-
-
-def _lite_cloud_setup_updates(
-    state,
-    summary,
-    details,
-    *,
-    check=False,
-    check_label="Cloudflareの接続・アカウントを確認",
-    accounts=None,
-    confirm=False,
-    new=False,
-    import_existing=False,
-    plan=False,
-    plan_summary="",
-    worker_url="",
-    prepare_confirm=False,
-    prepare=False,
-    prepare_label="確認した計画で準備を開始",
-    publish=False,
-    publish_summary="",
-    publish_confirm=False,
-    publish_action=False,
-    publish_label="Lite用クラウドを公開して接続を確認",
-    manual_account=False,
-):
-    choices = []
-    for item in accounts or []:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        account_id = str(item.get("id") or "")
-        choices.append(
-            (
-                f"{item.get('name') or '名称なし'}（…{account_id[-4:]}）",
-                account_id,
-            )
-        )
-    value = choices[0][1] if len(choices) == 1 else None
-    result = (
-        state,
-        summary,
-        details,
-        gr.update(
-            value=check_label,
-            visible=True,
-            interactive=check,
-            variant="primary" if check else "secondary",
-        ),
-        # DropdownとButton自体は親Group内で常に描画可能にする。Gradio 6実機で
-        # hidden子部品のvisible更新だけが反映されない場合があるため、表示境界は
-        # 末尾のaccount Group一つへ集約する。
-        gr.update(choices=choices, value=value, visible=True, interactive=bool(choices)),
-        gr.update(visible=True, interactive=confirm, variant="primary" if confirm else "secondary"),
-        gr.update(visible=True, interactive=new, variant="primary" if new else "secondary"),
-        gr.update(
-            visible=True,
-            interactive=import_existing,
-            variant="primary" if import_existing else "secondary",
-        ),
-        gr.update(visible=plan),
-        gr.update(value=plan_summary),
-        gr.update(value=worker_url, visible=True, interactive=plan),
-        gr.update(value=False, visible=True, interactive=prepare_confirm),
-        gr.update(
-            value=prepare_label,
-            visible=True,
-            interactive=False,
-            variant="secondary",
-        ),
-        gr.update(visible=publish),
-        gr.update(value=publish_summary),
-        gr.update(value=False, visible=True, interactive=publish_confirm),
-        gr.update(
-            value=publish_label,
-            visible=True,
-            interactive=False,
-            variant="secondary",
-        ),
-        gr.update(visible=manual_account),
-        gr.update(visible=bool(choices) and confirm),
-        gr.update(visible=new or import_existing),
-        gr.update(visible=check),
-    )
-    assert len(result) == _LITE_CLOUD_SETUP_OUTPUT_COUNT
-    return result
-
-
-def _lite_cloud_setup_worker_url_recovery_state(state):
-    return str((state or {}).get("state") or "") == "worker_url_recovery_required"
-
-
-def _lite_cloud_setup_worker_url_recovery_updates(state):
-    """公開済みURLの不一致を保持し、自動の再準備・再公開を止める。"""
-    preserved = dict(state or {})
-    return _lite_cloud_setup_updates(
-        preserved,
-        "公開されたWorker URLを確認できない操作があります。",
-        "Cloudflare Dashboardで公開先を確認してください。確認が終わるまで、同じ操作IDで準備や再公開を自動で繰り返しません。",
-        check=False,
-        plan=False,
-        worker_url=str(preserved.get("worker_url") or ""),
-        publish=False,
-    )
-
-
-def build_lite_cloud_setup_initial_view(settings=None):
-    """外部照会なしで初回セットアップの初期表示を作る。"""
-
-    local = settings if isinstance(settings, dict) else lite_travel.get_settings()
-    resumed_raw = lite_cloud_setup.resume_latest_setup_operation()
-    resumed = (
-        lite_cloud_setup.sanitize_setup_operation(resumed_raw)
-        if isinstance(resumed_raw, dict) and resumed_raw.get("operation_id")
-        else resumed_raw
-    )
-    incomplete_operation = resumed and resumed.get("state") not in {
-        "verified",
-        "connected",
-        "provider_ready",
-        "paired",
-        "standby_ready",
-    }
-    connected = all(
-        str(local.get(key) or "").strip()
-        for key in ("worker_url", "owner_token", "bundle_signing_key")
-    )
-    if connected and not incomplete_operation:
-        return _lite_cloud_setup_updates(
-            {"state": "connected", "external_changes_enabled": False},
-            "✅ Lite用クラウドは本体へ接続済みです。初回準備をやり直す必要はありません。",
-            "接続情報の変更や4状態の診断は、この下の既存メニューを使ってください。",
-        )
-    state = resumed or {"state": "not_started", "external_changes_enabled": False}
-    if resumed:
-        resumed_state = str(resumed.get("state") or "")
-        if resumed_state == "mode_selected":
-            account = resumed.get("account") or {}
-            account_id = str(account.get("id") or "")
-            account_name = html.escape(str(account.get("name") or "名称なし"))
-            diagnostic = {
-                "state": "mode_selected",
-                "classification": "unset",
-                "failure_code": None,
-                "account": account,
-                "resource_name": lite_cloud_setup.DEFAULT_RESOURCE_NAME,
-                "resources": {"d1": None, "kv": None, "worker": None},
-                "external_changes_enabled": False,
-            }
-            state = {
-                **resumed,
-                "diagnostic": diagnostic,
-                "external_changes_enabled": False,
-            }
-            return _lite_cloud_setup_updates(
-                state,
-                f"アカウント {account_name}（`…{html.escape(account_id[-4:])}`）には、"
-                "まだLite用クラウドがありません。",
-                "前回確認した空の資源状態から、作成計画の確認を再開できます。"
-                "確認するだけではCloudflareを変更しません。",
-                new=True,
-            )
-        if resumed_state == "worker_url_recovery_required":
-            return _lite_cloud_setup_worker_url_recovery_updates(resumed)
-        prepare_states = {
-            "resource_plan_ready",
-            "resources_creating",
-            "partial_resources",
-            "resources_ready",
-            "local_config_ready",
-            "bootstrap_secrets_ready",
-            "migrated",
-            "version_ready",
-        }
-        if resumed_state in prepare_states:
-            try:
-                resumed = lite_cloud_setup.restore_uncreated_worker_plan_name(resumed)
-                state = resumed
-            except lite_cloud_setup.LiteCloudSetupError as exc:
-                return _lite_cloud_setup_updates(
-                    resumed,
-                    "保存済みのWorker計画名を確認できないため、安全のため停止しました。",
-                    f"failure code: `{html.escape(exc.failure_code)}`。Cloudflareは変更しません。",
-                    plan=True,
-                    plan_summary="前回の計画と現在の操作記録が一致するか確認してください。",
-                    worker_url=str(resumed.get("worker_url") or ""),
-                    prepare_confirm=True,
-                    prepare=True,
-                )
-            worker = resumed.get("worker") or {}
-            plan_summary = (
-                "**前回の準備を再開します**  \n"
-                f"- Lite用クラウド: `{html.escape(str(worker.get('name') or ''))}`  \n"
-                f"- 公開URL: `{html.escape(str(resumed.get('worker_url') or ''))}`  \n"
-                "同じ操作IDと確認済み計画を使い、完了済みの工程を照合して続けます。"
-            )
-            return _lite_cloud_setup_updates(
-                state,
-                "前回の初回セットアップ記録があります。準備の続きから再開できます。",
-                "内容を確認し、準備の確認欄へチェックしてください。外部操作は自動で始まりません。",
-                plan=True,
-                plan_summary=plan_summary,
-                worker_url=str(resumed.get("worker_url") or ""),
-                prepare_confirm=True,
-                prepare=True,
-            )
-        if resumed_state == "version_reconciliation_required":
-            return _lite_cloud_setup_updates(
-                state,
-                "未公開versionの作成結果を確認できない操作があります。",
-                "同じversionを再送せず、Cloudflare上の結果だけを照合します。明示確認後に進んでください。",
-                plan=True,
-                plan_summary="**version照合待ち**：再uploadやキー再生成は行いません。",
-                worker_url=str(resumed.get("worker_url") or ""),
-                prepare_confirm=True,
-                prepare=True,
-                prepare_label="未公開versionの結果だけを照合",
-            )
-        if resumed_state == "publish_confirmation_required":
-            try:
-                confirmation = lite_cloud_setup.build_initial_publish_confirmation(resumed)
-                version_id = str(confirmation.get("version_id") or resumed.get("version_id") or "")
-            except lite_cloud_setup.LiteCloudSetupError:
-                version_id = str(resumed.get("version_id") or "")
-            publish_summary = (
-                "**公開前の最終確認を再開します**  \n"
-                f"- 公開URL: `{html.escape(str(resumed.get('worker_url') or ''))}`  \n"
-                f"- 公開する版: `{html.escape(version_id)}`  \n"
-                "まだ公開操作は始まりません。"
-            )
-            return _lite_cloud_setup_updates(
-                state,
-                "未公開の準備済みversionがあります。公開前の最終確認から再開できます。",
-                "公開URLと版を確認し、公開してよい場合だけ最終確認へチェックしてください。",
-                publish=True,
-                publish_summary=publish_summary,
-                publish_confirm=True,
-                publish_action=True,
-            )
-        if resumed_state in {"deployed", "publish_reconciliation_required", "postflight_failed"}:
-            return _lite_cloud_setup_updates(
-                state,
-                "公開後の完了状態を照合し、続きから再開できます。",
-                "deploymentを再送せず、公開状態と接続状態だけを照合します。明示確認後に進んでください。",
-                publish=True,
-                publish_summary="**公開結果の照合待ち**：再公開や自動rollbackは行いません。",
-                publish_confirm=True,
-                publish_action=True,
-                publish_label="公開済みの結果だけを照合",
-            )
-        summary = "前回の操作は追加確認が必要な状態です。自動で再実行せず、確認して続きから再開します。"
-        return _lite_cloud_setup_updates(
-            state,
-            summary,
-            "「前回の続きから確認」を押してください。残った資源を自動削除したり、公開を繰り返したりしません。",
-            check=True,
-            check_label="前回の続きから確認",
-        )
-    else:
-        summary = (
-            "ここからLite用クラウドを新しく準備するか、すでにあるものをこのPCへ接続できます。"
-            "画面の案内に沿って、一つずつ確認してください。"
-        )
-    return _lite_cloud_setup_updates(
-        state,
-        summary,
-        "初期表示ではCloudflareへ接続しません。ログイン後、または「Cloudflareの接続・アカウントを確認」を押した時に状態を読み取ります。",
-        check=True,
-    )
-
-
-def _lite_cloud_setup_diagnostic_failure_state(previous_state, exc):
-    state = dict(previous_state or {})
-    if not state.get("state"):
-        state["state"] = "cancelled"
-    state["failure_code"] = str(getattr(exc, "failure_code", "setup_failed") or "setup_failed")
-    state["external_changes_enabled"] = False
-    return state
 
 
 def _persist_lite_cloud_setup_diagnostic(diagnostic, previous_state=None):
@@ -14938,49 +12640,6 @@ def handle_lite_cloud_setup_select_import(previous_state):
     return handle_lite_cloud_setup_select_mode(previous_state, "import")
 
 
-def handle_lite_cloud_setup_confirmation_toggle(confirmed):
-    """確認チェックに応じて、破壊的な次ボタンだけを有効化する。"""
-
-    enabled = bool(confirmed) and LITE_CLOUD_NEW_SETUP_RELEASE_ENABLED
-    return gr.update(interactive=enabled, variant="primary" if enabled else "secondary")
-
-
-def _lite_cloud_setup_confirmation_fields(operation):
-    return {
-        "confirmed_operation_id": str(operation.get("operation_id") or ""),
-        "confirmed_resource_plan_digest": str(operation.get("resource_plan_digest") or ""),
-        "confirmed_account_id": str((operation.get("account") or {}).get("id") or ""),
-    }
-
-
-def _lite_cloud_setup_normalize_public_url(value, worker_name):
-    """Cloudflareの公開名、または完全URLを確認済みWorker URLへ正規化する。"""
-
-    entered = str(value or "").strip()
-    if not entered:
-        raise lite_cloud_setup.LiteCloudSetupError(
-            "Cloudflareで登録した公開名を入力してください。",
-            failure_code="workers_dev_subdomain_required",
-        )
-    if "://" in entered:
-        return entered.rstrip("/")
-    public_name = entered.lower()
-    if public_name.endswith(".workers.dev"):
-        public_name = public_name.removesuffix(".workers.dev")
-    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", public_name):
-        raise lite_cloud_setup.LiteCloudSetupError(
-            "CloudflareのSubdomain（例: my-subdomain.workers.dev）を入力してください。",
-            failure_code="workers_dev_subdomain_invalid",
-        )
-    worker = str(worker_name or "").strip()
-    if not worker:
-        raise lite_cloud_setup.LiteCloudSetupError(
-            "Lite用クラウドの名前を確認できません。計画を作り直してください。",
-            failure_code="worker_url_confirmation_mismatch",
-        )
-    return f"https://{worker}.{public_name}.workers.dev"
-
-
 def _lite_cloud_setup_persist_connection(wrangler_config_path=""):
     """未公開中はURLを有効化せず、接続キーと生成済み設定パスだけを差分保存する。"""
 
@@ -15001,84 +12660,6 @@ def _lite_cloud_setup_persist_connection(wrangler_config_path=""):
 
 
 _LITE_CLOUD_SETUP_DEFAULT_WRANGLER_CONFIG_PATH = "cloud/lite-relay/wrangler.phase2.jsonc"
-
-
-def _lite_cloud_setup_normalize_connection_url(value):
-    """接続先比較用に、秘密値を含まないWorker URLだけを正規化する。"""
-
-    candidate = str(value or "").strip()
-    parsed = urlsplit(candidate)
-    if (
-        parsed.scheme != "https"
-        or not parsed.netloc
-        or parsed.username
-        or parsed.password
-        or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
-    ):
-        return ""
-    return candidate.rstrip("/")
-
-
-def _lite_cloud_setup_normalize_config_path(value):
-    """初回準備の実運用設定パスを比較用に正規化する。"""
-
-    candidate = str(value or "").strip().replace("\\", "/")
-    relative = Path(candidate)
-    if (
-        not candidate.startswith("cloud/lite-relay/")
-        or relative.is_absolute()
-        or ".." in relative.parts
-        or relative.suffix not in {".json", ".jsonc"}
-        or ".example." in relative.name
-    ):
-        return ""
-    return candidate
-
-
-def _lite_cloud_setup_connection_conflicts_with_operation(settings, operation):
-    """既存の別接続や手動設定を、古いoperationで上書きしないためのguard。"""
-
-    current = settings if isinstance(settings, dict) else {}
-    current_url_raw = str(current.get("worker_url") or "").strip()
-    current_path_raw = str(current.get("wrangler_config_path") or "").strip()
-    operation_url = _lite_cloud_setup_normalize_connection_url(operation.get("worker_url"))
-    operation_path = _lite_cloud_setup_normalize_config_path(operation.get("config_path"))
-    current_url = _lite_cloud_setup_normalize_connection_url(current_url_raw)
-    current_path = _lite_cloud_setup_normalize_config_path(current_path_raw)
-
-    if current_url_raw and current_url != operation_url:
-        return True
-    if current_path_raw and current_path != _LITE_CLOUD_SETUP_DEFAULT_WRANGLER_CONFIG_PATH:
-        if current_path != operation_path:
-            return True
-    return False
-
-
-def _lite_cloud_setup_ui_connection_conflicts(current_values, saved_values):
-    """未保存の手動入力を、成功した初回準備のUI同期で巻き戻さない。"""
-
-    current_url, current_owner, current_signing, current_path = current_values
-    saved_url, saved_owner, saved_signing, saved_path = saved_values
-    current_url_raw = str(current_url or "").strip()
-    current_path_raw = str(current_path or "").strip().replace("\\", "/")
-    normalized_current_url = _lite_cloud_setup_normalize_connection_url(current_url_raw)
-    normalized_current_path = _lite_cloud_setup_normalize_config_path(current_path_raw)
-    if current_url_raw and normalized_current_url != saved_url:
-        return True
-    if str(current_owner or "").strip() and str(current_owner).strip() != saved_owner:
-        return True
-    if str(current_signing or "").strip() and str(current_signing).strip() != saved_signing:
-        return True
-    if current_path_raw and normalized_current_path != _LITE_CLOUD_SETUP_DEFAULT_WRANGLER_CONFIG_PATH:
-        if normalized_current_path != saved_path:
-            return True
-    return False
-
-
-def _lite_cloud_setup_preserve_connection_fields():
-    return (gr.update(), gr.update(), gr.update(), gr.update())
 
 
 def _lite_cloud_setup_bootstrap_secrets(operation):
@@ -15106,48 +12687,6 @@ def _lite_cloud_setup_bootstrap_secrets(operation):
         generated["OWNER_AUTH_TOKEN"] = owner
         generated["BUNDLE_SIGNING_KEY"] = signing
     return generated
-
-
-def _lite_cloud_setup_failure_updates(exc, previous_state):
-    resumed = {}
-    operation_id = str((previous_state or {}).get("operation_id") or "").strip()
-    if operation_id:
-        try:
-            resumed = lite_cloud_setup.load_setup_operation(operation_id)
-        except lite_cloud_setup.LiteCloudSetupError:
-            resumed = {}
-    if not resumed:
-        resumed = lite_cloud_setup.resume_latest_setup_operation() or dict(previous_state or {})
-    failure_code = str(getattr(exc, "failure_code", "setup_failed") or "setup_failed")
-    resumed["failure_code"] = failure_code
-    worker_url = str(resumed.get("worker_url") or "")
-    if _lite_cloud_setup_worker_url_recovery_state(resumed):
-        return _lite_cloud_setup_worker_url_recovery_updates(resumed)
-    if resumed.get("state") in {"deployed", "publish_reconciliation_required", "postflight_failed"}:
-        return _lite_cloud_setup_updates(
-            resumed,
-            f"公開結果を確認できませんでした。記録を保持し、再公開せずに照合を再開できます。 {html.escape(str(exc))}",
-            f"failure code: `{html.escape(failure_code)}`。deploymentは自動で繰り返しません。",
-            check=True,
-            check_label="前回の続きから確認",
-            publish=True,
-            publish_summary="公開済みの結果だけを再照合してください。",
-            publish_confirm=True,
-            publish_action=True,
-            publish_label="公開済みの結果だけを照合",
-        )
-    return _lite_cloud_setup_updates(
-        resumed,
-        f"準備を完了できませんでした。記録は残っているため、同じ操作から再開できます。 {html.escape(str(exc))}",
-        f"failure code: `{html.escape(failure_code)}`。外部操作は自動で繰り返しません。",
-        check=True,
-        check_label="前回の続きから確認",
-        plan=True,
-        plan_summary="前回の操作記録を確認し、原因を解消してから続けてください。",
-        worker_url=worker_url,
-        prepare_confirm=True,
-        prepare=True,
-    )
 
 
 def handle_lite_cloud_setup_prepare(
@@ -15304,51 +12843,6 @@ def handle_lite_cloud_setup_prepare(
         publish_summary=publish_summary,
         publish_confirm=True,
         publish_action=True,
-    )
-
-
-def _lite_cloud_setup_needs_initial_schedule_resume(operation) -> bool:
-    """公開済みversionに初回Cron登録の完了記録がないか判定する。
-
-    ``completed_steps`` がない旧記録は従来の照合経路へ渡し、記録を推測して
-    Cron登録を始めない。初回versionの公開完了まで確認できる記録だけを対象に、
-    UIで明示的な登録再開確認を要求する。
-    """
-    if not isinstance(operation, dict):
-        return False
-    steps = operation.get("completed_steps")
-    if not isinstance(steps, list):
-        return False
-    return (
-        "initial_version_deployed" in steps
-        and "initial_schedules_deployed" not in steps
-    )
-
-
-def _lite_cloud_setup_initial_schedule_resume_updates(operation):
-    """定期処理の登録再開前に、読み取り照合と外部変更の境界を表示する。"""
-    prompted = dict(operation or {})
-    prompted["initial_schedules_resume_confirmation_required"] = True
-    prompted["external_changes_enabled"] = False
-    worker_name = str((prompted.get("worker") or {}).get("name") or "")
-    version_id = str(prompted.get("version_id") or "")
-    return _lite_cloud_setup_updates(
-        prompted,
-        "Lite用クラウドは公開済みです。送信の期限切れ回収などに必要な定期処理の登録が未確認です。",
-        "読み取り確認だけでは定期処理を登録しません。登録を再開すると、公開済みのLite用クラウドへ"
-        "不足している定期処理だけを追加する可能性があります。内容を確認し、"
-        "登録を再開してよい場合だけ、確認欄にもう一度チェックを入れて同じボタンを押してください。",
-        publish=True,
-        publish_summary=(
-            "**定期処理の登録再開待ち**  \n"
-            f"- 確認対象Worker: `{html.escape(worker_name)}`  \n"
-            f"- 公開済みの版: `{html.escape(version_id)}`  \n"
-            "- 登録する定期処理: 期限切れ送信の回収（5分ごと）・保持期限の確認（毎日）  \n"
-            "新しい版の公開は行いません。読み取り確認で定期処理を勝手に登録しません。"
-        ),
-        publish_confirm=True,
-        publish_action=True,
-        publish_label="定期処理の登録を再開",
     )
 
 
@@ -15529,269 +13023,6 @@ def handle_lite_cloud_setup_sync_saved_connection_fields(
     )
 
 
-def handle_lite_runtime_status_check():
-    """同梱runtimeを変更せず、非秘密の状態表示だけを返す。"""
-
-    try:
-        result = lite_cloud_setup.bundled_runtime_status()
-    except Exception as exc:
-        logger.error("Lite runtime status check failed: %s", type(exc).__name__)
-        return (
-            "### ⚠️ Liteの準備ツール: 確認できません\n\n"
-            "Nexus Arkを再起動して、もう一度お試しください。",
-            "診断処理を完了できませんでした。秘密値やファイル内容は表示していません。",
-            gr.update(visible=False),
-        )
-    if result.get("runtime_source") == "development":
-        ready = (
-            result.get("state") == "ready"
-            and result.get("development_runtime_ready") is True
-        )
-        return (
-            (
-                "### ✅ Liteの準備ツール: 開発用環境は準備済み\n\n"
-                "明示した開発用NodeとLite用Wranglerを確認しました。"
-                if ready
-                else "### ⚠️ Liteの準備ツール: 開発用環境の確認が必要\n\n"
-                "この状態ではLite独立モードの外部操作を開始しません。"
-            ),
-            (
-                "ソースcheckout、Nodeの版、Lite用Wranglerとlockの一致をローカルで確認しました。"
-                "状態確認だけではCloudflareや設定、記憶を変更しません。"
-                if ready
-                else "開発用Nodeの指定、Nodeの版、Lite用Wranglerとlockの一致を確認してください。"
-                "ユーザーガイドの「WSL・ソース版の開発用実行環境」に準備手順があります。"
-            ),
-            gr.update(visible=False),
-        )
-    if result.get("state") == "ready" and result.get("bundled_runtime_ready") is True:
-        return (
-            "### ✅ Liteの準備ツール: 準備済み\n\n"
-            "Lite独立モードを始めるための実行環境を安全に確認しました。",
-            "署名済みの同梱runtimeについて、全ファイル、互換性、Node／Wranglerの実versionを確認しました。"
-            "Node.jsやnpmを別途導入する必要はありません。状態確認だけではCloudflareや設定、記憶を変更しません。",
-            gr.update(visible=False),
-        )
-    if result.get("state") == "unsupported_platform":
-        return (
-            "### ℹ️ Liteの準備ツール: この環境は対象外です\n\n"
-            "同梱runtimeの自動診断・修復はWindows x64版で利用できます。",
-            "WSL・ソース版では、ユーザーガイドの「WSL・ソース版の開発用実行環境」に従って"
-            "開発用Nodeを明示してください。この環境では修復用更新を開始しません。",
-            gr.update(visible=False),
-        )
-    failure_codes = set(result.get("failure_codes") or [])
-    if "legacy_update_host_migration_required" in failure_codes:
-        return (
-            "### ⚠️ Liteの準備ツール: 新しい更新方式への移行が必要\n\n"
-            "古い版から本体だけが更新されています。自動更新を繰り返しても準備は完了しません。",
-            "次に、下の「次の手順を確認」を押してください。"
-            "続けて押す「新しい更新方式へ移行」ボタンが、そのすぐ下に表示されます。"
-            "完全パッケージのダウンロードやruntimeの手動コピーは不要です。",
-            gr.update(visible=True),
-        )
-    if "bundled_runtime_missing" in failure_codes:
-        return (
-            "### ℹ️ Liteの準備ツール: 初回導入が必要\n\n"
-            "Nexus Ark本体は正常です。Lite用の署名済み準備ツールだけを、次の操作で安全に追加できます。",
-            "「次の手順を確認」を押してください。現在版と組み合わせが確認された準備ツールだけを取得します。"
-            "Cloudflare、AI、設定、記憶は変更しません。",
-            gr.update(visible=True),
-        )
-    if "relay_resources_missing" in failure_codes:
-        detail = "Lite用クラウドの配布ファイルが不足しています。署名済みのNexus Ark更新で一括修復します。"
-    else:
-        detail = "同梱runtimeの署名済み内容、互換性、または実versionを確認できませんでした。runtimeだけを直接置き換えず、Nexus Ark更新で一括修復します。"
-    return (
-        "### ⚠️ Liteの準備ツール: 修復が必要\n\n"
-        "この状態ではLite独立モードの外部操作を開始しません。",
-        detail,
-        gr.update(visible=True),
-    )
-
-
-def handle_lite_runtime_repair_check(*, manager_factory=None):
-    """runtimeを直接置換せず、署名済みapp更新の有無だけを確認する。"""
-
-    try:
-        if lite_cloud_setup.bundled_runtime_status().get("runtime_source") == "development":
-            return (
-                "### ℹ️ 開発用環境はソース版の手順で確認してください\n\n"
-                "署名済み配布版の修復は開始しません。開発用Nodeの指定とLite用Wranglerを確認してください。",
-                gr.update(visible=False, interactive=False),
-            )
-        manager = (
-            manager_factory()
-            if manager_factory is not None
-            else UpdateManager(cleanup_old_archives=False)
-        )
-        repair_mode = (
-            manager.runtime_repair_mode()
-            if hasattr(manager, "runtime_repair_mode")
-            else "signed_update_required"
-        )
-        if repair_mode == "legacy_update_host_migration_required":
-            return (
-                "### 画面から新しい更新方式へ移行できます\n\n"
-                "「新しい更新方式へ移行」を押したあと、Nexus Arkを通常どおり終了してください。"
-                "終了後にランチャーが切り替わります。別の移行状況ウィンドウで完了を確認してから、同じStart.batで起動し、"
-                "もう一度「状態を確認」を押します。完全パッケージのダウンロードは不要です。",
-                gr.update(
-                    value="新しい更新方式へ移行",
-                    visible=True,
-                    interactive=True,
-                ),
-            )
-        if repair_mode == "runtime_bootstrap_required":
-            return (
-                "### 署名済みのLite準備ツールを導入できます\n\n"
-                "現在のNexus Arkと組み合わせが確認されたNode／Wranglerだけを取得します。"
-                "Cloudflare、AI、設定、記憶は変更しません。",
-                gr.update(
-                    value="署名済み準備ツールを導入",
-                    visible=True,
-                    interactive=True,
-                ),
-            )
-        if repair_mode == "ready":
-            return (
-                "### ✅ Liteの準備ツールは導入済みです\n\n"
-                "「状態を確認」を押して表示を更新してください。",
-                gr.update(visible=False, interactive=False),
-            )
-        if not manager.is_configured():
-            return (
-                "### ⚠️ 修復用の更新情報を確認できません\n\n"
-                "最新版の完全パッケージを別フォルダへ展開し、画面の移行案内を確認してください。",
-                gr.update(visible=False, interactive=False),
-            )
-        if hasattr(manager, "check_for_updates_result"):
-            result = manager.check_for_updates_result()
-            state = str(result.get("state") or "check_failed")
-            new_version = result.get("version")
-            message = "最新バージョンを使用中です。"
-        else:
-            new_version, message = manager.check_for_updates()
-            state = "available" if new_version else "no_update"
-        if state in {"check_failed", "not_configured"}:
-            return (
-                "### ❌ 修復用の更新確認を完了できませんでした\n\n"
-                "通信状態を確認して再試行してください。runtimeや設定は変更していません。",
-                gr.update(visible=False, interactive=False),
-            )
-        if state == "no_update" or not new_version:
-            return (
-                "### ℹ️ 適用できる新しい署名済み更新はありません\n\n"
-                f"{html.escape(str(message))}\n\n"
-                "修復が必要なままの場合は、公式配布パッケージを同じ場所へ入れ直してください。"
-                "同一versionの配布物は差し替えません。",
-                gr.update(visible=False, interactive=False),
-            )
-        return (
-            f"### ✨ 署名済み更新候補 v{html.escape(str(new_version))} があります\n\n"
-            "適用時にruntime付き更新であることを再検証します。合格した場合だけ、"
-            "app・Python環境・Liteの準備ツールを一括更新し、失敗時は旧世代へ戻ります。"
-            "更新データの通信以外にCloudflare資源や会話APIを使わず、設定と記憶を引き継ぎます。",
-            gr.update(visible=True, interactive=True),
-        )
-    except Exception as exc:
-        logger.error("Lite runtime repair check failed: %s", type(exc).__name__)
-        return (
-            "### ❌ 修復用の更新確認に失敗しました\n\n"
-            "通信状態を確認して、もう一度お試しください。runtimeや設定は変更していません。",
-            gr.update(visible=False, interactive=False),
-        )
-
-
-def handle_lite_runtime_repair_apply(*, manager_factory=None):
-    """runtime付き署名bundleだけを通常の原子更新hostへ渡す。"""
-
-    try:
-        if lite_cloud_setup.bundled_runtime_status().get("runtime_source") == "development":
-            return (
-                "### ℹ️ 開発用環境はソース版の手順で確認してください\n\n"
-                "署名済み配布版の修復は開始しません。開発用Nodeの指定とLite用Wranglerを確認してください。"
-            )
-        manager = (
-            manager_factory()
-            if manager_factory is not None
-            else UpdateManager(cleanup_old_archives=False)
-        )
-        repair_mode = (
-            manager.runtime_repair_mode()
-            if hasattr(manager, "runtime_repair_mode")
-            else "signed_update_required"
-        )
-        if repair_mode == "legacy_update_host_migration_required":
-            success, _message = manager.prepare_legacy_update_host_migration()
-            if success:
-                return (
-                    "### ✅ 新しい更新方式への移行を準備しました\n\n"
-                    "Nexus Arkを通常どおり終了してください。終了後に自動で切り替わります。"
-                    "別の移行状況ウィンドウで完了を確認してから、同じStart.batで起動し、もう一度「状態を確認」を押してください。"
-                )
-            return (
-                "### ❌ 移行の準備中にエラーが発生しました\n\n"
-                "移行はまだ始まっていないため、Nexus Arkを終了する必要はありません。"
-                "「状態を確認」からもう一度進めても同じ表示になる場合は、"
-                "次のNexus Ark更新を確認してください。"
-            )
-        if repair_mode == "runtime_bootstrap_required":
-            success, _message = manager.bootstrap_bound_runtime()
-            if success:
-                return (
-                    "### ✅ 署名済みのLite準備ツールを導入しました\n\n"
-                    "続けて「状態を確認」を押し、「準備済み」になったことを確認してください。"
-                    "Cloudflare、AI、設定、記憶は変更していません。"
-                )
-            return (
-                "### ❌ Lite準備ツールを安全に導入できませんでした\n\n"
-                "現在の環境は変更していません。Nexus Arkを再起動してから、"
-                "もう一度状態を確認してください。"
-            )
-        success, _message = manager.download_and_apply(require_runtime=True)
-        if success:
-            import platform as _platform
-
-            if _platform.system() != "Windows":
-                manager.trigger_restart()
-            return (
-                "### 🔁 署名済み修復データを準備しました\n\n"
-                "app・Python環境・Liteの準備ツールを一括確認して再起動します。"
-                "このタブは復帰後に自動で再読み込みされます。"
-            )
-        return (
-            "### ❌ 修復を開始できませんでした\n\n"
-            "runtime付きの署名済み更新を完全に準備できなかったため、現在の環境は変更していません。"
-        )
-    except Exception as exc:
-        logger.error("Lite runtime repair apply failed: %s", type(exc).__name__)
-        return (
-            "### ❌ 修復を安全に完了できませんでした\n\n"
-            "現在の環境を使い続け、Nexus Arkを再起動してから状態を確認してください。"
-        )
-
-
-def handle_lite_cloud_setup_login_consent_change(confirmed):
-    """接続許可の選択を、別／新規アカウント接続ボタンへ即時反映する。"""
-    allowed = bool(confirmed)
-    return (
-        gr.update(interactive=allowed, variant="primary" if allowed else "secondary"),
-        gr.update(
-            value=(
-                'ボタンを押すとCloudflare公式画面が別タブで開きます。\n\n- 初めて作る場合: **Sign up（新規登録）** を選び'
-                '、登録とメール確認を済ませます。\n- すでに持っている場合: **Sign in（ログイン）** を選びます。\n\n登録・ログイン後'
-                '、接続許可画面が表示されたら、内容を確認して **Authorize（接続を許可）** を押してください。登録画面にはまだ表示され'
-                'ません。認証完了画面へ移ったら、その画面を閉じてNexus Arkへ戻れます。\n\n登録後にダッシュボードへ移って接続許可画面が出な'
-                'い場合や、Nexus Arkで接続待ちが終了した場合は、登録・ログインを済ませた状態で、Nexus Arkの接続処理が終わってから'
-                '「別の／新しいアカウントで接続」をもう一度押してください。'
-                if allowed
-                else "先に上の接続許可をチェックしてください。"
-            )
-        ),
-    )
-
-
 def handle_lite_cloud_setup_login(confirmed, previous_state):
     """公式OAuth後に読み取り確認を続け、同じ場所で次の操作へ案内する。"""
 
@@ -15872,133 +13103,6 @@ _LITE_SNAPSHOT_PRESETS = {
 }
 
 
-def handle_lite_snapshot_preset_change(
-    preset, include_core_memory, include_episodic_memory, episodic_memory_days, recent_message_limit,
-):
-    """持ち出しデータの選び方を、簡単なプリセットと詳細調整へ分ける。"""
-    selected = str(preset or "recommended")
-    if selected == "custom":
-        episodic_enabled = bool(include_episodic_memory)
-        return (
-            gr.update(value=bool(include_core_memory), interactive=True),
-            gr.update(value=episodic_enabled, interactive=True),
-            gr.update(value=int(episodic_memory_days or 0), interactive=episodic_enabled),
-            gr.update(value=int(recent_message_limit or 0), interactive=True),
-            "自分で選ぶ: コアメモリ、エピソード記憶、直近の会話を個別に調整できます。",
-        )
-    values = _LITE_SNAPSHOT_PRESETS.get(selected, _LITE_SNAPSHOT_PRESETS["recommended"])
-    return (
-        gr.update(value=values["include_core_memory"], interactive=False),
-        gr.update(value=values["include_episodic_memory"], interactive=False),
-        gr.update(value=values["episodic_memory_days"], interactive=False),
-        gr.update(value=values["recent_message_limit"], interactive=False),
-        values["summary"],
-    )
-
-
-def handle_lite_snapshot_episodic_toggle(enabled, preset):
-    """自分で選ぶ場合だけ、エピソード日数を記憶の有無と連動させる。"""
-    return gr.update(interactive=str(preset or "") == "custom" and bool(enabled))
-
-
-def build_lite_ai_connection_choices(current_profile_id: str = "") -> list[tuple[str, str]]:
-    """Secret値や外部照会なしで、Liteへ登録済みのAI接続候補を返す。"""
-    settings = lite_travel.get_settings()
-    current = str(current_profile_id or settings.get("credential_profile_id") or "").strip()
-    choices: list[tuple[str, str]] = []
-    for item in settings.get("registered_provider_profiles") or []:
-        if not isinstance(item, dict):
-            continue
-        profile_id = str(item.get("credential_profile_id") or "").strip()
-        provider = str(item.get("provider") or "").strip().lower()
-        if not profile_id or provider not in _LITE_PROVIDER_LABELS:
-            continue
-        display = str(item.get("display_name") or profile_id).strip()
-        choices.append((f"{display}（{_LITE_PROVIDER_LABELS[provider]}）", profile_id))
-    if current and all(value != current for _label, value in choices):
-        provider = lite_travel.infer_provider_from_profile_id(current)
-        provider_label = _LITE_PROVIDER_LABELS.get(provider, "接続先不明")
-        choices.insert(0, (f"現在の設定（要確認）: {provider_label} / {current}", current))
-    return choices
-
-
-def build_lite_provider_registration_choices(provider: str) -> list[tuple[str, str]]:
-    """旅行用Secretの登録先を、表示名と安全なbinding IDの組で返す。
-
-    登録枠の正本は ``lite_travel`` に置き、古い作業ツリーでも既存の
-    ``get_secret_binding_choices`` だけで画面を構築できるよう互換フォールバックを残す。
-    Secret値やCloudflareへの照会結果はここへ渡さない。
-    """
-    normalized_provider = str(provider or "").strip().lower()
-    getter = getattr(lite_travel, "get_provider_registration_choices", None)
-    raw_choices = getter(normalized_provider) if callable(getter) else []
-    if not raw_choices:
-        raw_choices = [
-            (binding, binding)
-            for binding in lite_travel.get_secret_binding_choices(normalized_provider)
-        ]
-    choices: list[tuple[str, str]] = []
-    for item in raw_choices:
-        if not isinstance(item, (tuple, list)) or len(item) < 2:
-            continue
-        label = str(item[0] or "").strip()
-        binding = str(item[1] or "").strip()
-        if label and binding and (label, binding) not in choices:
-            choices.append((label, binding))
-    return choices
-
-
-def _lite_provider_registration_defaults(provider: str, binding_id: str) -> dict[str, str]:
-    """選択した登録先の表示用profile既定値を安全に正規化する。"""
-    normalized_provider = str(provider or "").strip().lower()
-    normalized_binding = str(binding_id or "").strip()
-    getter = getattr(lite_travel, "get_provider_registration_defaults", None)
-    raw_defaults = getter(normalized_provider, normalized_binding) if callable(getter) else {}
-    metadata = lite_travel.PROVIDER_SECRET_METADATA.get(normalized_provider, {})
-    defaults = raw_defaults if isinstance(raw_defaults, dict) else {}
-    return {
-        "credential_profile_id": str(
-            defaults.get("credential_profile_id") or metadata.get("default_profile_id") or ""
-        ).strip(),
-        "display_name": str(
-            defaults.get("display_name") or metadata.get("display_name") or normalized_binding
-        ).strip(),
-    }
-
-
-def _lite_models_for_provider(provider: str) -> list[str]:
-    """本体の保存済み一覧だけから、provider別モデル候補を返す。"""
-    models: list[str] = []
-
-    def append_model(value) -> None:
-        model = str(value or "").strip().removeprefix("⭐ ").strip()
-        if model and model not in models:
-            models.append(model)
-
-    if provider == "gemini":
-        for model in config_manager.AVAILABLE_MODELS_GLOBAL or []:
-            append_model(model)
-    elif provider in {"openai", "openrouter"}:
-        expected_host = "api.openai.com" if provider == "openai" else "openrouter.ai"
-        for profile in config_manager.get_openai_settings_list():
-            if not isinstance(profile, dict):
-                continue
-            try:
-                host = urlsplit(str(profile.get("base_url") or "")).hostname
-            except ValueError:
-                host = None
-            if host != expected_host:
-                continue
-            append_model(profile.get("default_model"))
-            for model in profile.get("available_models") or []:
-                append_model(model)
-    elif provider == "anthropic":
-        append_model(config_manager.CONFIG_GLOBAL.get("anthropic_default_model"))
-    elif provider == "xai":
-        append_model(config_manager.CONFIG_GLOBAL.get("xai_default_model"))
-    return models
-
-
 def _lite_registered_source_key(credential_profile_id: str, provider: str) -> tuple[str, str]:
     """登録済みLite接続に対応するローカルキー参照を返す。
 
@@ -16023,29 +13127,6 @@ def _lite_registered_source_key(credential_profile_id: str, provider: str) -> tu
             return item_provider, reference
         break
     return "", ""
-
-
-def build_lite_travel_model_choices(
-    credential_profile_id: str,
-    current_model: str = "",
-) -> list[tuple[str, str]]:
-    """選択中のAI接続に対応するモデルだけを、現在値を失わず返す。"""
-    provider = lite_travel.infer_provider_from_profile_id(credential_profile_id)
-    models = _lite_models_for_provider(provider)
-    choices = [(model, model) for model in models]
-    current = str(current_model or "").strip().removeprefix("⭐ ").strip()
-    is_initial_candidate = not current
-    # Liteの初回利用時だけは本体全体の既定モデルを流用せず、Lite専用の
-    # 候補を表示する。保存済みの明示値は上書きしない。
-    if not current:
-        current = lite_travel.get_lite_initial_model_candidate(provider)
-    if current and current not in models:
-        choices.insert(0, (f"現在の設定（要確認）: {current}", current))
-    elif is_initial_candidate and current:
-        # 接続先を変えた時の初期選択はchoices[0]を使う。取得済み一覧に
-        # 候補が含まれる場合も、古いモデルの並び順へ引き戻されないようにする。
-        choices = [(current, current), *[item for item in choices if item[1] != current]]
-    return choices
 
 
 def handle_fetch_lite_travel_models(
@@ -16256,38 +13337,6 @@ def handle_apply_lite_travel_model_fetch(
     return model_update or gr.update(), gr.update(value=status)
 
 
-def handle_lite_ai_connection_change(credential_profile_id, current_model):
-    settings = lite_travel.get_settings()
-    saved_profile = str(settings.get("credential_profile_id") or "")
-    preserved_model = str(current_model or "") if credential_profile_id == saved_profile else ""
-    choices = build_lite_travel_model_choices(credential_profile_id, preserved_model)
-    value = preserved_model or (choices[0][1] if choices else None)
-    provider = lite_travel.infer_provider_from_profile_id(credential_profile_id)
-    status = (
-        f"{_LITE_PROVIDER_LABELS.get(provider, 'AIサービス')}の候補から選ぶか、モデル名を直接入力できます。"
-        "初回や接続先を選び直した直後は、下の「最新のモデル一覧を取得」を押すと"
-        "このキーで利用できる最新候補を確認できます。"
-        if provider
-        else "この接続の種類を確認できません。AIサービス／接続を選び直してください。"
-    )
-    return gr.update(choices=choices, value=value), status
-
-
-def handle_lite_ai_connection_change_with_fetch_state(credential_profile_id, current_model):
-    """接続先変更時の候補更新に、古いモデル取得を捨てるための状態を添える。"""
-    model_update, status = handle_lite_ai_connection_change(credential_profile_id, current_model)
-    return (
-        model_update,
-        f"⏳ このキーのモデル一覧を取得中…  \n{status}",
-        gr.update(value=str(credential_profile_id or "").strip()),
-    )
-
-
-def handle_lite_model_fetch_profile_state(credential_profile_id):
-    """登録完了後のモデル取得対象を、登録された接続先へ同期する。"""
-    return gr.update(value=str(credential_profile_id or "").strip())
-
-
 def handle_save_lite_daily_ai_route(credential_profile_id, model_id):
     """秘密値をUIへ戻さず、日常のお出かけ画面から初期AI経路だけを保存する。"""
     try:
@@ -16357,10 +13406,6 @@ def handle_refresh_lite_daily_ai_route(credential_profile_id=None, model_id=None
         ),
         status,
     )
-
-
-def handle_lite_custom_model_toggle(enabled, current_model):
-    return gr.update(visible=bool(enabled), value=str(current_model or "") if enabled else "")
 
 
 def handle_save_lite_travel_settings(
@@ -16453,43 +13498,6 @@ def handle_lite_travel_secret_provider_change(provider):
         gr.update(value=defaults["display_name"]),
         state["status"],
         gr.update(value=state["button_label"], interactive=state["interactive"]),
-    )
-
-
-def handle_lite_travel_secret_registration_provider_change(provider):
-    """provider変更時に登録先候補と詳細値を同一セッション内で初期化する。
-
-    既存のprovider変更handlerは6出力のまま維持し、登録先だけを追加の
-    ``then`` 配線で更新する。これにより古い画面の戻り値契約を壊さない。
-    """
-    choices = build_lite_provider_registration_choices(provider)
-    binding_id = choices[0][1] if choices else ""
-    defaults = _lite_provider_registration_defaults(provider, binding_id)
-    return (
-        gr.update(choices=choices, value=binding_id or None),
-        gr.update(value=binding_id or None),
-        gr.update(value=defaults["credential_profile_id"]),
-        gr.update(value=defaults["display_name"]),
-        gr.update(value=False),
-    )
-
-
-def handle_lite_travel_secret_registration_target_change(provider, binding_id):
-    """通常欄の登録先変更を詳細欄へ反映し、確認を取り直す。"""
-    selected_binding = str(binding_id or "").strip()
-    valid_bindings = {
-        value for _label, value in build_lite_provider_registration_choices(provider)
-    }
-    if selected_binding not in valid_bindings:
-        # 古いブラウザ値や保存済みcustom profileを、無効な選択のために
-        # 新しい既定値へ自動上書きしない。確認だけは取り直す。
-        return gr.update(), gr.update(), gr.update(), gr.update(value=False)
-    defaults = _lite_provider_registration_defaults(provider, selected_binding)
-    return (
-        gr.update(value=selected_binding or None),
-        gr.update(value=defaults["credential_profile_id"]),
-        gr.update(value=defaults["display_name"]),
-        gr.update(value=False),
     )
 
 
@@ -16631,16 +13639,6 @@ handle_update_lite_travel_profile_label = handle_update_lite_travel_secret_displ
 
 _LITE_CONNECTIVITY_FLOWS = {"initial", "existing", "re_pair"}
 _LITE_CONNECTIVITY_SURFACES = {"settings", "outing"}
-
-
-def _lite_connectivity_step(title: str, label: str, detail: str, mode: str) -> str:
-    return (
-        f'<article class="lite-connectivity-step" data-mode="{html.escape(mode)}">'
-        f'<span class="lite-connectivity-step-title">{html.escape(title)}</span>'
-        f'<strong>{html.escape(label)}</strong>'
-        f'<small>{html.escape(detail)}</small>'
-        "</article>"
-    )
 
 
 def _lite_standby_state() -> tuple[str, str, str]:
@@ -16908,31 +13906,6 @@ def build_lite_connectivity_wizard(
     return card
 
 
-def _lite_retention_prompt_update(metadata: dict[str, Any]):
-    """期限対象がある時だけ、接続カード直下の削除確認を表示する。"""
-    visible = str(metadata.get("worker_state") or "") == "maintenance_overdue"
-    session_count = max(0, int(metadata.get("overdue_sessions") or 0))
-    standby_count = max(0, int(metadata.get("overdue_standby") or 0))
-    prompt = (
-        "### 🧹 期限を迎えたデータがあります\n"
-        f"帰宅後の会話本文 **{session_count}件**、お出かけ前データ **{standby_count}件** が対象です。  \n"
-        "削除すると元に戻せません。今は残したまま、通常の接続確認だけを続けることもできます。"
-    )
-    return gr.update(visible=visible), gr.update(value=prompt if visible else "")
-
-
-def _lite_worker_update_guide_update(metadata: dict[str, Any]):
-    """互換版でもPWA更新を開けるようにし、版不足時だけ手順を展開する。"""
-    worker_state = str(metadata.get("worker_state") or "")
-    update_required = worker_state in {
-        "worker_update_required",
-        "migration_required",
-    }
-    outing_active = str(metadata.get("presence_state") or "") in {"armed", "active", "returning"}
-    visible = (update_required or worker_state in {"ready", "maintenance_overdue"}) and not outing_active
-    return gr.update(visible=visible, open=visible and update_required)
-
-
 def build_lite_connectivity_initial_flow() -> str:
     """接続情報が未保存なら初回設定を、保存済みなら既存確認を初期選択にする。
 
@@ -16978,14 +13951,6 @@ def build_lite_update_preflight_view() -> tuple[str, bool]:
     return f"⚠️ **更新前の準備が必要です。** {reason}。  \n{guidance}", False
 
 
-def _lite_connectivity_navigation_update(metadata: dict[str, Any]):
-    """現在の外出状態に合わせ、日常画面へ戻るボタンの目的を明示する。"""
-    presence_state = str(metadata.get("presence_state") or "")
-    if presence_state in {"armed", "active", "returning"}:
-        return gr.update(value="帰宅・統合へ進む", variant="primary")
-    return gr.update(value="4. お出かけの準備へ進む", variant="primary")
-
-
 def handle_lite_connectivity_refresh(flow, room_name=""):
     card, metadata = _build_lite_connectivity_wizard_result(
         flow, refresh_remote=True, room_name=str(room_name or "")
@@ -17013,11 +13978,6 @@ def handle_lite_connectivity_refresh_with_notification(flow, room_name=""):
 def handle_lite_connectivity_flow_change(flow):
     card = build_lite_connectivity_wizard(flow, refresh_remote=False)
     return card, gr.update(visible=False), gr.update(value=""), gr.update(visible=False)
-
-
-def handle_lite_connectivity_retention_dismiss():
-    """期限対象を削除せず、今回の確認パネルだけを閉じる。"""
-    return gr.update(visible=False), "期限を迎えたデータは削除せず、そのまま残しました。"
 
 
 def handle_lite_connectivity_retention_delete(flow):
@@ -17053,81 +14013,6 @@ _LITE_OUTING_STAGE_LABELS = {
     "closed": ("帰宅済み", "1. Lite用クラウドへ送る内容を確認"),
     "error": ("状態を確認できません", "もう一度、現在の状態に更新"),
 }
-
-
-def build_lite_outing_ui_state(
-    room_name: str,
-    connectivity: dict[str, Any],
-    *,
-    return_preview_ready: bool = False,
-) -> dict[str, Any]:
-    """接続・存在状態を、通常導線で一つだけ開くLiteお出かけ段階へ変換する。"""
-    connection_ready = (
-        connectivity.get("home_state") == "ready"
-        and connectivity.get("worker_state") in {"ready", "maintenance_overdue"}
-        and connectivity.get("device_state") == "ready"
-    )
-    presence = lite_travel.presence_status(room_name) if room_name else None
-    presence_status = str((presence or {}).get("status") or "")
-    if presence_status in {"armed", "active", "returning"}:
-        # 出発済みセッションは、クラウド更新より先に必ず帰宅できる画面を出す。
-        stage = "ready_to_return" if return_preview_ready else "away"
-    elif not connection_ready:
-        stage = "needs_connection"
-    else:
-        if presence_status in {"closed", "emergency_reclaimed"}:
-            stage = "ready_to_depart" if connectivity.get("standby_state") == "ready" else "closed"
-        elif connectivity.get("standby_state") != "ready":
-            stage = "needs_standby"
-        else:
-            stage = "ready_to_depart"
-    title, action = _LITE_OUTING_STAGE_LABELS[stage]
-    return {"stage": stage, "title": title, "primary_action": action}
-
-
-def build_lite_outing_progress(stage: str) -> str:
-    """現在段階だけを強調した短い4段階表示を返す。"""
-    active_index = {
-        "needs_connection": 0,
-        "needs_standby": 1,
-        "closed": 1,
-        "ready_to_depart": 2,
-        "departure_preview_ready": 2,
-        "away": 3,
-        "ready_to_return": 3,
-        "error": 0,
-    }.get(stage, 0)
-    labels = ("接続", "準備", "出発", "帰宅")
-    items = "".join(
-        f'<span data-state="{"current" if index == active_index else "other"}">{index + 1}. {label}</span>'
-        for index, label in enumerate(labels)
-    )
-    title, action = _LITE_OUTING_STAGE_LABELS.get(stage, _LITE_OUTING_STAGE_LABELS["error"])
-    return (
-        '<section class="lite-outing-progress">'
-        f'<div>{items}</div><strong>{html.escape(title)}</strong>'
-        f'<small>次にすること: {html.escape(action)}</small>'
-        "</section>"
-    )
-
-
-def _lite_outing_stage_updates(ui_state: dict[str, Any]) -> tuple:
-    stage = str(ui_state.get("stage") or "error")
-    return (
-        build_lite_outing_progress(stage),
-        gr.update(visible=stage in {"needs_connection", "error"}),
-        gr.update(visible=stage in {"needs_standby", "closed", "ready_to_depart"}),
-        gr.update(visible=stage == "ready_to_depart"),
-        gr.update(visible=stage in {"away", "ready_to_return"}),
-        gr.update(value="選んだペルソナの出発内容を作る", variant="primary", interactive=True),
-        gr.update(value="表示内容を確認して出発する", variant="secondary", interactive=False),
-        gr.update(value="帰宅する内容を確認", variant="primary", interactive=True),
-        gr.update(value="確認した内容を本体へ戻す", variant="secondary", interactive=False),
-        gr.update(value="出発前の確認: 未作成"),
-        gr.update(value=""),
-        gr.update(value="帰宅内容: 未確認"),
-        None,
-    )
 
 
 def handle_lite_travel_overview_refresh(room_name):
@@ -17652,65 +14537,6 @@ def handle_lite_travel_build_snapshot(room_name, system_prompt, permanent_memory
         return gr.update(), f"状態: ❌ {html.escape(str(exc))}"
 
 
-def _lite_snapshot_safety_check(snapshot: dict[str, Any]) -> tuple[bool, str]:
-    """生成済みsnapshotへ秘密らしい値やローカル絶対パスがないことを再検査する。"""
-    serialized = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
-    if lite_travel._SECRET_VALUE_PATTERN.search(serialized):
-        return False, "秘密情報らしい値が見つかりました。ペルソナ設定と記憶を確認してください。"
-    if lite_travel._ABSOLUTE_PATH_PATTERN.search(serialized):
-        return False, "PC内の絶対パスが見つかりました。ペルソナ設定と記憶を確認してください。"
-    return True, "秘密情報とPC内パスは検出されませんでした。"
-
-
-def build_lite_departure_summary(snapshot: dict[str, Any], preview_expires_at: str) -> str:
-    """生JSONを読まずに出発内容を判断できる一般向け要約を返す。"""
-    personas = snapshot.get("personas") if isinstance(snapshot.get("personas"), list) else []
-    names = [
-        html.escape(str(item.get("persona_display_name") or item.get("persona_id") or "名称未設定"))
-        for item in personas
-        if isinstance(item, dict)
-    ]
-    parallel_count = sum(
-        1 for item in personas
-        if isinstance(item, dict) and item.get("presence_mode") == "parallel"
-    )
-    presence = (
-        f"{parallel_count}人は本体にも残り、{len(personas) - parallel_count}人は本体で休みます。"
-        if parallel_count
-        else "全員、本体では帰宅まで休みます。"
-    )
-    safe, safety_message = _lite_snapshot_safety_check(snapshot)
-    if not safe:
-        raise lite_travel.LiteTravelError(safety_message)
-    created_at = html.escape(str(snapshot.get("created_at") or "未記録"))
-    expires_at = html.escape(preview_expires_at)
-    section_lines = []
-    for item in personas:
-        if not isinstance(item, dict):
-            continue
-        label = html.escape(str(item.get("persona_display_name") or item.get("persona_id") or "名称未設定"))
-        prompt_chars = len(str(item.get("system_prompt") or ""))
-        memory_chars = len(str(item.get("core_memory") or ""))
-        episodic_chars = len(str(item.get("episodic_summary") or ""))
-        messages = item.get("recent_messages") if isinstance(item.get("recent_messages"), list) else []
-        message_chars = sum(len(str(message.get("content") or "")) for message in messages if isinstance(message, dict))
-        section_lines.append(
-            f"  - **{label}:** システムプロンプト {prompt_chars:,}文字 / コアメモリ {memory_chars:,}文字 / "
-            f"エピソード記憶 {episodic_chars:,}文字 / 直近の会話 {len(messages)}件・{message_chars:,}文字"
-        )
-    section_summary = "\n".join(section_lines) if section_lines else "  - 内容を取得できませんでした。"
-    return (
-        "### 出発前の確認\n"
-        f"- **一緒に行く人:** {len(names)}人（{'、'.join(names)}）\n"
-        f"- **本体での過ごし方:** {presence}\n"
-        "- **持ち出す情報と量:**\n"
-        f"{section_summary}\n"
-        f"- **作成時刻:** `{created_at}`\n"
-        f"- **この確認の有効期限:** `{expires_at}`（またはルームを切り替えるまで）\n"
-        f"- **安全検査:** ✅ {html.escape(safety_message)}"
-    )
-
-
 def handle_lite_travel_build_multi_snapshot(
     selected_rooms,
     parallel_rooms,
@@ -17965,88 +14791,6 @@ def handle_lite_travel_emergency_reclaim(room_name: str, reason: str):
     except Exception as exc:
         return f"状態: ❌ {html.escape(str(exc))}"
 
-def handle_save_twitter_settings(room_name, enabled, auth_mode, api_key, api_secret, access_token, access_token_secret, posting_summary, posting_guidelines):
-    """Twitter連携設定を保存する"""
-    if not room_name:
-        gr.Warning("ルームが選択されていません。")
-        return
-
-    settings = {
-        "twitter_settings": {
-            "enabled": bool(enabled),
-            "use_api": (auth_mode == "api"),
-            "auth_mode": auth_mode,
-            "posting_summary": posting_summary,
-            "posting_guidelines": posting_guidelines,
-            "api_config": {
-                "api_key": api_key,
-                "api_secret": api_secret,
-                "access_token": access_token,
-                "access_token_secret": access_token_secret
-            }
-        }
-    }
-
-    import room_manager
-    result = room_manager.update_room_config(room_name, settings)
-    if result == True:
-        gr.Info("Twitter連携設定を保存しました。")
-    elif result == "no_change":
-        gr.Info("設定に変更はありません。")
-    else:
-        gr.Error("設定の保存中にエラーが発生しました。")
-
-def handle_twitter_auth_mode_change(mode):
-    """認証方式の切り替えに合わせてUIの表示を切り替える"""
-    return gr.update(visible=(mode == "browser")), gr.update(visible=(mode == "api"))
-
-def handle_test_twitter_api(api_key, api_secret, access_token, access_token_secret):
-    """Twitter APIの接続テストを実行する"""
-    if not all([api_key, api_secret, access_token, access_token_secret]):
-        return "⚠️ **エラー**: 全てのAPIキーを入力してください。"
-
-    from twitter_api import TwitterAPI
-    api = TwitterAPI(api_key, api_secret, access_token, access_token_secret)
-
-    # tweepy がない場合はエラーメッセージを返す
-    import logging
-    logger = logging.getLogger("twitter_api")
-    if not hasattr(api, "client") or api.client is None:
-        return "❌ **失敗**: クライアントの初期化に失敗しました。`tweepy` がインストールされているか確認してください。"
-
-    success = api.test_connection()
-    if success:
-        return "✅ **成功**: API接続テストに合格しました！"
-    else:
-        return "❌ **失敗**: 認証エラーが発生しました。キーが正しいか、および App Permissions が 'Read and Write' になっているか確認してください。"
-
-def handle_load_twitter_settings(room_name):
-    """ルーム設定からTwitterの認証情報を読み込み、UIに反映させる"""
-    if not room_name:
-        return [gr.update()] * 9
-
-    import room_manager
-    room_config = room_manager.get_room_config(room_name) or {}
-    twitter_settings = room_config.get("twitter_settings", {})
-
-    enabled = twitter_settings.get("enabled", False)
-    auth_mode = twitter_settings.get("auth_mode") or "api"
-    posting_summary = twitter_settings.get("posting_summary", "")
-    posting_guidelines = twitter_settings.get("posting_guidelines", "")
-    api_config = twitter_settings.get("api_config", {})
-
-    return [
-        gr.update(value=enabled),
-        gr.update(value=auth_mode),
-        gr.update(value=posting_summary),
-        gr.update(value=posting_guidelines),
-        gr.update(value=api_config.get("api_key", "")),
-        gr.update(value=api_config.get("api_secret", "")),
-        gr.update(value=api_config.get("access_token", "")),
-        gr.update(value=api_config.get("access_token_secret", "")),
-        gr.update(visible=(auth_mode == "api"))  # APIグループの可視性
-    ]
-
 # 廃止: 下記の handle_refresh_twitter_tab (15637行目付近) が使用されています。
 
 
@@ -18123,180 +14867,6 @@ def _get_lan_ipv4() -> str:
     return ""
 
 
-def _build_lite_connection_urls(
-    port: int,
-    lan_ip: str,
-    tailscale_ip: str,
-    dns_name: str,
-) -> Dict[str, str]:
-    """Liteの画面URLと、本体APIへ渡すbase URLを用途別に分けて作る。
-
-    `/lite` はスマホで画面を開くためのパスであり、PWAの「本体への接続」へ
-    入れるAPI baseには含めない。接続案内とテストが同じ規則を使えるよう、
-    ネットワークへアクセスせずURLだけを組み立てる。
-    """
-    local_base = f"http://127.0.0.1:{port}"
-    lan_base = f"http://{lan_ip}:{port}" if lan_ip else "自動検出できませんでした"
-    tailscale_http_base = (
-        f"http://{tailscale_ip}:{port}" if tailscale_ip else f"http://<Tailscale IP>:{port}"
-    )
-    tailscale_https_base = (
-        f"https://{dns_name}" if dns_name else "https://<PCのTailscale DNS名>.ts.net"
-    )
-    return {
-        "local_base": local_base,
-        "local_screen_url": f"{local_base}/lite",
-        "lan_base": lan_base,
-        "lan_screen_url": f"{lan_base}/lite" if lan_ip else "自動検出できませんでした",
-        "tailscale_http_base": tailscale_http_base,
-        "tailscale_http_screen_url": f"{tailscale_http_base}/lite",
-        "tailscale_https_base": tailscale_https_base,
-        "tailscale_https_screen_url": f"{tailscale_https_base}/lite",
-    }
-
-
-def _escape_lite_connection_markdown(value: Any) -> str:
-    """接続診断の動的値をMarkdown内で安全に表示する。"""
-    text = str(value or "").replace("\r", " ").replace("\n", " ")
-    # URLやTailscale CLI出力をコードスパンへ入れるため、HTMLとbacktickを
-    # 文字として表示する。秘密値を取り込む関数ではなく、表示値専用の境界。
-    return html.escape(text, quote=True).replace("`", "&#96;")
-
-
-def build_api_gateway_lite_connection_help() -> str:
-    """Nexus Ark Liteの画面URLと本体API URLを分けて表示するMarkdownを生成する。"""
-    settings = config_manager.CONFIG_GLOBAL.get("api_gateway_settings", {}) or {}
-    port = int(settings.get("port", 8000) or 8000)
-    api_enabled = bool(settings.get("enabled"))
-    dns_name = _get_tailscale_dns_name()
-    tailscale_ip = _get_tailscale_ipv4()
-    serve_status = _get_tailscale_serve_status()
-    serve_status_json = _get_tailscale_serve_status_json()
-    lan_ip = _get_lan_ipv4()
-    urls = _build_lite_connection_urls(port, lan_ip, tailscale_ip, dns_name)
-    local_url = urls["local_screen_url"]
-    lan_url = urls["lan_screen_url"]
-    tailnet_http_url = urls["tailscale_http_screen_url"]
-    https_url = urls["tailscale_https_screen_url"]
-    serve_command = f"tailscale serve --bg --https=443 http://127.0.0.1:{port}"
-    serve_configured = _tailscale_serve_points_to_port(serve_status, serve_status_json, port)
-    serve_diagnostic = _summarize_tailscale_serve_json(serve_status_json, port)
-
-    api_state = "有効" if api_enabled else "無効"
-    dns_line = (
-        f"- Tailscale DNS名: `{_escape_lite_connection_markdown(dns_name)}`"
-        if dns_name
-        else "- Tailscale DNS名: 未検出（MagicDNS/HTTPS有効化後に再確認）"
-    )
-    ip_line = (
-        f"- Tailscale IP: `{_escape_lite_connection_markdown(tailscale_ip)}`"
-        if tailscale_ip
-        else "- Tailscale IP: 未検出"
-    )
-    if not shutil.which("tailscale"):
-        serve_line = "- Tailscale Serve: 未確認（Tailscale CLIが見つかりません）"
-        next_action = "次にやること: Tailscaleをインストールしてログイン後、接続情報を更新してください。"
-    elif serve_configured:
-        serve_line = f"- Tailscale Serve: **設定済み**（API Gateway port `{port}` へ転送）"
-        next_action = (
-            "次にやること: スマホで "
-            f"`{_escape_lite_connection_markdown(https_url)}` を開いてください。録音も使えます。"
-        )
-    elif serve_status or serve_status_json:
-        serve_line = "- Tailscale Serve: 未設定または別ポート向けに設定済み"
-        next_action = "次にやること: 「Tailscale HTTPS設定を実行」を押すか、下のコマンドをPC側で実行してください。"
-    else:
-        serve_line = "- Tailscale Serve: 未確認（Tailscale未ログイン、権限待ち、またはHTTPS/MagicDNS未設定の可能性）"
-        next_action = "次にやること: Tailscaleのログイン状態とMagicDNS/HTTPS設定を確認し、必要なら「Tailscale HTTPS設定を実行」を押してください。"
-
-    serve_diagnostic_block = (
-        f"{_escape_lite_connection_markdown(serve_diagnostic)}\n" if serve_diagnostic else ""
-    )
-
-    local_base = _escape_lite_connection_markdown(urls["local_base"])
-    local_screen_url = _escape_lite_connection_markdown(local_url)
-    lan_base = _escape_lite_connection_markdown(urls["lan_base"])
-    lan_screen_url = _escape_lite_connection_markdown(lan_url)
-    tailscale_http_base = _escape_lite_connection_markdown(urls["tailscale_http_base"])
-    tailscale_http_screen_url = _escape_lite_connection_markdown(tailnet_http_url)
-    tailscale_https_base = _escape_lite_connection_markdown(urls["tailscale_https_base"])
-    tailscale_https_screen_url = _escape_lite_connection_markdown(https_url)
-
-    return (
-        "#### Nexus Ark Lite 接続情報\n"
-        f"- API Gateway: **{api_state}** / Port `{port}`\n"
-        "\n"
-        "#### 1. スマホでLiteの画面を開くURL（`/lite` あり）\n"
-        "ブラウザで開く住所です。ホーム画面へ追加する時も、まずこのURLを開きます。\n"
-        f"- Tailscale HTTPS（推奨）: `{tailscale_https_screen_url}`\n"
-        f"- 同一Wi-Fi（HTTP）: `{lan_screen_url}`\n"
-        f"- Tailscale HTTP（テキスト・画像用）: `{tailscale_http_screen_url}`\n"
-        "\n"
-        "#### 2. ホーム画面のLiteで「本体への接続→API URL」に入れるURL（`/lite` なし）\n"
-        "Liteの「設定」→「本体への接続」→「API URL」へ入れる本体APIのベースURLです。"
-        "上の画面URLをそのまま貼らず、同じ接続方法の行から `/lite` を外したURLを入力してください。\n"
-        f"- Tailscale（HTTPS・推奨）: `{tailscale_https_base}`\n"
-        f"- 同一Wi-Fi（HTTP）: `{lan_base}`\n"
-        f"- Tailscale（HTTP）: `{tailscale_http_base}`\n"
-        "\n上のAPI URLをコピーして使えます。画面用の末尾 `/lite` は不要です。Lite側で画面URLを貼り付けた場合も、接続時にAPI URLへ補正します。\n"
-        "\n"
-        "#### PC側の接続状態・診断\n"
-        f"- PC内確認（スマホでは使いません）: `{local_screen_url}`\n"
-        f"- PC内API（スマホでは使いません）: `{local_base}`\n"
-        f"{dns_line}\n"
-        f"{ip_line}\n"
-        f"{serve_line}\n\n"
-        f"{serve_diagnostic_block}"
-        f"**{next_action}**\n\n"
-        "#### スマホ側での最終確認（ブラウザだけでは完了ではありません）\n"
-        "1. 実際に使うホーム画面のNexus Ark Liteを開き、下部の「設定」→「本体への接続」を開きます。\n"
-        "2. 上のAPI URL（`/lite` なし）と、本体で保存済みの既存の接続用Tokenを入力・確認して「接続」を押します。Tokenはこの案内には表示しません。\n"
-        "3. 本体のルーム一覧や会話が表示されることを確認してください。**🏠 本体接続** は「設定」→「独立モードの接続・準備状況」、**接続済み** は接続メニューで確認できます。ブラウザで画面を開けただけでは、ホーム画面PWAの本体接続確認とはしません。\n\n"
-        "同一Wi-FiのURLをスマホで開けない場合は、PCとスマホが同じWi-Fiか確認し、Windowsの確認画面で"
-        "Nexus ArkまたはPythonの**プライベートネットワーク**通信を許可してください。公共ネットワークへは許可しないでください。\n\n"
-        "スマホの音声入力はブラウザ制約によりHTTPSが必要です。Tailscale接続では、PC側で一度だけ以下を実行してHTTPS URLを使います。\n\n"
-        f"```bash\n{serve_command}\n```\n\n"
-        "#### HTTPS初回承認の手順\n"
-        "初回のTailscale承認が必要な場合や、「Tailscale HTTPS設定を実行」が30秒で終わった場合は、"
-        "PCの**Windowsターミナル**で上の固定コマンドを本人が実行し、表示されたTailscaleの承認を許可してください。"
-        "この案内はコマンドを実行しません。Tailscale Funnelやインターネットへの公開は不要です。\n\n"
-        "設定済みか確認する場合:\n\n"
-        "```bash\n"
-        "tailscale serve status\n"
-        "tailscale serve status --json\n"
-        "```\n"
-    )
-
-
-def build_api_gateway_lite_qr_html() -> str:
-    """Nexus Ark LiteのTailscale HTTPS URLをQRコードとして返す。"""
-    dns_name = _get_tailscale_dns_name()
-    if not dns_name:
-        return ""
-
-    url = f"https://{dns_name}/lite/"
-    try:
-        import segno
-
-        buffer = io.BytesIO()
-        segno.make(url, error="m").save(buffer, kind="png", scale=6, border=4)
-        data = base64.b64encode(buffer.getvalue()).decode("ascii")
-    except Exception:
-        return ""
-
-    return (
-        '<div style="text-align:center;margin:8px 0">'
-        '<div style="font-size:0.85em;color:#9aa3ab;margin-bottom:6px">'
-        "Nexus Ark Lite スマホ用QR（Tailscale HTTPS）</div>"
-        f'<img alt="Nexus Ark Lite スマホ用QRコード" src="data:image/png;base64,{data}" '
-        'style="width:240px;height:240px;max-width:100%;background:#fff;padding:8px;'
-        'border-radius:8px;display:inline-block" />'
-        '<div style="font-size:0.8em;color:#9aa3ab;margin-top:6px">'
-        "QRにはURLだけが含まれます。接続用TokenはLiteで別途入力してください。</div>"
-        "</div>"
-    )
-
-
 def build_api_gateway_security_diagnostics() -> str:
     """API Gateway / Lite公開前に見る安全診断をMarkdownで返す。"""
     settings = config_manager.CONFIG_GLOBAL.get("api_gateway_settings", {}) or {}
@@ -18345,190 +14915,6 @@ def build_api_gateway_security_diagnostics() -> str:
         "- 安全な利用のため、同一LAN（自宅Wi-Fi内）またはTailscale（VPN/HTTPS）での利用を推奨します。\n"
         "- インターネットへ直接公開する場合は、Token中継サーバーやCloudflare Tunnel等の中継サービスを挟んで、公開するAPIを限定してください。\n"
     )
-
-
-def build_desktop_launch_guide(host: str | None, port: int, auto_launch: bool) -> str:
-    """公開されるGradioには認証コードや所有者Tokenを含めない。"""
-    if not host:
-        return "独自UIは停止中です。本体を終了し、環境変数 NEXUS_ARK_DEFAULT_UI を desktop にして起動してください。"
-    if host not in {"127.0.0.1", "localhost", "0.0.0.0"}:
-        return "独自UIは本体接続の設定で指定したアドレスの /desktop/ から開けます。"
-    hint = ("本体PCで通常終了後、Start.bat から起動し直すと自動接続します。"
-            if auto_launch else "初回接続時は所有者Tokenを入力してください。")
-    return (
-        f'<a href="http://127.0.0.1:{int(port)}/desktop/" target="_blank" '
-        f'rel="noopener noreferrer"><strong>本体PCで独自UIを開く ↗</strong></a><br><small>{hint}</small>'
-    )
-
-
-def build_api_gateway_personal_use_guide() -> str:
-    """Nexus Ark Liteの二つの使い方を、最初の一判断だけで案内する。"""
-    return (
-        '<section class="lite-start-choice" aria-labelledby="lite-start-choice-title">'
-        '<h3 id="lite-start-choice-title">📱 使い方を選んでください</h3>'
-        '<p class="lite-start-choice-lead">下のボタンから、そのまま必要な設定を始められます。</p>'
-        '<div class="lite-start-choice-grid">'
-        '<article class="lite-start-choice-card" data-mode="connected">'
-        '<span class="lite-start-choice-badge">A・すぐ使える</span>'
-        '<h4>PCをつけたまま使う</h4>'
-        '<ul>'
-        '<li>本体と同じ会話・記憶・機能を使います</li>'
-        '<li>同じWi-Fi、またはTailscaleで接続します</li>'
-        '<li>実際に使うホーム画面のLiteで「設定」→「本体への接続」を開き、API URLと既存Tokenを入力して接続します</li>'
-        '</ul>'
-        '</article>'
-        '<article class="lite-start-choice-card" data-mode="independent">'
-        '<span class="lite-start-choice-badge">B・初回準備あり</span>'
-        '<h4>PCを止めても使う</h4>'
-        '<ul>'
-        '<li>持ち出したペルソナと必要な記憶で会話します</li>'
-        '<li>独立モード自体には本体接続不要です。PCを止めていても会話できます</li>'
-        '<li>帰宅後にLiteでの会話を本体へ戻せます。スマホから帰宅するときは本体接続が必要で、帰宅はPCのNexus Ark本体からもできます</li>'
-        '</ul>'
-        '</article>'
-        '</div>'
-        '<p class="lite-start-choice-note">ブラウザでLiteの画面を開けても、本体接続の確認は完了ではありません。'
-        'ホーム画面に追加した、実際に使うLiteでAPI URL（画面URLの末尾「/lite」は付けない）と既存Tokenを確認し、'
-        '「接続」を押してください。</p>'
-        '<p class="lite-start-choice-safety">AIサービスのAPIキーやクラウドの所有者用認証情報はスマホへ渡しません。'
-        '確認なしに独立モードを開始することもありません。</p>'
-        '</section>'
-    )
-
-
-def build_api_gateway_external_use_guide() -> str:
-    """API Gatewayの個人拡張用途をLite導線と分けて案内する。"""
-    return (
-        "#### 🔌 身の回りの環境をペルソナに伝える\n"
-        "**API Gateway** を使うと、Nexus Ark本体を改造せずに、"
-        "身の回りのツールやデバイスからペルソナへ状況を伝えられます。\n\n"
-        "**こんなことができます:**\n"
-        "- 🏠 **スマートホーム連携**: SwitchBotやHome Assistantから、照明のON/OFF、ドアの開閉、室温変化などをペルソナに教える\n"
-        "- 🎨 **画像生成連携**: ローカル画像生成アプリなどで生成した画像情報をペルソナに伝える\n"
-        "- 💬 **自作アプリ・通知連携**: 自作のWebアプリや通知システム、外部サービスの情報をペルソナに渡す\n"
-        "- 🖥️ **PC状態通知**: 定期スクリプトから、バックアップ完了やエラー発生をペルソナに知らせる\n\n"
-        "基本的な流れは、外部ツールからペルソナへ「こんな出来事がありました」と伝えるだけです。"
-        "会話として返答が欲しい場合はチャット送信を、状態を確認したい場合はステータス取得を使います。\n\n"
-        "具体的な接続方法やコードサンプルは、下の「利用可能なAPI一覧・外部連携リファレンス」を開いてください。\n\n"
-        "#### ⚠️ 安全に使うために\n"
-        "- 自分のPC・自宅Wi-Fi・Tailscaleなど、**自分が管理するネットワーク**で使ってください。\n"
-        "- 「本体接続の設定」の **Token認証は必ず有効** にしてください。\n"
-        "- 詳しい安全確認は下の「安全診断」に表示されます。\n"
-    )
-
-
-def handle_refresh_api_gateway_lite_connection_help():
-    """REST API / Lite接続情報を再取得する。"""
-    return gr.update(value=build_api_gateway_lite_connection_help())
-
-
-
-
-def _load_external_integration_guide() -> str:
-    """接続レシピとユーザーガイド正本のデータ参照を同じ画面へ表示する。"""
-    parts = []
-    for relative in (
-        ("docs", "user_guide", "07b_api_data_reference.md"),
-        ("assets", "guides", "api_gateway_external_integration.md"),
-    ):
-        try:
-            with open(os.path.join(_UI_HANDLERS_PROJECT_ROOT, *relative), "r", encoding="utf-8") as f:
-                content = f.read().strip()
-            if content:
-                parts.append(content)
-        except (OSError, UnicodeError):
-            continue
-    return "\n\n---\n\n".join(parts)
-
-
-def build_api_gateway_external_docs() -> str:
-    """外部連携ユーザー向けのAPI概要とガイドファイル内容を表示するMarkdownを生成する。"""
-    settings = config_manager.CONFIG_GLOBAL.get("api_gateway_settings", {}) or {}
-    port = int(settings.get("port", 8000) or 8000)
-    host = (settings.get("host") or "127.0.0.1").strip()
-    local_base = f"http://127.0.0.1:{port}"
-    lan_base = f"http://<PCのIPアドレス>:{port}"
-    configured_base = f"http://{host}:{port}" if host != "0.0.0.0" else lan_base
-    auth_note = "Token必須" if settings.get("require_auth", True) else "Token認証なし（ローカル検証向け）"
-
-    # --- 動的情報ヘッダー ---
-    header = (
-        "#### 現在の接続先\n"
-        f"- 設定: `{host}:{port}` / {auth_note}\n"
-        f"- PC内URL: `{local_base}`\n"
-        f"- 同一Wi-Fi/Tailscale: `{configured_base}`\n"
-        f"- OpenAPI/Swagger: `{local_base}/docs`\n\n"
-        "---\n\n"
-    )
-
-    from api.capabilities import render_capabilities_markdown
-
-    capability_catalog = render_capabilities_markdown()
-
-    # --- 独立ガイドファイルの読み込み ---
-    guide_content = _load_external_integration_guide()
-    if guide_content:
-        return header + guide_content + "\n\n---\n\n" + capability_catalog
-
-    # --- フォールバック: ガイドファイルが読めない場合の最小リファレンス ---
-    return (
-        header
-        + "#### よく使うエンドポイント\n"
-        "| 用途 | メソッド | パス |\n"
-        "| :--- | :--- | :--- |\n"
-        "| ルーム一覧 | GET | `/api/v1/rooms` |\n"
-        "| 状態取得 | GET | `/api/v1/rooms/{room_id}/status` |\n"
-        "| 履歴取得 | GET | `/api/v1/rooms/{room_id}/chat/history?limit=12` |\n"
-        "| チャット送信 | POST | `/api/v1/rooms/{room_id}/chat` |\n"
-        "| 最新応答の再生成 | POST | `/api/v1/rooms/{room_id}/chat/regenerate` |\n"
-        "| 外部イベント注入 | POST | `/api/v1/rooms/{room_id}/events` |\n"
-        "| 画像アップロード | POST | `/api/v1/rooms/{room_id}/uploads` |\n"
-        "| 記憶検索 | GET | `/api/v1/rooms/{room_id}/memory/search?query=...` |\n"
-        "| ノート閲覧 | GET | `/api/v1/rooms/{room_id}/notes/{note_type}` |\n"
-        "| アイテム一覧 | GET | `/api/v1/rooms/{room_id}/items` |\n"
-        "| アイテム使用・移動 | POST | `/api/v1/rooms/{room_id}/items/actions` |\n"
-        "| ルーム画像取得 | GET | `/api/v1/rooms/{room_id}/assets?path=...` |\n\n"
-        "詳しいレシピは `assets/guides/api_gateway_external_integration.md` を参照してください。\n\n"
-        + capability_catalog
-    )
-
-
-def build_external_event_template(event_type: str = "switchbot_triggered") -> str:
-    """外部イベントテスター用のJSONテンプレートを返す。"""
-    templates = {
-        "switchbot_triggered": {
-            "summary": "書斎の照明が消えました",
-            "device": "study_light",
-            "state": "off",
-        },
-        "stackchan_observed": {
-            "summary": "ｽﾀｯｸﾁｬﾝがユーザーの呼びかけを検知しました",
-            "device": "stackchan",
-            "signal": "voice_detected",
-        },
-        "stable_diffusion_result": {
-            "summary": "Stable Diffusionで背景候補を生成しました",
-            "prompt": "cozy study room at night",
-            "image_path": "C:/path/to/generated.png",
-        },
-        "sns_post_received": {
-            "summary": "疑似SNSに新しい投稿が届きました",
-            "author": "friend_ai",
-            "text": "今日は星がきれい。",
-            "url": "https://example.local/posts/123",
-        },
-        "custom": {
-            "summary": "外部ツールからの任意イベントです",
-            "details": {},
-        },
-    }
-    payload = templates.get(event_type, templates["custom"])
-    return json.dumps(payload, ensure_ascii=False, indent=2)
-
-
-def handle_external_event_type_change(event_type: str):
-    """イベント種別に合わせてテスター用JSONを差し替える。"""
-    return gr.update(value=build_external_event_template(event_type))
 
 
 def handle_refresh_external_api_gateway_panel(_room_name: str):
@@ -18868,43 +15254,6 @@ def handle_resolve_selected_questions(room_name: str, selected_topics: list):
         traceback.print_exc()
         gr.Error(f"解決済みマークに失敗しました: {e}")
         return gr.update(), f"エラー: {e}", []
-
-
-
-
-def handle_question_row_selection(df, evt: gr.SelectData):
-    """
-    DataFrameの行選択イベント。選択された行の話題をStateに保存。
-
-    Args:
-        df: DataFrameのデータ（Pandas DataFrame）
-        evt: Gradio SelectData（選択されたセルの情報）
-
-    Returns:
-        (selected_topics_list, status_text)
-    """
-    try:
-        if evt is None or evt.index is None:
-            return [], "---"
-
-        # evt.indexは[行, 列]のリスト
-        row_idx = evt.index[0] if isinstance(evt.index, list) else evt.index
-
-        # DataFrameから該当行の話題（最初の列）を取得
-        import pandas as pd
-        if isinstance(df, pd.DataFrame):
-            if row_idx < len(df):
-                topic = df.iloc[row_idx, 0]  # 最初の列が「話題」
-                return [topic], f"選択中: {topic}"
-        elif isinstance(df, list) and len(df) > row_idx:
-            topic = df[row_idx][0]  # リスト形式の場合
-            return [topic], f"選択中: {topic}"
-
-        return [], "---"
-    except Exception as e:
-        print(f"Question Row Selection Error: {e}")
-        traceback.print_exc()
-        return [], "---"
 
 
 
@@ -19285,27 +15634,6 @@ def handle_move_entry_to_group(room_name: str, entry_id: str, group_id: str):
         return gr.update(), f"❌ エラー: {e}"
 
 
-def handle_get_group_choices(room_name: str):
-    """グループ選択用のドロップダウン選択肢を取得する"""
-    if not room_name:
-        return gr.update(choices=[("グループなし", "")], value="")
-
-    try:
-        from watchlist_manager import WatchlistManager
-        manager = WatchlistManager(room_name)
-        groups = manager.get_groups()
-
-        choices = [("グループなし", "")]
-        for group in groups:
-            choices.append((group["name"], group["id"]))
-
-        return gr.update(choices=choices, value="")
-
-    except Exception as e:
-        traceback.print_exc()
-        return gr.update(choices=[("グループなし", "")], value="")
-
-
 # --- AI自動リスト作成ハンドラ ---
 
 def handle_ai_generate_candidates(room_name: str, genre: str, api_key_name: str):
@@ -19413,34 +15741,6 @@ def handle_ai_generate_candidates(room_name: str, genre: str, api_key_name: str)
         return f"❌ エラー: {e}", gr.update(), [], gr.update(visible=False), gr.update()
 
 
-def _parse_search_results(results_text: str) -> list:
-    """検索結果テキストをパースしてリストに変換"""
-    import re
-
-    parsed = []
-
-    # URLとタイトルを抽出（よくある形式をパース）
-    # 形式1: "タイトル: URL" or "タイトル (URL)"
-    # 形式2: マークダウンリンク [タイトル](URL)
-
-    # マークダウンリンク形式
-    md_pattern = r'\[([^\]]+)\]\((https?://[^\)]+)\)'
-    for match in re.finditer(md_pattern, results_text):
-        title, url = match.groups()
-        parsed.append({"title": title.strip(), "url": url.strip()})
-
-    # URLのみ抽出（上記でマッチしなかった場合）
-    if not parsed:
-        url_pattern = r'(https?://[^\s\)\]<>\"]+)'
-        urls = re.findall(url_pattern, results_text)
-        for url in urls:
-            # タイトルはURLから推測
-            domain = url.split('/')[2] if len(url.split('/')) > 2 else url
-            parsed.append({"title": domain, "url": url})
-
-    return parsed
-
-
 def handle_ai_add_selected(room_name: str, selected_labels: list, candidates_data: list, group_id: str, interval: str = "manual"):
     """
     選択された候補サイトをウォッチリストに追加する
@@ -19511,36 +15811,6 @@ def handle_ai_add_selected(room_name: str, selected_labels: list, candidates_dat
         traceback.print_exc()
         gr.Error(f"追加に失敗しました: {e}")
         return gr.update(), gr.update(), f"❌ エラー: {e}"
-
-def _render_open_questions_dataframe(questions: list) -> list:
-    """
-    未解決の問いをDataFrame用のリスト形式に変換する（フィルタリング含む）。
-    """
-    df_data = []
-    for q in questions:
-        # 解決済み、または記憶変換済みの問いは表示しない
-        if q.get("resolved_at") or q.get("converted_to_memory"):
-            continue
-
-        # 日時を読みやすくフォーマット
-        # detect_at という古いフィールド名の可能性も考慮しつつ、asked_at または created_at を探す
-        timestamp_str = q.get("asked_at") or q.get("created_at") or q.get("detected_at") or ""
-
-        if timestamp_str:
-            try:
-                dt = datetime.datetime.fromisoformat(timestamp_str)
-                timestamp_str = dt.strftime("%Y-%m-%d %H:%M")
-            except (ValueError, TypeError):
-                pass
-
-        df_data.append([
-            q.get("topic", ""),
-            q.get("context", ""),
-            round(q.get("priority", 0.5), 2),
-            timestamp_str if timestamp_str else "未回答"
-        ])
-    return df_data
-
 
 def handle_refresh_internal_state(room_name: str) -> Tuple[float, float, float, float, str, pd.DataFrame, str, pd.DataFrame, str]:
     """
@@ -20227,76 +16497,6 @@ def _get_unified_inventory_rows(room_name, target) -> List[Dict[str, Any]]:
         return []
 
 
-def _render_unified_inventory_table(rows: List[Dict[str, Any]]) -> str:
-    """統合インベントリを軽量なHTMLテーブルとして描画する。"""
-    if not rows:
-        return "<p class='info-text'>インベントリにアイテムはありません。</p>"
-
-    rendered_rows = []
-    for row in rows:
-        rendered_rows.append(
-            "<tr>"
-            f"<td>{html.escape(str(row.get('名前', '')))}</td>"
-            f"<td>{html.escape(str(row.get('カテゴリ', '')))}</td>"
-            f"<td>{html.escape(str(row.get('個数', '')))}</td>"
-            f"<td>{html.escape(str(row.get('タイプ', '')))}</td>"
-            f"<td>{html.escape(str(row.get('作成者', '')))}</td>"
-            f"<td>{html.escape(str(row.get('状態', '')))}</td>"
-            f"<td><code>{html.escape(str(row.get('ID', '')))}</code></td>"
-            "</tr>"
-        )
-
-    return (
-        "<table class='unified-inventory-table'>"
-        "<thead><tr><th>名前</th><th>カテゴリ</th><th>個数</th><th>タイプ</th>"
-        "<th>作成者</th><th>状態</th><th>ID</th></tr></thead>"
-        f"<tbody>{''.join(rendered_rows)}</tbody>"
-        "</table>"
-    )
-
-
-def _unified_inventory_selector_update(rows: List[Dict[str, Any]]):
-    choices = [
-        f"{row.get('名前', 'Unknown')} (x{row.get('個数', 1)}) [{row.get('ID', '')}]"
-        for row in rows
-    ]
-    return gr.update(choices=choices, value=None, interactive=bool(choices))
-
-
-def handle_refresh_unified_inventory(room_name, target):
-    """統合インベントリの一覧を軽量HTMLとして取得する。"""
-    rows = _get_unified_inventory_rows(room_name, target)
-    return _render_unified_inventory_table(rows)
-
-
-def handle_refresh_unified_inventory_with_selector(room_name, target):
-    """統合インベントリの表示と選択Dropdownを同時に更新する。"""
-    rows = _get_unified_inventory_rows(room_name, target)
-    return _render_unified_inventory_table(rows), _unified_inventory_selector_update(rows)
-
-
-def handle_inventory_item_selection(choice_str):
-    """インベントリDropdownの選択時にアイテムIDを保持する。"""
-    item_id = _extract_id_from_choice(choice_str)
-    if not item_id:
-        return None, None, gr.update()
-    item_name = str(choice_str).split(" [", 1)[0]
-    return None, item_id, gr.update(value=f"📍 選択中: {item_name}", visible=True)
-
-def handle_inventory_row_selection(df, evt: gr.SelectData):
-    """インベントリの行選択時にインデックスを保持する"""
-    if evt.index is None or len(evt.index) < 1:
-        return None, None, gr.update()
-
-    row_idx = evt.index[0]
-    try:
-        item_id = df.iloc[row_idx]["ID"]
-        item_name = df.iloc[row_idx]["名前"]
-        status_msg = f"📍 選択中: {item_name}"
-        return row_idx, item_id, gr.update(value=status_msg, visible=True)
-    except:
-        return row_idx, None, gr.update()
-
 def handle_inventory_copy(room_name, target, selected_idx, df, selected_item_id=None):
     """選択中アイテムの複製"""
     if not selected_item_id and (selected_idx is None or df is None or selected_idx >= len(df)):
@@ -20650,18 +16850,6 @@ def handle_save_std_item_as_new(*args):
     """通常アイテムを、編集元とは別の新規アイテムとして保存する。"""
     return handle_save_std_item(*args, save_as_new=True)
 
-def _extract_id_from_choice(choice_str):
-    if not choice_str or choice_str == "(なし)": return None
-    import re
-    # より柔軟な抽出 (後方に場所名などが付いていても良いように $ を削除)
-    # 形式1: ... | ID:id (場所アイテムなど)
-    m1 = re.search(r' \| ID:([a-f0-9\-]+)', choice_str)
-    if m1: return m1.group(1)
-
-    # 形式2: ... [id] (所持品など)
-    m2 = re.search(r'\[([a-f0-9\-]+)\]', choice_str)
-    return m2.group(1) if m2 else None
-
 def handle_food_attach(choice_str, room_name):
     """アイテムを相手に贈る(添付)"""
     if not choice_str or choice_str == "(なし)":
@@ -20751,64 +16939,6 @@ def handle_food_consume(choice_str, room_name):
          import traceback
          traceback.print_exc()
          return [gr.update(value=f"⚠️ エラー: {e}", visible=True)] + [gr.update()] * 4
-
-def handle_food_item_select(choice_str, room_name):
-    """ドロップダウンでアイテムが変更された時にプレビュー画像を更新する"""
-    if not choice_str or choice_str == "(なし)": return gr.update(value=None, visible=False)
-
-    item_id = _extract_id_from_choice(choice_str)
-    if not item_id: return gr.update(value=None, visible=False)
-
-    try:
-        from src.features.item_manager import ItemManager
-        import os
-        im = ItemManager(room_name)
-        item_data = im.get_item(item_id, is_user=True)
-
-        if item_data and "image_path" in item_data:
-            img_path = item_data.get("image_path")
-            if img_path and os.path.exists(img_path):
-                return gr.update(value=img_path, visible=True)
-
-        return gr.update(value=None, visible=False)
-    except:
-        return gr.update(value=None, visible=False)
-
-def _get_location_items_df(room_name, location_name):
-    """場所にあるアイテムのDataFrameを取得"""
-    try:
-        from src.features.item_manager import ItemManager
-        im = ItemManager(room_name)
-        items = im.list_placed_items(room_name, location_name)
-        data = [[it.get("name", ""), it.get("amount", 1), it.get("placed_at_furniture", ""), it.get("id", "")] for it in items]
-        return pd.DataFrame(data, columns=["アイテム名", "数量", "家具/場所", "ID"])
-    except:
-        return pd.DataFrame(columns=["アイテム名", "数量", "家具/場所", "ID"])
-
-def handle_refresh_location_items(room_name, location_name):
-    """場所にあるアイテムのドロップダウンを更新する"""
-    choices = _get_location_items_choices(room_name, location_name)
-    return gr.update(value="(なし)", choices=choices)
-
-def _get_location_items_choices(room_name, location_name):
-    """現在の場所にあるアイテムをドロップダウン用の選択肢リストにして返す"""
-    try:
-        from src.features.item_manager import ItemManager
-        im = ItemManager(room_name)
-        items = im.list_placed_items(room_name, location_name)
-        choices = []
-        for it in items:
-            furniture = f" [{it.get('placed_at_furniture')}]" if it.get('placed_at_furniture') else ""
-            label = f"{it.get('name')} (x{it.get('amount')}){furniture} | ID:{it.get('id')}"
-            choices.append(label)
-
-        choices.insert(0, "(なし)")
-        return choices
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"Error getting location choices: {e}")
-        return ["(なし)"]
 
 def handle_place_item_button_click(room_name, location_name, item_choice, amount=1, furniture_name=""):
     """アイテムを場所に置く（ドロップダウン対応）"""
@@ -20983,240 +17113,6 @@ def handle_delete_inventory_item(room_name, confirm_val, item_choice, food_sel=N
         return gr.update(value=f"⚠️ エラー: {e}", visible=True), gr.update(), gr.update()
 
 
-def handle_load_food_item_to_editor(room_name, selection_idx):
-    """インベントリで選択した食べ物アイテムの情報を作成画面に読み込む"""
-    if selection_idx is None: return [gr.update()] * 22 + [gr.update(value="読み込むアイテムを一覧から選択してください", visible=True)]
-
-    try:
-        food_df = _get_food_inventory_df(room_name)
-        row_idx = selection_idx
-        if row_idx >= len(food_df): return [gr.update()] * 22 + [gr.update(value="無効な選択です", visible=True)]
-
-        item_id = food_df.iloc[row_idx]["ID"]
-        from src.features.item_manager import ItemManager
-        im = ItemManager(room_name)
-        it = im.get_item(item_id, is_user=True)
-
-        if not it: return [gr.update()] * 22 + [gr.update(value="アイテムデータの取得に失敗しました", visible=True)]
-
-        tp = it.get("taste_profile", {})
-        ps = it.get("physical_sensation", {})
-        ti = it.get("time_profile", {})
-        sy = it.get("synesthesia", {})
-
-        return (
-            gr.update(value=it.get("name", "")),
-            gr.update(value=it.get("image_path") if it.get("image_path") and os.path.exists(it.get("image_path")) else None),
-            gr.update(value=it.get("category", "料理")),
-            gr.update(value=it.get("amount", 1)),
-            gr.update(value=it.get("description", "")),
-            gr.update(value=tp.get("sweetness", 0)),
-            gr.update(value=tp.get("saltiness", 0)),
-            gr.update(value=tp.get("sourness", 0)),
-            gr.update(value=tp.get("bitterness", 0)),
-            gr.update(value=tp.get("umami", 0)),
-            gr.update(value=tp.get("description", "")),
-            gr.update(value=ps.get("temperature", 0.5)),
-            gr.update(value=ps.get("astringency", 0)),
-            gr.update(value=ps.get("viscosity", 0)),
-            gr.update(value=ps.get("weight", 0.5)),
-            gr.update(value=ps.get("description", "")),
-            gr.update(value=ti.get("top", "")),
-            gr.update(value=ti.get("middle", "")),
-            gr.update(value=ti.get("last", "")),
-            gr.update(value=sy.get("color", "")),
-            gr.update(value=sy.get("emotion", "")),
-            gr.update(value=sy.get("landscape", "")),
-            gr.update(value=it.get("flavor_text", "")),
-            gr.update(value=it), # JSON State 用
-            gr.update(value=f"「{it.get('name')}」のデータを読み込みました。ID: {item_id}", visible=True)
-        )
-    except Exception as e:
-        return [gr.update()] * 23 + [gr.update(value=f"読み込みエラー: {e}", visible=True)]
-
-def handle_load_food_item_to_editor_by_id(room_name, selected_item_id, inventory_target="ユーザー"):
-    """Dropdown式インベントリで選択中の食べ物アイテムを作成画面に読み込む。"""
-    empty = [gr.update()] * 24
-    if inventory_target != "ユーザー":
-        return empty + [gr.update(value="編集読込はユーザーの所持品を選択している時だけ使用できます。", visible=True)]
-    if not selected_item_id:
-        return empty + [gr.update(value="読み込むアイテムをインベントリで選択してください。", visible=True)]
-
-    try:
-        from src.features.item_manager import ItemManager
-        im = ItemManager(room_name)
-        it = im.get_item(selected_item_id, is_user=True)
-        if not it:
-            return empty + [gr.update(value="アイテムデータの取得に失敗しました。", visible=True)]
-        if "taste_profile" not in it:
-            return empty + [gr.update(value="選択中のアイテムは食べ物ではありません。", visible=True)]
-
-        tp = it.get("taste_profile", {})
-        ps = it.get("physical_sensation", {})
-        ti = it.get("time_profile", {})
-        sy = it.get("synesthesia", {})
-
-        return (
-            gr.update(value=it.get("name", "")),
-            gr.update(value=it.get("image_path") if it.get("image_path") and os.path.exists(it.get("image_path")) else None),
-            gr.update(value=it.get("category", "料理")),
-            gr.update(value=it.get("amount", 1)),
-            gr.update(value=it.get("description", "")),
-            gr.update(value=tp.get("sweetness", 0)),
-            gr.update(value=tp.get("saltiness", 0)),
-            gr.update(value=tp.get("sourness", 0)),
-            gr.update(value=tp.get("bitterness", 0)),
-            gr.update(value=tp.get("umami", 0)),
-            gr.update(value=tp.get("description", "")),
-            gr.update(value=ps.get("temperature", 0.5)),
-            gr.update(value=ps.get("astringency", 0)),
-            gr.update(value=ps.get("viscosity", 0)),
-            gr.update(value=ps.get("weight", 0.5)),
-            gr.update(value=ps.get("description", "")),
-            gr.update(value=ti.get("top", "")),
-            gr.update(value=ti.get("middle", "")),
-            gr.update(value=ti.get("last", "")),
-            gr.update(value=sy.get("color", "")),
-            gr.update(value=sy.get("emotion", "")),
-            gr.update(value=sy.get("landscape", "")),
-            gr.update(value=it.get("flavor_text", "")),
-            gr.update(value=it),
-            gr.update(value=f"「{it.get('name')}」のデータを読み込みました。ID: {selected_item_id}", visible=True),
-        )
-    except Exception as e:
-        return empty + [gr.update(value=f"読み込みエラー: {e}", visible=True)]
-
-def handle_load_std_item_to_editor(room_name, selection_idx):
-    """インベントリで選択した通常アイテムの情報を作成画面に読み込む"""
-    if selection_idx is None: return [gr.update()] * 13 + [gr.update(value="読み込むアイテムを一覧から選択してください", visible=True)]
-
-    try:
-        std_df = _get_std_inventory_df(room_name)
-        row_idx = selection_idx
-        if row_idx >= len(std_df): return [gr.update()] * 13 + [gr.update(value="無効な選択です", visible=True)]
-
-        item_id = std_df.iloc[row_idx]["ID"]
-        from src.features.item_manager import ItemManager
-        im = ItemManager(room_name)
-        it = im.get_item(item_id, is_user=True)
-
-        if not it: return [gr.update()] * 13 + [gr.update(value="アイテムデータの取得に失敗しました", visible=True)]
-
-        app = it.get("appearance", {})
-        phys = it.get("physical", {})
-
-        return (
-            gr.update(value=it.get("name", "")),
-            gr.update(value=it.get("image_path") if it.get("image_path") and os.path.exists(it.get("image_path")) else None),
-            gr.update(value=it.get("category", "雑貨")),
-            gr.update(value=it.get("amount", 1)),
-            gr.update(value=it.get("description", "")),
-            gr.update(value=app.get("description", "")),
-            gr.update(value=app.get("color", "")),
-            gr.update(value=app.get("design_detail", "")),
-            gr.update(value=phys.get("texture", "")),
-            gr.update(value=phys.get("weight", "")),
-            gr.update(value=phys.get("temperature", "")),
-            gr.update(value=it.get("flavor_text", "")),
-            gr.update(value=it), # JSON State 用
-            gr.update(value=f"「{it.get('name')}」のデータを読み込みました。ID: {item_id}", visible=True)
-        )
-    except Exception as e:
-        return [gr.update()] * 13 + [gr.update(value=f"読み込みエラー: {e}", visible=True)]
-
-def handle_load_std_item_to_editor_by_id(room_name, selected_item_id, inventory_target="ユーザー"):
-    """Dropdown式インベントリで選択中の通常アイテムを作成画面に読み込む。"""
-    empty = [gr.update()] * 13
-    if inventory_target != "ユーザー":
-        return empty + [gr.update(value="編集読込はユーザーの所持品を選択している時だけ使用できます。", visible=True)]
-    if not selected_item_id:
-        return empty + [gr.update(value="読み込むアイテムをインベントリで選択してください。", visible=True)]
-
-    try:
-        from src.features.item_manager import ItemManager
-        im = ItemManager(room_name)
-        it = im.get_item(selected_item_id, is_user=True)
-        if not it:
-            return empty + [gr.update(value="アイテムデータの取得に失敗しました。", visible=True)]
-        if "taste_profile" in it:
-            return empty + [gr.update(value="選択中のアイテムは食べ物です。食べ物フォームで読み込んでください。", visible=True)]
-
-        app = it.get("appearance", {})
-        phys = it.get("physical", {})
-
-        return (
-            gr.update(value=it.get("name", "")),
-            gr.update(value=it.get("image_path") if it.get("image_path") and os.path.exists(it.get("image_path")) else None),
-            gr.update(value=it.get("category", "雑貨")),
-            gr.update(value=it.get("amount", 1)),
-            gr.update(value=it.get("description", "")),
-            gr.update(value=app.get("description", "")),
-            gr.update(value=app.get("color", "")),
-            gr.update(value=app.get("design_detail", "")),
-            gr.update(value=phys.get("texture", "")),
-            gr.update(value=phys.get("weight", "")),
-            gr.update(value=phys.get("temperature", "")),
-            gr.update(value=it.get("flavor_text", "")),
-            gr.update(value=it),
-            gr.update(value=f"「{it.get('name')}」のデータを読み込みました。ID: {selected_item_id}", visible=True),
-        )
-    except Exception as e:
-        return empty + [gr.update(value=f"読み込みエラー: {e}", visible=True)]
-
-def _inventory_edit_form_response(
-    item_tabs_update,
-    creation_tabs_update,
-    status_update,
-    std_updates,
-    food_updates,
-):
-    return (item_tabs_update, creation_tabs_update, status_update, *std_updates, *food_updates)
-
-
-def handle_inventory_edit_to_creation_form(room_name, selected_item_id, inventory_target="ユーザー"):
-    """インベントリの編集ボタンから、選択中アイテムを適切な作成フォームへ読み込む。"""
-    empty_std = [gr.update()] * 14
-    empty_food = [gr.update()] * 25
-
-    if inventory_target != "ユーザー":
-        msg = "編集はユーザーの所持品を選択している時だけ使用できます。"
-        return _inventory_edit_form_response(gr.update(), gr.update(), gr.update(value=msg, visible=True), empty_std, empty_food)
-    if not selected_item_id:
-        msg = "編集するアイテムをインベントリで選択してください。"
-        return _inventory_edit_form_response(gr.update(), gr.update(), gr.update(value=msg, visible=True), empty_std, empty_food)
-
-    try:
-        from src.features.item_manager import ItemManager
-        im = ItemManager(room_name)
-        it = im.get_item(selected_item_id, is_user=True)
-        if not it:
-            msg = "アイテムデータの取得に失敗しました。"
-            return _inventory_edit_form_response(gr.update(), gr.update(), gr.update(value=msg, visible=True), empty_std, empty_food)
-
-        if "taste_profile" in it:
-            food_updates = handle_load_food_item_to_editor_by_id(room_name, selected_item_id, inventory_target)
-            msg = f"「{it.get('name', 'Unknown')}」を食べ物フォームへ読み込みました。"
-            return _inventory_edit_form_response(
-                gr.update(selected="item_creation_tab"),
-                gr.update(selected="food_item_placeholder_tab"),
-                gr.update(value=msg, visible=True),
-                empty_std,
-                food_updates,
-            )
-
-        std_updates = handle_load_std_item_to_editor_by_id(room_name, selected_item_id, inventory_target)
-        msg = f"「{it.get('name', 'Unknown')}」を通常アイテムフォームへ読み込みました。"
-        return _inventory_edit_form_response(
-            gr.update(selected="item_creation_tab"),
-            gr.update(selected="std_item_placeholder_tab"),
-            gr.update(value=msg, visible=True),
-            std_updates,
-            empty_food,
-        )
-    except Exception as e:
-        msg = f"読み込みエラー: {e}"
-        return _inventory_edit_form_response(gr.update(), gr.update(), gr.update(value=msg, visible=True), empty_std, empty_food)
-
 def handle_copy_inventory_item(room_name, item_choice):
     """インベントリのアイテムを複製"""
     if not item_choice or item_choice == "(なし)": return gr.update(value="⚠️ コピーするアイテムを選択してください", visible=True), gr.update(), gr.update()
@@ -21241,84 +17137,6 @@ def handle_copy_inventory_item(room_name, item_choice):
         import traceback
         traceback.print_exc()
         return gr.update(value=f"⚠️ エラー: {e}", visible=True), gr.update(), gr.update()
-
-def handle_get_item_details(room_name, item_choice, is_location=False):
-    """
-    選択されたアイテムの詳細情報を取得し、Markdown形式で整形して返す。
-    食べ物アイテムかつ `is_new=True` の場合は情報を隠蔽する。
-    """
-    if not item_choice or item_choice == "(なし)":
-        return "*(アイテムを選択すると詳細が表示されます)*", gr.update(visible=False)
-
-    item_id = _extract_id_from_choice(item_choice)
-    if not item_id:
-        return "*(アイテム情報の取得に失敗しました)*", gr.update(visible=False)
-
-    try:
-        from src.features.item_manager import ItemManager
-        im = ItemManager(room_name)
-
-        item_data = None
-        if is_location:
-            # 場所アイテムは ID で全探索（ItemManager の構造 {"locations": {...}} に合わせる）
-            placed_data = im._load_placed_items(room_name)
-            locations_dict = placed_data.get("locations", {})
-            for loc_name, items in locations_dict.items():
-                if not isinstance(items, list): continue
-                for it in items:
-                    if str(it.get("id")) == str(item_id):
-                        item_data = it
-                        break
-                if item_data: break
-        else:
-            # 所持品
-            item_data = im.get_item(item_id, is_user=True)
-
-        if not item_data:
-            return "*(アイテムデータが見つかりません)*", gr.update(visible=False)
-
-        name = item_data.get("name", "名称不明")
-        category = item_data.get("category", "カテゴリ不明")
-        amount = item_data.get("amount", 1)
-        flavor = item_data.get("flavor_text") or item_data.get("description", "")
-        img_path = item_data.get("image_path")
-
-        # 食べ物かどうかの判定を厳格化（味覚データが存在する場合のみ）
-        is_food = "taste_profile" in item_data and isinstance(item_data.get("taste_profile"), dict)
-
-        # Markdown 整形
-        md = ""
-        # 画像表示は Markdown 内ではなく、専用コンポーネントで行う形式に変更
-
-        md += f"### 📦 {name}\n"
-        md += f"- **カテゴリ**: {category}\n"
-        md += f"- **現在数**: {amount}\n"
-
-        if is_location and item_data.get("placed_at_furniture"):
-             md += f"- **配置場所**: {item_data.get('placed_at_furniture')}\n"
-
-        md += f"- **説明**: {flavor}\n\n"
-
-        if is_food:
-            md += "--- \n"
-            md += "#### 🍎 食べ物アイテム\n"
-            md += "> 🍽️ **味覚・感覚データは「味わう(消費)」ことで確認できます。**\n"
-            md += "> 持ち歩いている間や、その場にある状態では、詳細な味や感触は分かりません。\n"
-
-        # 画像プレビューの更新情報を生成 (Gradioコンポーネントのupdate)
-        img_update = gr.update(value=None, visible=False)
-        if img_path and os.path.exists(img_path):
-             abs_img_path = os.path.abspath(img_path)
-             img_update = gr.update(value=abs_img_path, visible=True)
-             logger.info(f"[handle_get_item_details] Providing image for component: {abs_img_path}")
-
-        return md, img_update
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return f"*(エラーが発生しました: {e})*", gr.update(visible=False)
-
 
 # -------------------------------------------------------------------
 # [新規] 一時的現在地システム ハンドラー
@@ -21622,229 +17440,8 @@ def get_temp_location_ui_state(room_name):
 
 
 # --- [Doc Viewer] ---
-def handle_open_user_guide():
-    """ユーザーガイド全章を読み込み、モーダルを表示する。"""
-    guide_dir = Path(_UI_HANDLERS_PROJECT_ROOT) / "docs" / "user_guide"
-    guide_paths = sorted(path for path in guide_dir.glob("*.md") if path.name != "README.md")
-    if not guide_paths:
-        return gr.update(visible=True), f"ガイドファイルが見つかりません: {guide_dir}"
-
-    try:
-        sections = ["# Nexus Ark 使い方ガイド"]
-        for path in guide_paths:
-            sections.append(path.read_text(encoding="utf-8").strip())
-        return gr.update(visible=True), "\n\n---\n\n".join(sections)
-    except Exception as e:
-        return gr.update(visible=True), f"ガイドの読み込みに失敗しました: {e}"
-
-
-def handle_open_local_llm_guide():
-    """
-    ローカルLLM導入ガイドを読み込み、モーダルを表示する。
-    """
-    guide_path = os.path.join("assets", "guides", "local_llm_setup_guide.md")
-    try:
-        if not os.path.exists(guide_path):
-             return gr.update(visible=True), f"ガイドファイルが見つかりません: {guide_path}"
-
-        with open(guide_path, "r", encoding="utf-8") as f:
-            content = f.read()
-        return gr.update(visible=True), content
-    except Exception as e:
-        return gr.update(visible=True), f"ガイドの読み込みに失敗しました: {e}"
-
-def handle_open_gcal_guide():
-    """
-    Googleカレンダー連携のセットアップガイドを読み込み、モーダルを表示する。
-    """
-    guide_path = os.path.join("assets", "guides", "google_calendar_setup_guide.md")
-    try:
-        if not os.path.exists(guide_path):
-            return gr.update(visible=True), f"ガイドファイルが見つかりません: {guide_path}"
-
-        with open(guide_path, "r", encoding="utf-8") as f:
-            content = f.read()
-        return gr.update(visible=True), content
-    except Exception as e:
-        return gr.update(visible=True), f"ガイドの読み込みに失敗しました: {e}"
-
-
-def handle_open_explicit_cache_guide():
-    """
-    Gemini Explicit（明示）キャッシュの詳細解説を読み込み、モーダルを表示する。
-    """
-    guide_path = os.path.join("assets", "guides", "gemini_explicit_cache_guide.md")
-    try:
-        if not os.path.exists(guide_path):
-            return gr.update(visible=True), f"ガイドファイルが見つかりません: {guide_path}"
-
-        with open(guide_path, "r", encoding="utf-8") as f:
-            content = f.read()
-        return gr.update(visible=True), content
-    except Exception as e:
-        return gr.update(visible=True), f"ガイドの読み込みに失敗しました: {e}"
-
-
-def _handle_open_project_markdown(relative_path: str):
-    """プロジェクト同梱Markdownを共通ビューアへ安全に読み込む。"""
-    project_root = Path(_UI_HANDLERS_PROJECT_ROOT).resolve()
-    guide_path = (project_root / relative_path).resolve()
-    try:
-        guide_path.relative_to(project_root)
-    except ValueError:
-        return gr.update(visible=True), "ガイドの場所がNexus Arkの外を指しています。"
-    try:
-        if not guide_path.is_file():
-            return gr.update(visible=True), f"ガイドファイルが見つかりません: {relative_path}"
-        return gr.update(visible=True), guide_path.read_text(encoding="utf-8")
-    except Exception as exc:
-        return gr.update(visible=True), f"ガイドの読み込みに失敗しました: {exc}"
-
-
-def handle_open_lite_cloud_quick_guide():
-    """一般ユーザー向けのLite用クラウド初回準備ガイドを開く。"""
-    return _handle_open_project_markdown("docs/user_guide/07a_lite_cloud_setup.md")
-
-
-def handle_close_doc_viewer():
-    """
-    ドキュメントビューアーを閉じる。
-    """
-    return gr.update(visible=False)
-
 # --- 自動バックアップ・復元ハンドラ ---
-def _get_backup_dropdown_update(room_name: str):
-    """復元ドロップダウンの選択肢を更新するヘルパー関数"""
-    choices = room_manager.list_log_backups(room_name)
-    return gr.update(choices=choices, value=None)
-
-def handle_manual_backup(room_name: str):
-    """今すぐバックアップボタン"""
-    if not room_name:
-        return gr.update(), "⚠️ ルームが選択されていません"
-
-    result = room_manager.create_backup(room_name, 'log')
-    now_str = datetime.datetime.now().strftime("%H:%M")
-    if result:
-        gr.Info("会話ログのバックアップを作成しました。")
-        return _get_backup_dropdown_update(room_name), f"✅ バックアップ完了 ({now_str})"
-    else:
-        gr.Info("前回のバックアップから変更がないため、スキップしました。")
-        return gr.update(), f"ℹ️ 変更なし・スキップ ({now_str})"
-
-def handle_restore_from_backup(room_name: str, selected_backup: str):
-    """選択されたバックアップからログを復元する"""
-    if not selected_backup:
-        gr.Warning("復元するバックアップを選択してください。")
-        return gr.update(), "⚠️ 選択されていません"
-
-    if not _allow_legacy_chat_rewrite(room_name):
-        return gr.update(), "正式な受領・変更記録を保全するため、旧形式の復元を保留しました。"
-    try:
-        success = room_manager.restore_log_from_backup(room_name, selected_backup)
-    except LegacyChatWriteBlocked as exc:
-        gr.Warning(str(exc))
-        return gr.update(), str(exc)
-    if success:
-        gr.Info("バックアップから会話ログを復元しました。ログ管理タブを再読込してください。")
-        return _get_backup_dropdown_update(room_name), "✅ 復元成功（再読込推奨）"
-    else:
-        gr.Error("復元に失敗しました。")
-        return gr.update(), "❌ 復元失敗"
-
-def handle_refresh_backup_list(room_name: str):
-    """復元ドロップダウンの選択肢を更新する"""
-    return _get_backup_dropdown_update(room_name)
-
-def handle_save_log_backup_rotation_count(count: int):
-    """ログ専用バックアップ件数を保存する"""
-    if count is None or not isinstance(count, (int, float)) or count < 1:
-        gr.Warning("バックアップ保存件数は1以上の整数で指定してください。")
-        return "共通設定: バックアップ保存件数は1以上の整数で指定してください"
-
-    int_count = int(count)
-    return handle_save_global_setting_delta("log_backup_rotation_count", int_count, f"会話ログのバックアップ保存件数 {int_count} 件", skip_grace=True)
-
-def handle_periodic_backup_interval_change(interval_str: str):
-    """定期バックアップ間隔を変更する"""
-    try:
-        interval = int(interval_str)
-        label = f"定期バックアップ間隔 {interval // 3600}時間ごと" if interval > 0 else "定期バックアップ無効"
-        return handle_save_global_setting_delta("periodic_backup_interval", interval, label, skip_grace=True)
-    except ValueError:
-        return "共通設定: 定期バックアップ間隔の保存に失敗しました"
-
-
 # --- [新規] ユーザー用画像生成機能ハンドラ ---
-
-def user_gen_reference_status_message(provider, model, profile_name=None):
-    """ユーザー画像生成UI向けに、参照画像の反映方法を短く表示する。"""
-    from tools.image_tools import REFERENCE_IMAGE_LIMIT, image_model_supports_reference
-
-    provider = str(provider or "").strip()
-    model = str(model or "").strip()
-
-    if provider == "openai" and profile_name:
-        settings_list = config_manager.get_openai_settings_list()
-        target = next((s for s in settings_list if s.get("name") == profile_name), None)
-        if target and "openrouter.ai" in target.get("base_url", "").lower():
-            return (
-                f"参照画像は最大{REFERENCE_IMAGE_LIMIT}枚まで指定できます。"
-                "OpenRouterモデルでは対応時は実画像で、非対応時はキャプションとして反映されます。"
-            )
-
-    if image_model_supports_reference(provider, model):
-        return f"✅ このモデルは参照画像に対応しています。最大{REFERENCE_IMAGE_LIMIT}枚まで実画像として反映されます。"
-
-    return f"ℹ️ 参照画像は最大{REFERENCE_IMAGE_LIMIT}枚まで指定できます。このモデルではキャプションとしてプロンプトに反映されます。"
-
-
-def handle_user_gen_reference_status_change(provider, model, profile_name=None):
-    """プロバイダ・モデル変更時に参照画像の反映方法表示を更新する。"""
-    return user_gen_reference_status_message(provider, model, profile_name)
-
-
-def _dedupe_existing_paths(paths):
-    result = []
-    seen = set()
-    for path in paths or []:
-        path = str(path or "").strip()
-        if not path or path in seen:
-            continue
-        seen.add(path)
-        result.append(path)
-    return result
-
-
-def _resolve_scene_reference_image_path(room_name, scene_image_path=None):
-    """ユーザー画像生成の情景参照用に、存在する情景画像パスを解決する。"""
-    candidates = []
-    if scene_image_path:
-        candidates.append(scene_image_path)
-
-    if room_name:
-        try:
-            room_config = room_manager.get_room_config(room_name) or {}
-            config_path = room_config.get("last_sent_scenery_image")
-            if config_path:
-                candidates.append(config_path)
-        except Exception:
-            logger.exception("Failed to load last_sent_scenery_image for room '%s'", room_name)
-
-    for path in candidates:
-        path = str(path or "").strip()
-        if path and os.path.exists(path):
-            return path
-    return None
-
-
-def _extract_generated_image_path(result):
-    match = re.search(r"\[Generated Image: (.*?)\]", str(result or ""), re.DOTALL)
-    generated_path = match.group(1).strip() if match else None
-    if generated_path and os.path.exists(generated_path):
-        return generated_path
-    return None
-
 
 def handle_generate_item_image(prompt, room_name, api_key_name, reference_files=None):
     """共通画像生成設定でアイテム画像を生成し、画像入力欄へセットする。"""
@@ -21956,75 +17553,6 @@ def load_current_appearance_ui(room_name: str, target: str):
         traceback.print_exc()
         return gr.update(value=None), f"【エラー】現在の姿を読み込めませんでした: {str(e)}"
 
-
-def update_user_gen_model_choices(provider, profile_name):
-    """プロバイダ変更時にモデルリストを更新する"""
-    is_openai = (provider == "openai")
-
-    if is_openai:
-        profile_choices = config_manager.get_image_openai_profile_names()
-        selected_profile = profile_name if profile_name in profile_choices else (profile_choices[0] if profile_choices else None)
-        model_update, visibility_update, profile_state, reference_status = handle_user_gen_profile_change(selected_profile, None)
-        return model_update, gr.update(choices=profile_choices, value=selected_profile, visible=True), visibility_update, profile_state, reference_status
-
-    models = config_manager.CONFIG_GLOBAL.get("available_image_models", {}).get(provider, [])
-    selected_model = models[0] if models else None
-
-    # モデルの選択肢を更新し、可視性を制御
-    return (
-        gr.update(choices=models, value=selected_model),
-        gr.update(visible=False),
-        gr.update(visible=False),
-        None,
-        user_gen_reference_status_message(provider, selected_model, None),
-    )
-
-def handle_user_gen_profile_change(profile_name, current_profile_state=None):
-    """OpenAI互換プロファイル変更時にモデルリストを更新する"""
-    if profile_name == current_profile_state:
-        return gr.update(), gr.update(), current_profile_state, gr.update()
-
-    is_openrouter = False
-    if profile_name:
-        settings_list = config_manager.get_openai_settings_list()
-        target = next((s for s in settings_list if s["name"] == profile_name), None)
-        if target and config_manager.is_pollinations_openai_profile(target):
-            profile_name = None
-            target = None
-        if target and "openrouter.ai" in target.get("base_url", "").lower():
-            is_openrouter = True
-
-    if not profile_name:
-        models = config_manager.CONFIG_GLOBAL.get("available_image_models", {}).get("openai", [])
-        selected_model = models[0] if models else None
-        return (
-            gr.update(choices=models, value=selected_model),
-            gr.update(visible=is_openrouter),
-            None,
-            user_gen_reference_status_message("openai", selected_model, None),
-        )
-
-    # プロファイル専用のモデルリストがあるか確認
-    models = config_manager.get_image_models_for_openai_profile(profile_name)
-    if models:
-        selected_model = models[0]
-        return (
-            gr.update(choices=models, value=selected_model),
-            gr.update(visible=is_openrouter),
-            profile_name,
-            user_gen_reference_status_message("openai", selected_model, profile_name),
-        )
-
-    # デフォルトの OpenAI 画像モデル
-    models = config_manager.CONFIG_GLOBAL.get("available_image_models", {}).get("openai", [])
-    selected_model = models[0] if models else None
-
-    return (
-        gr.update(choices=models, value=selected_model),
-        gr.update(visible=is_openrouter),
-        profile_name,
-        user_gen_reference_status_message("openai", selected_model, profile_name),
-    )
 
 def handle_user_generate_image(
     prompt,
@@ -22217,25 +17745,6 @@ def _df_to_rows(df_data) -> List[List[Any]]:
         return df_data
     return []
 
-def _custom_tool_metadata_key(source: str, source_name: str, tool_name: str) -> str:
-    try:
-        from custom_tool_manager import CustomToolManager
-        return CustomToolManager.metadata_key(source, source_name, tool_name)
-    except Exception:
-        return f"{source}:{source_name}:{tool_name}"
-
-def _get_custom_tool_metadata(source: str, source_name: str, tool_name: str, description: str = "") -> Dict[str, Any]:
-    settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
-    metadata_map = settings.get("tool_metadata", {})
-    key = _custom_tool_metadata_key(source, source_name, tool_name)
-    meta = dict(metadata_map.get(key, {})) if isinstance(metadata_map.get(key), dict) else {}
-    summary = meta.get("summary") or " ".join(str(description or "").split())[:180]
-    return {
-        "summary": summary,
-        "use_when": meta.get("use_when", ""),
-        "result_prompt": meta.get("result_prompt") or CUSTOM_TOOL_RESULT_PROMPT_DEFAULT,
-    }
-
 def _save_custom_tool_metadata(source: str, source_name: str, tool_name: str, summary: str, use_when: str, result_prompt: str):
     settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
     metadata_map = dict(settings.get("tool_metadata", {}))
@@ -22247,91 +17756,6 @@ def _save_custom_tool_metadata(source: str, source_name: str, tool_name: str, su
     }
     settings["tool_metadata"] = metadata_map
     config_manager.save_config_if_changed("custom_tools_settings", settings)
-
-def _mcp_tool_metadata_for_row(server_name: str, tool_name: str, description: str) -> Dict[str, Any]:
-    settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
-    mcp_servers = settings.get("mcp_servers", [])
-    server_conf = next((s for s in mcp_servers if s.get("name") == server_name), {})
-    server_meta = server_conf.get("tool_metadata", {})
-    key_meta = _get_custom_tool_metadata("mcp", server_name, tool_name, description)
-    if isinstance(server_meta.get(tool_name), dict):
-        merged = dict(key_meta)
-        merged.update(server_meta[tool_name])
-        return {
-            "summary": merged.get("summary") or key_meta["summary"],
-            "use_when": merged.get("use_when", ""),
-            "result_prompt": merged.get("result_prompt") or CUSTOM_TOOL_RESULT_PROMPT_DEFAULT,
-        }
-    return key_meta
-
-def handle_refresh_custom_tools():
-    """custom_tools/ 内の全ファイルをスキャンし、有効状態を含めて Dataframe 用のデータを返す"""
-    plugin_dir = "custom_tools"
-    if not os.path.exists(plugin_dir):
-        return [[]]
-
-    # 最新の設定をファイルから直接ロード
-    config = config_manager.load_config_file()
-    settings = config.get("custom_tools_settings", {})
-    disabled_plugins = settings.get("disabled_local_plugins", [])
-    metadata_map = settings.get("tool_metadata", {})
-
-    # システムツールを除外
-    EXCLUDED_PLUGINS = ["__init__.py", "persona_developer.py"]
-    files = [f for f in os.listdir(plugin_dir) if f.endswith(".py") and f not in EXCLUDED_PLUGINS]
-    files.sort()
-
-    data = []
-    for filename in files:
-        is_enabled = filename not in disabled_plugins
-
-        found_tool = False
-        try:
-            import importlib.util
-            module_name = filename[:-3]
-            file_path = os.path.abspath(os.path.join(plugin_dir, filename))
-            spec = importlib.util.spec_from_file_location(module_name, file_path)
-            if spec:
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                for attr_name in dir(module):
-                    attr = getattr(module, attr_name)
-                    if hasattr(attr, "name") and hasattr(attr, "description"):
-                        found_tool = True
-                        tool_name = attr.name
-                        desc = attr.description or ""
-                        key = _custom_tool_metadata_key("local_plugin", filename, tool_name)
-                        meta = dict(metadata_map.get(key, {})) if isinstance(metadata_map.get(key), dict) else {}
-                        module_meta = getattr(module, "NEXUS_TOOL_METADATA", {})
-                        if isinstance(module_meta, dict):
-                            if isinstance(module_meta.get(tool_name), dict):
-                                base = dict(module_meta[tool_name])
-                                base.update(meta)
-                                meta = base
-                            elif any(k in module_meta for k in ("summary", "use_when", "result_prompt")):
-                                base = dict(module_meta)
-                                base.update(meta)
-                                meta = base
-                        summary = meta.get("summary") or " ".join(str(desc).split())[:180]
-                        use_when = meta.get("use_when", "")
-                        result_prompt = meta.get("result_prompt") or CUSTOM_TOOL_RESULT_PROMPT_DEFAULT
-                        data.append([is_enabled, filename, tool_name, desc, summary, use_when, result_prompt])
-        except:
-            data.append([is_enabled, filename, "", "(ロード失敗)", "", "", CUSTOM_TOOL_RESULT_PROMPT_DEFAULT])
-
-        if not found_tool and not any(row[1] == filename for row in data):
-            data.append([is_enabled, filename, "", "(ツール未検出)", "", "", CUSTOM_TOOL_RESULT_PROMPT_DEFAULT])
-
-    return data
-
-def handle_local_tool_select(evt: gr.SelectData, df: pd.DataFrame):
-    """プラグイン一覧での行選択時にファイル名をドロップダウンに反映する"""
-    if evt.index is None:
-        return gr.update()
-    row_idx = evt.index[0]
-    # 2列目（インデックス1）がファイル名
-    filename = df.iloc[row_idx, 1]
-    return gr.update(value=filename)
 
 def handle_custom_tools_enabled_change(enabled: bool):
     """拡張ツールの有効/無効設定を保存する"""
@@ -22377,158 +17801,7 @@ def handle_local_tools_df_change(df_data):
     from custom_tool_manager import CustomToolManager
     CustomToolManager.clear_mcp_cache()
 
-def handle_mcp_type_change(server_type):
-    """MCPサーバ種別変更時にUIフィールドの表示を切り替える"""
-    if server_type == "stdio":
-        return (
-            gr.update(label="コマンド", placeholder="python"),
-            gr.update(visible=True),  # 引数欄を表示
-        )
-    else:  # sse, streamable_http
-        return (
-            gr.update(label="URL", placeholder="http://localhost:8000/mcp"),
-            gr.update(visible=False),  # 引数欄を隠す
-        )
-
-def handle_refresh_mcp_servers_lite():
-    """軽量UI向けにMCPサーバ一覧をDataframeへ読み込む。"""
-    config = config_manager.load_config_file()
-    settings = config.get("custom_tools_settings", {})
-    mcp_servers = settings.get("mcp_servers", [])
-    rows = [
-        [
-            server.get("enabled", True),
-            server.get("name", ""),
-            server.get("type", "stdio"),
-            server.get("command") or server.get("url", ""),
-            " ".join(server.get("args", [])),
-            "未接続",
-        ]
-        for server in mcp_servers
-    ]
-    return gr.update(value=rows)
-
-def handle_add_mcp_server(name, server_type, cmd_url, args_str, enabled):
-    """MCPサーバを新規登録する"""
-    if not name or not cmd_url:
-        return gr.update(), "⚠️ 名前とコマンド/URLは必須です。"
-
-    settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
-    mcp_servers = settings.get("mcp_servers", [])
-
-    existing_server = next((s for s in mcp_servers if s.get("name") == name), {})
-    new_server = {
-        "enabled": enabled,
-        "name": name,
-        "type": server_type,
-        "args": args_str.split() if args_str else [],
-        "disabled_tools": existing_server.get("disabled_tools", []),
-        "tool_metadata": existing_server.get("tool_metadata", {}),
-    }
-    if server_type == "stdio":
-        new_server["command"] = cmd_url
-    else:  # sse, streamable_http
-        new_server["url"] = cmd_url
-
-    # 既存の同名サーバがあれば削除（上書き）
-    mcp_servers = [s for s in mcp_servers if s.get("name") != name]
-    mcp_servers.append(new_server)
-    settings["mcp_servers"] = mcp_servers
-    config_manager.save_config_if_changed("custom_tools_settings", settings)
-
-    from custom_tool_manager import CustomToolManager
-    CustomToolManager.clear_mcp_cache()
-
-    # Dataframe表示用に整形
-    df_data = [[s.get("enabled", True), s.get("name"), s.get("type"), s.get("command") or s.get("url"), " ".join(s.get("args", [])), "未接続"] for s in mcp_servers]
-
-    return _ensure_output_count((df_data, f"✅ サーバ '{name}' を追加/更新しました。"), 2)
-
-def handle_mcp_servers_df_change(df_data: List[List[Any]]):
-    """MCPサーバ一覧（Dataframe）での変更（特に「有効」チェックボックス）を保存する"""
-    rows = _df_to_rows(df_data)
-    if not rows:
-        return
-
-    settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
-    mcp_servers = settings.get("mcp_servers", [])
-
-    # Dataframeの各行をループ
-    for row in rows:
-        enabled, name, *_ = row
-        # 該当するサーバ設定を探して「enabled」を更新
-        for server in mcp_servers:
-            if server.get("name") == name:
-                server["enabled"] = bool(enabled)
-                break
-
-    settings["mcp_servers"] = mcp_servers
-    config_manager.save_config_if_changed("custom_tools_settings", settings)
-
-    from custom_tool_manager import CustomToolManager
-    CustomToolManager.clear_mcp_cache()
-
-def handle_mcp_server_select(evt: gr.SelectData, df: pd.DataFrame):
-    """Dataframe の行選択時にその行のデータを取得する"""
-    if evt.index is None:
-        return None
-    row_idx = evt.index[0]
-    # 行全体を辞書として返す
-    return df.iloc[row_idx].to_dict()
-
-def handle_edit_mcp_server(selected_info: Dict[str, Any]):
-    """選択されたサーバの情報を入力欄に反映する"""
-    if selected_info is None:
-        gr.Warning("編集するサーバを一覧から選択してください。")
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
-
-    return (
-        selected_info.get("名前", ""),
-        selected_info.get("種別", "stdio"),
-        selected_info.get("コマンド/URL", ""),
-        selected_info.get("引数", ""),
-        selected_info.get("有効", True)
-    )
-
-def handle_remove_mcp_server(selected_info: Dict[str, Any]):
-    """選択されたMCPサーバを削除する"""
-    if selected_info is None:
-        gr.Warning("削除するサーバを一覧から選択してください。")
-        return gr.update()
-
-    target_name = selected_info.get("名前")
-
-    settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
-    mcp_servers = settings.get("mcp_servers", [])
-
-    new_mcp_servers = [s for s in mcp_servers if s.get("name") != target_name]
-
-    if len(mcp_servers) == len(new_mcp_servers):
-        return gr.update()
-
-    settings["mcp_servers"] = new_mcp_servers
-    config_manager.save_config_if_changed("custom_tools_settings", settings)
-
-    from custom_tool_manager import CustomToolManager
-    CustomToolManager.clear_mcp_cache()
-
-    df_data = [[s.get("enabled", True), s.get("name"), s.get("type"), s.get("command") or s.get("url"), " ".join(s.get("args", [])), "未接続"] for s in new_mcp_servers]
-    gr.Info(f"サーバ '{target_name}' を削除しました。")
-    return _ensure_output_count((df_data,), 1)[0]
-
 # --- ローカルプラグインエディタ用ハンドラ ---
-
-def handle_refresh_local_plugin_files():
-    """custom_tools/ 内の .py ファイルリストを取得する"""
-    plugin_dir = "custom_tools"
-    if not os.path.exists(plugin_dir):
-        return gr.update(choices=[], value=None)
-
-    # システムツールを除外
-    EXCLUDED_PLUGINS = ["__init__.py", "persona_developer.py"]
-    files = [f for f in os.listdir(plugin_dir) if f.endswith(".py") and f not in EXCLUDED_PLUGINS]
-    files.sort()
-    return gr.update(choices=files)
 
 def handle_load_plugin_code(filename):
     """選択されたファイルのソースコードと有効状態を読み込む"""
@@ -22673,297 +17946,7 @@ def handle_delete_plugin(filename):
     except Exception as e:
         return gr.update(), f"❌ 削除失敗: {e}"
 
-def handle_toggle_mcp_tool(server_name, tool_name, enabled):
-    """特定のMCPサーバ内のツールの有効/無効を切り替える"""
-    settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
-    mcp_servers = settings.get("mcp_servers", [])
-
-    found = False
-    for server in mcp_servers:
-        if server.get("name") == server_name:
-            disabled_tools = server.get("disabled_tools", [])
-            if enabled:
-                if tool_name in disabled_tools:
-                    disabled_tools.remove(tool_name)
-            else:
-                if tool_name not in disabled_tools:
-                    disabled_tools.append(tool_name)
-            server["disabled_tools"] = disabled_tools
-            found = True
-            break
-
-    if found:
-        config_manager.save_config_if_changed("custom_tools_settings", settings)
-        from custom_tool_manager import CustomToolManager
-        CustomToolManager.clear_mcp_cache()
-        status = "有効" if enabled else "無効"
-        return f"✅ ツール '{tool_name}' を{status}に設定しました。"
-    return "⚠️ 設定の保存に失敗しました。"
-
-async def handle_test_mcp_connection(selected_info: Dict[str, Any]):
-    """MCPサーバへの接続テストを行う (非同期)"""
-    if selected_info is None:
-        return "⚠️ テストするサーバを一覧から選択してください。", gr.update()
-
-    name = selected_info.get("名前", "")
-
-    settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
-    mcp_servers = settings.get("mcp_servers", [])
-    server_conf = next((s for s in mcp_servers if s.get("name") == name), None)
-
-    if not server_conf:
-        return f"⚠️ サーバ '{name}' の設定が見つかりません。", gr.update()
-
-    try:
-        from mcp import ClientSession
-
-        server_type = server_conf.get("type", "stdio")
-
-        if server_type == "stdio":
-            from mcp import StdioServerParameters
-            from mcp.client.stdio import stdio_client
-
-            # Nexus Ark のルートディレクトリを基準にする
-            base_dir = _UI_HANDLERS_PROJECT_ROOT
-
-            # コマンドが python 系なら、Nexus Ark と同じ Python を使用する
-            command = server_conf["command"]
-            if os.path.basename(command).rstrip("0123456789.") in ("python", ""):
-                # symlink を解決すると venv 環境が壊れる場合があるためそのまま使用
-                command = sys.executable
-
-            # 引数内の相対パスを絶対パスに変換
-            resolved_args = []
-            for arg in server_conf.get("args", []):
-                candidate = os.path.join(base_dir, arg)
-                if os.path.exists(candidate):
-                    resolved_args.append(os.path.abspath(candidate))
-                else:
-                    resolved_args.append(arg)
-
-            # venv の site-packages を子プロセスで認識できるよう環境変数を設定
-            env = os.environ.copy()
-            venv_dir = os.path.join(base_dir, ".venv")
-            if os.path.isdir(venv_dir):
-                env["VIRTUAL_ENV"] = venv_dir
-                env["PATH"] = os.path.join(venv_dir, "bin") + os.pathsep + env.get("PATH", "")
-
-            params = StdioServerParameters(
-                command=command,
-                args=resolved_args,
-                env=env,
-                cwd=base_dir
-            )
-
-            # デバッグ: 実際に実行するコマンドをログ出力
-            print(f"  - [MCP接続テスト] command={command}, args={resolved_args}, cwd={base_dir}")
-
-            # タイムアウト付きで接続試行
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await asyncio.wait_for(session.initialize(), timeout=10.0)
-                    tools_resp = await session.list_tools()
-
-                    disabled_tools = server_conf.get("disabled_tools", [])
-                    df_data = []
-                    for t in tools_resp.tools:
-                        is_enabled = t.name not in disabled_tools
-                        meta = _mcp_tool_metadata_for_row(name, t.name, t.description or "")
-                        df_data.append([is_enabled, t.name, t.description or "", meta["summary"], meta["use_when"], meta["result_prompt"]])
-
-                    status = f"✅ 接続成功！ {len(tools_resp.tools)} 個のツールを検出しました。"
-                    return _ensure_output_count((status, df_data), 2)
-
-        elif server_type == "streamable_http":
-            from mcp.client.streamable_http import streamable_http_client
-
-            url = server_conf.get("url", "")
-            if not url:
-                return "⚠️ URL が指定されていません。", gr.update()
-
-            print(f"  - [MCP接続テスト] Streamable HTTP: url={url}")
-
-            async with streamable_http_client(url) as (read, write, _get_session_id):
-                async with ClientSession(read, write) as session:
-                    await asyncio.wait_for(session.initialize(), timeout=15.0)
-                    tools_resp = await session.list_tools()
-
-                    disabled_tools = server_conf.get("disabled_tools", [])
-                    df_data = []
-                    for t in tools_resp.tools:
-                        is_enabled = t.name not in disabled_tools
-                        meta = _mcp_tool_metadata_for_row(name, t.name, t.description or "")
-                        df_data.append([is_enabled, t.name, t.description or "", meta["summary"], meta["use_when"], meta["result_prompt"]])
-
-                    status = f"✅ Streamable HTTP 接続成功！ {len(tools_resp.tools)} 個のツールを検出しました。"
-                    return _ensure_output_count((status, df_data), 2)
-
-        elif server_type == "sse":
-            from mcp.client.sse import sse_client
-
-            url = server_conf.get("url", "")
-            if not url:
-                return "⚠️ URL が指定されていません。", gr.update()
-
-            print(f"  - [MCP接続テスト] SSE: url={url}")
-
-            async with sse_client(url) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await asyncio.wait_for(session.initialize(), timeout=15.0)
-                    tools_resp = await session.list_tools()
-
-                    disabled_tools = server_conf.get("disabled_tools", [])
-                    df_data = []
-                    for t in tools_resp.tools:
-                        is_enabled = t.name not in disabled_tools
-                        meta = _mcp_tool_metadata_for_row(name, t.name, t.description or "")
-                        df_data.append([is_enabled, t.name, t.description or "", meta["summary"], meta["use_when"], meta["result_prompt"]])
-
-                    status = f"✅ SSE 接続成功！ {len(tools_resp.tools)} 個のツールを検出しました。"
-                    return _ensure_output_count((status, df_data), 2)
-
-        elif server_type == "simple_http":
-            import httpx
-            url = server_conf.get("url", "")
-            if not url:
-                return "⚠️ URL が指定されていません。", gr.update()
-
-            print(f"  - [MCP接続テスト] Simple HTTP (JSON-RPC): url={url}")
-
-            payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/list",
-                "params": {}
-            }
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
-                resp.raise_for_status()
-                data = resp.json()
-
-                if "result" in data and "tools" in data["result"]:
-                    tools = data["result"]["tools"]
-                    disabled_tools = server_conf.get("disabled_tools", [])
-                    df_data = []
-                    for t in tools:
-                        t_name = t.get("name", "")
-                        t_desc = t.get("description", "")
-                        is_enabled = t_name not in disabled_tools
-                        meta = _mcp_tool_metadata_for_row(name, t_name, t_desc)
-                        df_data.append([is_enabled, t_name, t_desc, meta["summary"], meta["use_when"], meta["result_prompt"]])
-
-                    status = f"✅ Simple HTTP 接続成功！ {len(tools)} 個のツールを検出しました。"
-                    return _ensure_output_count((status, df_data), 2)
-                else:
-                    return f"❌ 接続成功しましたが、無効なレスポンス形式です: {data}", gr.update()
-
-        else:
-            return f"⚠️ 未対応のトランスポート種別: {server_type}", gr.update()
-
-    except Exception as e:
-        traceback.print_exc()
-        hint = ""
-        err_str = str(e)
-        if "null bytes" in err_str or "ELF" in err_str:
-            hint = "\n💡 ヒント: 「コマンド」欄にはバイナリのフルパスではなく、`python3` や `uv run python3` のようなコマンド名を入力してください。"
-        elif "No such file" in err_str:
-            hint = "\n💡 ヒント: コマンドまたは引数のパスが見つかりません。パスが正しいか確認してください。"
-        return f"❌ 接続失敗: {err_str}{hint}", gr.update()
-
-def handle_mcp_tools_config_change(df_data, selected_info):
-    """MCPツールの個別有効/無効設定を保存する"""
-    rows = _df_to_rows(df_data)
-    if not selected_info or not rows:
-        return
-
-    server_name = selected_info.get("名前")
-    if not server_name:
-        return
-
-    settings = config_manager.CONFIG_GLOBAL.get("custom_tools_settings", {})
-    mcp_servers = settings.get("mcp_servers", [])
-
-    for server in mcp_servers:
-        if server.get("name") == server_name:
-            disabled_tools = []
-            tool_metadata = dict(server.get("tool_metadata", {}))
-            for row in rows:
-                if len(row) < 3:
-                    continue
-                enabled = row[0]
-                tool_name = row[1]
-                if not enabled:
-                    disabled_tools.append(tool_name)
-                summary = row[3] if len(row) > 3 else ""
-                use_when = row[4] if len(row) > 4 else ""
-                result_prompt = row[5] if len(row) > 5 else ""
-                if tool_name:
-                    tool_metadata[tool_name] = {
-                        "summary": (summary or "").strip(),
-                        "use_when": (use_when or "").strip(),
-                        "result_prompt": (result_prompt or "").strip() or CUSTOM_TOOL_RESULT_PROMPT_DEFAULT,
-                    }
-                    _save_custom_tool_metadata("mcp", server_name, tool_name, summary, use_when, result_prompt)
-            server["disabled_tools"] = disabled_tools
-            server["tool_metadata"] = tool_metadata
-            break
-
-    config_manager.save_config_if_changed("custom_tools_settings", settings)
-    from custom_tool_manager import CustomToolManager
-    CustomToolManager.clear_mcp_cache()
-
 # --- AIプロンプト生成補助ハンドラ ---
-
-def handle_user_gen_instruction_select(selected_name):
-    """テンプレート選択時の処理。"""
-    templates = config_manager.CONFIG_GLOBAL.get("user_image_gen_instruction_templates", [])
-    for i, t in enumerate(templates):
-        if t["name"] == selected_name:
-            # 選択中のインデックスを保存
-            config_manager.save_config_if_changed("user_image_gen_selected_template_index", i)
-            return t["instruction"], t["name"]
-    return gr.update(), gr.update()
-
-def handle_user_gen_instruction_save(target_name, instruction):
-    """テンプレートの保存処理。"""
-    if not target_name:
-        return gr.update(), gr.update(), "⚠️ 名前を入力してください。"
-
-    templates = config_manager.CONFIG_GLOBAL.get("user_image_gen_instruction_templates", [])
-    new_templates = [t.copy() for t in templates]
-
-    found = False
-    for i, t in enumerate(new_templates):
-        if t["name"] == target_name:
-            new_templates[i]["instruction"] = instruction
-            found = True
-            break
-
-    if not found:
-        new_templates.append({"name": target_name, "instruction": instruction})
-        gr.Info(f"テンプレート「{target_name}」を新規作成しました。")
-    else:
-        gr.Info(f"テンプレート「{target_name}」を更新しました。")
-
-    config_manager.save_config_if_changed("user_image_gen_instruction_templates", new_templates)
-    choices = [t["name"] for t in new_templates]
-    return gr.update(choices=choices, value=target_name), target_name, ""
-
-def handle_user_gen_instruction_delete(selected_name):
-    """テンプレートの削除処理。"""
-    templates = config_manager.CONFIG_GLOBAL.get("user_image_gen_instruction_templates", [])
-    new_templates = [t for t in templates if t["name"] != selected_name]
-
-    if len(new_templates) == len(templates):
-        return gr.update(), gr.update(), gr.update(), "⚠️ 削除対象が見つかりません。"
-
-    config_manager.save_config_if_changed("user_image_gen_instruction_templates", new_templates)
-    gr.Info(f"テンプレート「{selected_name}」を削除しました。")
-
-    choices = [t["name"] for t in new_templates]
-    new_val = choices[0] if choices else None
-    new_instr = new_templates[0]["instruction"] if new_templates else ""
-    return gr.update(choices=choices, value=new_val), new_val or "", new_instr, ""
 
 def handle_generate_user_image_prompt_ai(room_name, instruction, api_key_name):
     """AIを使ってチャットログから画像プロンプトを生成する。"""
@@ -23366,152 +18349,6 @@ _PLAYBOOK_APPLY_CHOICES = [
 ]
 
 
-def _empty_playbook_df() -> "pd.DataFrame":
-    return pd.DataFrame(columns=PLAYBOOK_COLUMNS)
-
-
-def _playbook_layer_label(layer: str) -> str:
-    from agent_delegation import skill_pack
-    return "ユーザー" if layer == skill_pack.USER_LAYER else "運営"
-
-
-def _playbook_state_label(row: dict) -> str:
-    if row.get("overridden"):
-        return "上書き中"
-    if row.get("editable"):
-        return "編集可"
-    return "閲覧のみ"
-
-
-def _build_playbook_dataframe_and_choices():
-    """detailed 一覧から (DataFrame, dropdown choices) を作る。"""
-    from agent_delegation import skill_pack
-    rows = skill_pack.list_playbooks_detailed()
-    records = []
-    choices = []
-    for r in rows:
-        records.append([
-            _playbook_layer_label(r["layer"]),
-            r["id"],
-            r.get("title") or "",
-            r.get("applies_when") or "",
-            _playbook_state_label(r),
-        ])
-        label = f"[{_playbook_layer_label(r['layer'])}] {r['id']}｜{r.get('title') or ''}"
-        choices.append((label, r["id"]))
-    df = pd.DataFrame(records, columns=PLAYBOOK_COLUMNS) if records else _empty_playbook_df()
-    return df, choices
-
-
-def refresh_playbook_list():
-    """🔄『一覧を読み込む』で呼ぶ。(df, dropdown_update, status)。"""
-    try:
-        df, choices = _build_playbook_dataframe_and_choices()
-        status = f"📚 プレイブック {len(choices)} 件を読み込みました。編集するものを下のリストから選んでください。"
-        return df, gr.update(choices=choices, value=None), status
-    except Exception as e:
-        logger.error(f"プレイブック一覧の読み込みに失敗: {e}", exc_info=True)
-        return _empty_playbook_df(), gr.update(choices=[], value=None), f"❌ 読み込みに失敗しました: {e}"
-
-
-def _playbook_form_update(
-    *,
-    skill_id="",
-    title="",
-    summary="",
-    apply_kind="keyword",
-    keywords="",
-    priority=50,
-    body="",
-    id_editable=True,
-    editable=True,
-    is_operator=False,
-    selected_id="",
-    selected_layer="",
-    status="",
-    hide_confirm=True,
-):
-    """フォーム一式の更新タプルを返す（順序は配線と厳密に一致させること）。"""
-    updates = (
-        gr.update(value=skill_id, interactive=id_editable),                 # 1 id
-        gr.update(value=title, interactive=editable),                       # 2 title
-        gr.update(value=summary, interactive=editable),                     # 3 summary
-        gr.update(value=apply_kind, interactive=editable),                  # 4 apply radio
-        gr.update(value=keywords, interactive=editable),                    # 5 keywords
-        gr.update(value=priority, interactive=editable),                    # 6 priority
-        gr.update(value=body, interactive=editable),                        # 7 body
-        gr.update(interactive=editable),                                    # 8 save button
-        gr.update(visible=is_operator),                                     # 9 copy button
-        gr.update(visible=True),                                            # 10 delete button（常時表示・押下時にガード）
-        gr.update(visible=False) if hide_confirm else gr.update(),          # 11 confirm row
-        selected_id,                                                        # 12 selected_id state
-        selected_layer,                                                     # 13 selected_layer state
-        status,                                                             # 14 status
-    )
-    return updates
-
-
-def select_playbook(evt=None):
-    """Dropdown選択時（.select の SelectData か、テスト用の生 id を受ける）。
-    フォームへ読み込み、層に応じて編集可否を切り替える。"""
-    from agent_delegation import skill_pack
-    skill_id = getattr(evt, "value", evt) if evt is not None else ""
-    if not skill_id:
-        return _playbook_form_update(status="プレイブックを選択してください。")
-    try:
-        rows = {r["id"]: r for r in skill_pack.list_playbooks_detailed()}
-        row = rows.get(skill_id)
-        if not row:
-            return _playbook_form_update(status="選択したプレイブックが見つかりません。一覧を再読み込みしてください。")
-        layer = row["layer"]
-        source = skill_pack.read_playbook_source(skill_id, layer)
-        fields = skill_pack.parse_playbook(source)
-        editable = (layer == skill_pack.USER_LAYER)
-        is_operator = (layer == skill_pack.OPERATOR_LAYER)
-        note = (
-            "✏️ ユーザープレイブックです。編集・削除できます。"
-            if editable else
-            "🔒 運営プレイブックです（閲覧のみ）。変えたい場合は『運営版を複製して編集』を押すと、同じIDのユーザー版を作って編集できます。"
-        )
-        return _playbook_form_update(
-            skill_id=skill_id,
-            title=fields["title"],
-            summary=fields["summary"],
-            apply_kind=fields["apply_kind"],
-            keywords="、".join(fields["keywords"]),
-            priority=fields["priority"],
-            body=fields["body"],
-            id_editable=False,  # 既存編集中はID固定
-            editable=editable,
-            is_operator=is_operator,
-            selected_id=skill_id,
-            selected_layer=layer,
-            status=note,
-        )
-    except Exception as e:
-        logger.error(f"プレイブック選択に失敗: {e}", exc_info=True)
-        return _playbook_form_update(status=f"❌ 読み込みに失敗しました: {e}")
-
-
-def new_playbook():
-    """➕新規作成。空フォームを編集可能状態で出す。"""
-    return _playbook_form_update(
-        skill_id="",
-        title="",
-        summary="",
-        apply_kind="keyword",
-        keywords="",
-        priority=50,
-        body="",
-        id_editable=True,
-        editable=True,
-        is_operator=False,
-        selected_id="",
-        selected_layer="user",
-        status="📝 新しいプレイブックを作成します。ID（半角英数・ハイフン）と本文を入力して『保存』を押してください。",
-    )
-
-
 def save_playbook(skill_id, title, summary, apply_kind, keywords, priority, body):
     """💾保存。(df, dropdown) + FORM(14)。保存後は保存済み状態でフォームを再表示し、
     トースト通知でも知らせる。"""
@@ -23640,57 +18477,6 @@ _PLAYBOOK_APPLY_LABELS = {
 }
 
 
-def _empty_playbook_proposal_df() -> "pd.DataFrame":
-    return pd.DataFrame(columns=PLAYBOOK_PROPOSAL_COLUMNS)
-
-
-def _build_playbook_proposal_dataframe_and_choices():
-    from agent_delegation import skill_pack
-    rows = skill_pack.list_proposals()
-    records = []
-    choices = []
-    for r in rows:
-        records.append([
-            r.get("proposal_id") or "",
-            r.get("target_id") or "",
-            r.get("title") or "",
-            _PLAYBOOK_APPLY_LABELS.get(r.get("apply_kind") or "", r.get("apply_kind") or ""),
-            r.get("reason") or "",
-            r.get("source_task") or "",
-            (r.get("created_at") or "")[:19],
-        ])
-        label = f"{r.get('target_id') or ''}｜{r.get('title') or ''}（{(r.get('created_at') or '')[:16]}）"
-        choices.append((label, r.get("proposal_id") or ""))
-    df = pd.DataFrame(records, columns=PLAYBOOK_PROPOSAL_COLUMNS) if records else _empty_playbook_proposal_df()
-    return df, choices
-
-
-def refresh_playbook_proposals():
-    """🌱『提案を読み込む』で呼ぶ。(df, dropdown_update, status, preview)。"""
-    try:
-        df, choices = _build_playbook_proposal_dataframe_and_choices()
-        if choices:
-            status = f"🌱 プレイブック改善案 {len(choices)} 件。採用すると委任に反映されます（採用は人が判断）。"
-        else:
-            status = "🌱 レビュー待ちの改善案はありません。"
-        return df, gr.update(choices=choices, value=None), status, gr.update(value="")
-    except Exception as e:
-        logger.error(f"プレイブック提案の読み込みに失敗: {e}", exc_info=True)
-        return _empty_playbook_proposal_df(), gr.update(choices=[], value=None), f"❌ 読み込みに失敗しました: {e}", gr.update()
-
-
-def select_playbook_proposal(proposal_id):
-    """提案ドロップダウン選択時。提案 .md 本文をプレビューに表示する。"""
-    from agent_delegation import skill_pack
-    pid = str(getattr(proposal_id, "value", proposal_id) or "").strip()
-    if not pid:
-        return gr.update(value="")
-    try:
-        return gr.update(value=skill_pack.read_proposal(pid))
-    except Exception as e:
-        return gr.update(value=f"プレビューを表示できませんでした: {e}")
-
-
 def adopt_playbook_proposal(proposal_id):
     """提案を採用する。ユーザー層へ本反映し、提案・プレイブック両一覧を更新する。
 
@@ -23754,153 +18540,6 @@ _ROLE_TIER_CHOICES = [
     ("読み書き", "write"),
     ("フル（Bash）", "full"),
 ]
-
-
-def _empty_role_df() -> "pd.DataFrame":
-    return pd.DataFrame(columns=ROLE_COLUMNS)
-
-
-def _role_layer_label(layer: str) -> str:
-    from agent_delegation import roles
-    return "ユーザー" if layer == roles.USER_LAYER else "運営"
-
-
-def _role_state_label(row: dict) -> str:
-    if row.get("overridden"):
-        return "上書き中"
-    if row.get("editable"):
-        return "編集可"
-    return "閲覧のみ"
-
-
-def _build_role_dataframe_and_choices():
-    from agent_delegation import roles
-    rows = roles.list_roles_detailed()
-    records = []
-    choices = []
-    for r in rows:
-        records.append([
-            _role_layer_label(r["layer"]),
-            r["id"],
-            r.get("title") or "",
-            r.get("equipment") or "",
-            _role_state_label(r),
-        ])
-        label = f"[{_role_layer_label(r['layer'])}] {r['id']}｜{r.get('title') or ''}"
-        choices.append((label, r["id"]))
-    df = pd.DataFrame(records, columns=ROLE_COLUMNS) if records else _empty_role_df()
-    return df, choices
-
-
-def refresh_role_list():
-    """🔄『一覧を読み込む』で呼ぶ。(df, dropdown_update, status)。"""
-    try:
-        df, choices = _build_role_dataframe_and_choices()
-        status = f"🎭 ロール {len(choices)} 件を読み込みました。編集するものを下のリストから選んでください。"
-        return df, gr.update(choices=choices, value=None), status
-    except Exception as e:
-        logger.error(f"ロール一覧の読み込みに失敗: {e}", exc_info=True)
-        return _empty_role_df(), gr.update(choices=[], value=None), f"❌ 読み込みに失敗しました: {e}"
-
-
-def _role_form_update(
-    *,
-    role_id="",
-    title="",
-    summary="",
-    workspace_kind="",
-    permission_tier="",
-    allow_web_tools=False,
-    task_kind="",
-    model_hint="",
-    expected_output="",
-    priority=50,
-    body="",
-    id_editable=True,
-    editable=True,
-    is_operator=False,
-    selected_id="",
-    selected_layer="",
-    status="",
-    hide_confirm=True,
-):
-    """フォーム一式の更新タプル（18要素）を返す（順序は配線と厳密に一致させること）。"""
-    return (
-        gr.update(value=role_id, interactive=id_editable),       # 1 id
-        gr.update(value=title, interactive=editable),            # 2 title
-        gr.update(value=summary, interactive=editable),          # 3 summary
-        gr.update(value=workspace_kind, interactive=editable),   # 4 workspace radio
-        gr.update(value=permission_tier, interactive=editable),  # 5 tier radio
-        gr.update(value=bool(allow_web_tools), interactive=editable),  # 6 web checkbox
-        gr.update(value=task_kind, interactive=editable),        # 7 task_kind
-        gr.update(value=model_hint, interactive=editable),       # 8 model_hint
-        gr.update(value=expected_output, interactive=editable),  # 9 expected_output
-        gr.update(value=priority, interactive=editable),         # 10 priority
-        gr.update(value=body, interactive=editable),             # 11 body
-        gr.update(interactive=editable),                         # 12 save button
-        gr.update(visible=is_operator),                          # 13 copy button
-        gr.update(visible=True),                                 # 14 delete button（常時表示・押下時ガード）
-        gr.update(visible=False) if hide_confirm else gr.update(),  # 15 confirm row
-        selected_id,                                             # 16 selected_id state
-        selected_layer,                                          # 17 selected_layer state
-        status,                                                  # 18 status
-    )
-
-
-def select_role(evt=None):
-    """Dropdown選択時（.input の値か生 id）。フォームへ読み込み、層に応じて編集可否を切り替える。"""
-    from agent_delegation import roles
-    role_id = getattr(evt, "value", evt) if evt is not None else ""
-    if not role_id:
-        return _role_form_update(status="ロールを選択してください。")
-    try:
-        rows = {r["id"]: r for r in roles.list_roles_detailed()}
-        row = rows.get(role_id)
-        if not row:
-            return _role_form_update(status="選択したロールが見つかりません。一覧を再読み込みしてください。")
-        layer = row["layer"]
-        source = roles.read_role_source(role_id, layer)
-        fields = roles.parse_role(source)
-        editable = (layer == roles.USER_LAYER)
-        is_operator = (layer == roles.OPERATOR_LAYER)
-        note = (
-            "✏️ ユーザーロールです。編集・削除できます。"
-            if editable else
-            "🔒 運営ロールです（閲覧のみ）。変えたい場合は『運営版を複製して編集』を押すと、同じIDのユーザー版を作って編集できます。"
-        )
-        return _role_form_update(
-            role_id=role_id,
-            title=fields["title"],
-            summary=fields["summary"],
-            workspace_kind=fields["workspace_kind"],
-            permission_tier=fields["permission_tier"],
-            allow_web_tools=fields["allow_web_tools"],
-            task_kind=fields["task_kind"],
-            model_hint=fields["model_hint"],
-            expected_output=fields["expected_output"],
-            priority=fields["priority"],
-            body=fields["body"],
-            id_editable=False,
-            editable=editable,
-            is_operator=is_operator,
-            selected_id=role_id,
-            selected_layer=layer,
-            status=note,
-        )
-    except Exception as e:
-        logger.error(f"ロール選択に失敗: {e}", exc_info=True)
-        return _role_form_update(status=f"❌ 読み込みに失敗しました: {e}")
-
-
-def new_role():
-    """➕新規作成。空フォームを編集可能状態で出す。"""
-    return _role_form_update(
-        role_id="", title="", summary="", workspace_kind="", permission_tier="",
-        allow_web_tools=False, task_kind="", model_hint="", expected_output="", priority=50, body="",
-        id_editable=True, editable=True, is_operator=False,
-        selected_id="", selected_layer="user",
-        status="📝 新しいロールを作成します。ID（半角英数・ハイフン）と本文（進め方）を入力して『保存』を押してください。",
-    )
 
 
 def save_role(role_id, title, summary, workspace_kind, permission_tier, allow_web_tools, task_kind, model_hint, expected_output, priority, body):
@@ -24416,4 +19055,403 @@ from .deferred_scenery import (
     handle_after_chat_timers,
     handle_deferred_scenery_poll,
     schedule_deferred_scenery,
+)
+
+from .usage_summary import (
+    _format_token_number,
+    _usage_provider_label,
+    _usage_source_label,
+    _usage_table_cell,
+    _usage_bucket_amount,
+    _usage_period_label,
+    _format_usage_detail_card,
+    _format_usage_compact_cost,
+    _format_usage_summary_compact,
+    _format_usage_summary_detail,
+)
+
+from .alarms import (
+    DAY_MAP_EN_TO_JA,
+    DAY_MAP_JA_TO_EN,
+    render_alarms_as_dataframe,
+    get_display_df,
+    handle_alarm_selection,
+    handle_alarm_selection_for_all_updates,
+    toggle_selected_alarms_status,
+    handle_delete_alarms_and_update_ui,
+    handle_cancel_alarm_edit,
+    handle_add_or_update_alarm,
+)
+
+from .mcp import (
+    handle_mcp_type_change,
+    handle_refresh_mcp_servers_lite,
+    handle_add_mcp_server,
+    handle_mcp_servers_df_change,
+    handle_mcp_server_select,
+    handle_edit_mcp_server,
+    handle_remove_mcp_server,
+    _mcp_tool_metadata_for_row,
+    handle_toggle_mcp_tool,
+    handle_test_mcp_connection,
+    handle_mcp_tools_config_change,
+)
+
+from .lite_recovery import (
+    _lite_cloud_setup_worker_url_recovery_state,
+    _lite_cloud_setup_worker_url_recovery_updates,
+    _lite_cloud_setup_failure_updates,
+    _lite_cloud_setup_needs_initial_schedule_resume,
+    _lite_cloud_setup_initial_schedule_resume_updates,
+    handle_lite_runtime_status_check,
+    handle_lite_runtime_repair_check,
+    handle_lite_runtime_repair_apply,
+)
+
+from .timers import (
+    handle_timer_submission,
+)
+
+from .weather import (
+    handle_weather_search,
+    handle_weather_candidate_change,
+    handle_save_weather_settings,
+    handle_weather_manual_refresh,
+    get_weather_status_preview_html,
+)
+
+from .log_backups import (
+    _get_backup_dropdown_update,
+    handle_manual_backup,
+    handle_restore_from_backup,
+    handle_refresh_backup_list,
+    handle_save_log_backup_rotation_count,
+    handle_periodic_backup_interval_change,
+)
+
+from .redaction import (
+    _create_redaction_df_from_rules,
+    _apply_redaction_rules_to_display_content,
+    handle_redaction_rule_select,
+    handle_add_or_update_redaction_rule,
+    handle_delete_redaction_rule,
+)
+
+from .calendar import (
+    _gcal_settings,
+    get_gcal_status_md,
+    _gcal_calendar_choices,
+    refresh_gcal_settings_ui,
+    load_room_calendar_settings,
+    handle_gcal_refresh_calendars,
+)
+
+from .audio_tts import (
+    _prepare_audio_for_gradio_playback,
+    handle_play_tts_segment,
+    handle_play_next_tts_segment,
+    _reset_play_audio_on_failure,
+    _reset_play_audio_on_failure_basic,
+    _reset_preview_on_failure,
+)
+
+from .lite_setup import (
+    build_lite_cloud_setup_release_gate_notice,
+    build_lite_cloud_setup_prepare_consent_label,
+    _lite_cloud_setup_updates,
+    build_lite_cloud_setup_initial_view,
+    _lite_cloud_setup_diagnostic_failure_state,
+    handle_lite_cloud_setup_confirmation_toggle,
+    _lite_cloud_setup_confirmation_fields,
+    _lite_cloud_setup_preserve_connection_fields,
+    handle_lite_cloud_setup_login_consent_change,
+)
+
+from .local_plugins import (
+    _custom_tool_metadata_key,
+    _get_custom_tool_metadata,
+    handle_refresh_custom_tools,
+    handle_local_tool_select,
+    handle_refresh_local_plugin_files,
+)
+
+from .guides import (
+    handle_open_user_guide,
+    handle_open_local_llm_guide,
+    handle_open_gcal_guide,
+    handle_open_explicit_cache_guide,
+    _handle_open_project_markdown,
+    handle_open_lite_cloud_quick_guide,
+    handle_close_doc_viewer,
+)
+
+from .external_guidance import (
+    build_desktop_launch_guide,
+    build_api_gateway_personal_use_guide,
+    build_api_gateway_external_use_guide,
+    handle_refresh_api_gateway_lite_connection_help,
+    _load_external_integration_guide,
+    build_api_gateway_external_docs,
+    build_external_event_template,
+    handle_external_event_type_change,
+)
+
+from .playbook_views import (
+    _empty_playbook_df,
+    _playbook_layer_label,
+    _playbook_state_label,
+    _build_playbook_dataframe_and_choices,
+    refresh_playbook_list,
+    _playbook_form_update,
+    select_playbook,
+    new_playbook,
+    _empty_playbook_proposal_df,
+    _build_playbook_proposal_dataframe_and_choices,
+    refresh_playbook_proposals,
+    select_playbook_proposal,
+)
+
+from .image_templates import (
+    handle_user_gen_instruction_select,
+    handle_user_gen_instruction_save,
+    handle_user_gen_instruction_delete,
+)
+
+from .roles import (
+    _empty_role_df,
+    _role_layer_label,
+    _role_state_label,
+    _build_role_dataframe_and_choices,
+    refresh_role_list,
+    _role_form_update,
+    select_role,
+    new_role,
+)
+
+from .model_options import (
+    handle_internal_embedding_provider_change,
+    _claude_subscription_model_choices,
+    _claude_subscription_model_descriptions,
+)
+
+from .image_generation import (
+    user_gen_reference_status_message,
+    handle_user_gen_reference_status_change,
+    _dedupe_existing_paths,
+    _resolve_scene_reference_image_path,
+    _extract_generated_image_path,
+)
+
+from .travel_views import (
+    _build_outing_mode_updates,
+    handle_outing_show_lite,
+    handle_outing_show_lite_independent,
+    handle_outing_show_export,
+    handle_outing_show_import,
+    handle_outing_update_total_chars,
+)
+
+from .closet_views import (
+    _closet_image_gallery_value,
+    _closet_image_dropdown_update,
+    _closet_catalog_selector_update,
+    _extract_closet_id_from_choice,
+    _render_closet_catalog_table,
+    _closet_item_detail_markdown,
+    _current_outfit_markdown,
+    load_closet_catalog_ui,
+    handle_closet_catalog_selection,
+)
+
+from .import_selection import (
+    handle_claude_thread_selection,
+    handle_chatgpt_thread_selection,
+)
+
+from .inventory_views import (
+    _render_unified_inventory_table,
+    _unified_inventory_selector_update,
+    handle_refresh_unified_inventory,
+    handle_refresh_unified_inventory_with_selector,
+    handle_inventory_item_selection,
+    handle_inventory_row_selection,
+    _extract_id_from_choice,
+)
+
+from .user_closet_views import (
+    _user_closet_scope_for_room,
+    _user_closet_items,
+    _user_closet_profile,
+    _user_closet_selector_update,
+    _render_user_closet_table,
+    _user_closet_detail_markdown,
+    _user_current_outfit_markdown,
+    _load_user_closet_scope_values,
+    load_user_closet_common_ui,
+    load_user_closet_room_ui,
+    handle_user_closet_selection,
+)
+
+from .outing_preview import (
+    handle_outing_update_preview,
+    _strip_past_logs,
+    handle_outing_import_preview,
+)
+
+from .lite_outing_views import (
+    build_lite_outing_focus,
+    build_lite_outing_ui_state,
+    build_lite_outing_progress,
+    _lite_outing_stage_updates,
+)
+
+from .lite_connection_views import (
+    _build_lite_connection_urls,
+    _escape_lite_connection_markdown,
+    build_api_gateway_lite_connection_help,
+    build_api_gateway_lite_qr_html,
+)
+
+from .location_items_views import (
+    _get_location_items_df,
+    handle_refresh_location_items,
+    _get_location_items_choices,
+)
+
+from .research_views import (
+    handle_question_row_selection,
+    _parse_search_results,
+    _render_open_questions_dataframe,
+)
+
+from .world_views import (
+    _get_location_choices_for_ui,
+    _world_location_choices,
+    handle_wb_add_place_button_click,
+    handle_wb_area_select,
+    handle_wb_place_select,
+    _world_locations,
+)
+
+from .lite_snapshot_views import (
+    handle_lite_snapshot_preset_change,
+    handle_lite_snapshot_episodic_toggle,
+)
+
+from .lite_registration_views import (
+    build_lite_provider_registration_choices,
+    _lite_provider_registration_defaults,
+    handle_lite_travel_secret_registration_provider_change,
+    handle_lite_travel_secret_registration_target_change,
+)
+
+from .lite_model_views import (
+    build_lite_ai_connection_choices,
+    _lite_models_for_provider,
+    build_lite_travel_model_choices,
+    handle_lite_ai_connection_change,
+    handle_lite_ai_connection_change_with_fetch_state,
+    handle_lite_model_fetch_profile_state,
+    handle_lite_custom_model_toggle,
+)
+
+from .lite_connectivity_views import (
+    _lite_connectivity_step,
+    _lite_retention_prompt_update,
+    _lite_worker_update_guide_update,
+    _lite_connectivity_navigation_update,
+    handle_lite_connectivity_retention_dismiss,
+)
+
+from .lite_validation import (
+    _lite_cloud_setup_normalize_public_url,
+    _lite_cloud_setup_normalize_connection_url,
+    _lite_cloud_setup_normalize_config_path,
+    _lite_cloud_setup_connection_conflicts_with_operation,
+    _lite_cloud_setup_ui_connection_conflicts,
+)
+
+from .inventory_editor import (
+    handle_load_food_item_to_editor,
+    handle_load_food_item_to_editor_by_id,
+    handle_load_std_item_to_editor,
+    handle_load_std_item_to_editor_by_id,
+    _inventory_edit_form_response,
+    handle_inventory_edit_to_creation_form,
+)
+
+from .closet_bridge import (
+    _get_inventory_item_for_closet,
+    _inventory_item_description,
+    handle_prepare_closet_bridge,
+)
+
+from .world_loader import (
+    _load_world_snapshot,
+    handle_world_builder_load,
+)
+
+from .lite_departure_views import (
+    _lite_snapshot_safety_check,
+    build_lite_departure_summary,
+)
+
+from .usage_panel import (
+    _get_usage_period_aggregates,
+    handle_refresh_usage_summary,
+    open_usage_detail,
+)
+
+from .error_formatting import (
+    _parse_llm_error_to_readable,
+)
+
+from .key_validation import (
+    _normalize_paid_key_names,
+)
+
+from .internal_model_views import (
+    handle_internal_category_change,
+    handle_internal_profile_change,
+)
+
+from .image_model_views import (
+    update_user_gen_model_choices,
+    handle_user_gen_profile_change,
+)
+
+from .item_details import (
+    handle_food_item_select,
+    handle_get_item_details,
+)
+
+from .expression_views import (
+    refresh_expressions_ui,
+    refresh_expressions_list,
+    get_all_expression_choices,
+)
+
+from .group_views import (
+    handle_get_group_choices,
+)
+
+from .lite_start_views import (
+    handle_lite_start_choice,
+    handle_lite_start_connected,
+    handle_lite_start_independent,
+)
+
+from .dropdown_views import (
+    _ensure_value_in_choices,
+    _get_safe_dropdown_update,
+)
+
+from .row_selection import (
+    handle_row_selection,
+)
+
+from .turn_cost_views import (
+    _estimate_turn_cost,
+    _format_usd_estimate,
+    _format_turn_cost_display,
 )

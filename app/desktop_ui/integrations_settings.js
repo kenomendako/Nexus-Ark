@@ -1,3 +1,4 @@
+import {setSettingsActive, reloadActiveSettings} from './settings_activation.js';
 function fmtWeather(w) {
   if (!w) return '未取得（都市を検索して保存するか「今すぐ天気を取得」を押してください）';
   return `${w.weather_description} / 気温 ${w.temperature}℃（体感 ${w.apparent_temperature}℃）・湿度 ${w.humidity}%・風速 ${w.wind_speed} km/h（取得: ${w.fetched_at || '-'}）`;
@@ -168,13 +169,11 @@ export class IntegrationsSettingsView {
   }
 
   setActive(active) {
-    if (this.active === active) return;
-    this.active = active;
-    if (active) void this.load();
+    setSettingsActive(this, active);
   }
 
   roomChanged() {
-    if (this.active) void this.load();
+    reloadActiveSettings(this);
   }
 
   reset() {

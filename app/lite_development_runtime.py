@@ -15,10 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from lite_runtime_versions import (
+    EXPECTED_WRANGLER_VERSION as DEFAULT_WRANGLER_VERSION,
+    MINIMUM_NODE_MAJOR,
+)
+
 
 DEVELOPMENT_NODE_ENV = "NEXUS_ARK_LITE_DEV_NODE"
-MINIMUM_NODE_MAJOR = 22
-DEFAULT_WRANGLER_VERSION = "4.149.0"
 DEFAULT_REQUIRED_RELAY_FILES = (
     "package.json",
     "package-lock.json",

@@ -9,6 +9,14 @@ from typing import Any, Dict, List, Optional
 
 import constants
 import room_manager
+from closet_formatting import (
+    _normalize_reference_images,
+    _normalize_tags,
+    _appearance_item_line,
+    _catalog_from_items,
+    _format_outfit_line,
+    _format_appearance_prompt,
+)
 
 
 PROFILE_FILENAME = "persona_profile.json"
@@ -116,40 +124,9 @@ def _user_image_dir(scope: str, room_name: str = "") -> Path:
     return _image_dir(_safe_room_name(room_name))
 
 
-def _normalize_reference_images(reference_images) -> List[str]:
-    if not reference_images:
-        return []
-    if isinstance(reference_images, str):
-        items = [line.strip() for line in reference_images.splitlines()]
-    else:
-        items = [str(item or "").strip() for item in reference_images]
-    result = []
-    for item in items:
-        if not item or item in result:
-            continue
-        if ".." in Path(item).parts:
-            continue
-        result.append(item)
-    return result
-
-
 def _normalize_part(part: str) -> str:
     part = str(part or "").strip()
     return part if part in CLOSET_PARTS else "その他"
-
-
-def _normalize_tags(tags) -> List[str]:
-    if not tags:
-        return []
-    if isinstance(tags, str):
-        items = [item.strip() for item in tags.replace("\n", ",").split(",")]
-    else:
-        items = [str(item or "").strip() for item in tags]
-    result = []
-    for item in items:
-        if item and item not in result:
-            result.append(item)
-    return result
 
 
 def _normalize_closet_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -177,15 +154,7 @@ def _normalize_closet_item(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def _normalize_catalog(data: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(data, dict):
         return _default_catalog()
-    items = []
-    seen = set()
-    for item in data.get("items") or []:
-        normalized = _normalize_closet_item(item)
-        if not normalized or normalized["id"] in seen:
-            continue
-        seen.add(normalized["id"])
-        items.append(normalized)
-    return {"items": items}
+    return _catalog_from_items(data.get("items") or [], _normalize_closet_item)
 
 
 def _valid_closet_ids(room_name: str) -> set:
@@ -763,16 +732,7 @@ def _current_outfit_line(display_name: str, profile: Dict[str, Any], item_lookup
         if name and name not in names:
             names.append(name)
 
-    if note and names:
-        content = f"{note}（着用: {', '.join(names)}）"
-    elif note:
-        content = note
-    elif names:
-        content = f"着用: {', '.join(names)}"
-    else:
-        content = "特に指定なし"
-
-    return f"- {display_name}: {content}"
+    return _format_outfit_line(display_name, note, names)
 
 
 def build_current_outfit_section(room_name: str) -> str:
@@ -895,22 +855,6 @@ def _appearance_source_signature(profile: Dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _appearance_item_line(item: Optional[Dict[str, Any]]) -> Optional[str]:
-    if not item:
-        return None
-    name = str(item.get("name") or "").strip()
-    if not name:
-        return None
-    part = str(item.get("part") or "").strip()
-    description = str(item.get("description") or "").strip()
-    line = name
-    if part:
-        line += f"（{part}）"
-    if description:
-        line += f": {description}"
-    return line
-
-
 def build_appearance_prompt(room_name: str, target: str, extra: str = "") -> str:
     """Build an image prompt from the enabled appearance profile and current outfit."""
     profile, item_lookup = _appearance_target_profile_and_lookup(room_name, target)
@@ -928,22 +872,7 @@ def build_appearance_prompt(room_name: str, target: str, extra: str = "") -> str
         if line and line not in item_lines:
             item_lines.append(line)
 
-    prompt_lines = [
-        "Generate a full-body appearance image based on the current appearance profile and outfit.",
-    ]
-    if base:
-        prompt_lines.append(f"Base appearance: {base}")
-    if note:
-        prompt_lines.append(f"Current outfit note: {note}")
-    if item_lines:
-        prompt_lines.append("Worn items:")
-        prompt_lines.extend(f"- {line}" for line in item_lines)
-    if extra:
-        prompt_lines.append(f"Additional request: {extra}")
-
-    if len(prompt_lines) == 1:
-        return ""
-    return "\n".join(prompt_lines)
+    return _format_appearance_prompt(base, note, item_lines, extra)
 
 
 def _append_existing_reference_image(paths: List[str], ref_path: str) -> None:

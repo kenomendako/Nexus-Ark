@@ -12,6 +12,16 @@ import time
 from datetime import datetime
 from typing import TypedDict, Annotated, List, Literal, Tuple, Optional
 
+from agent.context_formatting import (
+    _avatar_expression_manual,
+    _format_current_time,
+    _format_twitter_feed,
+    _roblox_event_lines,
+    _roblox_radar_lines,
+    _season_and_time_labels,
+    _situation_status,
+    _temporary_location_lines,
+)
 from langchain_core.messages import SystemMessage, BaseMessage, ToolMessage, AIMessage, HumanMessage
 from google.api_core import exceptions as google_exceptions
 from langgraph.graph import StateGraph, END, START, add_messages
@@ -1596,15 +1606,11 @@ def context_generator_node(state: AgentState, *, read_persona=None):
     # 状況プロンプト
     situation_prompt_parts = []
     send_time = state.get("send_current_time", False)
+    now_tokyo = None
     if send_time:
         tokyo_tz = pytz.timezone('Asia/Tokyo')
         now_tokyo = datetime.now(tokyo_tz)
-        day_map = {"Monday": "月", "Tuesday": "火", "Wednesday": "水", "Thursday": "木", "Friday": "金", "Saturday": "土", "Sunday": "日"}
-        day_ja = day_map.get(now_tokyo.strftime('%A'), "")
-        current_datetime_str = now_tokyo.strftime(f'%Y-%m-%d({day_ja}) %H:%M')
-    else:
-        current_datetime_str = "（現在時刻は非表示に設定されています）"
-    current_time_block = f"<current_time>\n【現在時刻】\n- 現在時刻: {current_datetime_str}\n</current_time>"
+    current_time_block = _format_current_time(now_tokyo)
 
     if not state.get("send_scenery", True):
         prompt_lines = ["【現在の状況】"]
@@ -1615,19 +1621,7 @@ def context_generator_node(state: AgentState, *, read_persona=None):
     else:
         season_en = state.get("season_en", "autumn")
         time_of_day_en = state.get("time_of_day_en", "night")
-        season_map_en_to_ja = {
-            "spring": "春", "early_spring": "早春",
-            "summer": "夏", "early_summer": "初夏", "late_summer": "残暑",
-            "autumn": "秋", "late_autumn": "晩秋",
-            "winter": "冬"
-        }
-        season_ja = season_map_en_to_ja.get(season_en, "不明な季節")
-
-        time_map_en_to_ja = {
-            "early_morning": "早朝", "morning": "朝", "late_morning": "昼前",
-            "afternoon": "昼下がり", "evening": "夕方", "night": "夜", "midnight": "深夜"
-        }
-        time_of_day_ja = time_map_en_to_ja.get(time_of_day_en, "不明な時間帯")
+        season_ja, time_of_day_ja = _season_and_time_labels(season_en, time_of_day_en)
 
         # 現在地情報の同期的・実体的な取得
         soul_vessel_room = state['all_participants'][0] if state['all_participants'] else state['room_name']
@@ -1649,18 +1643,9 @@ def context_generator_node(state: AgentState, *, read_persona=None):
             temp_scenery = temp_data.get("scenery_text", "")
             temp_location_name = str(temp_data.get("location_name") or "").strip()
             
-            situation_status = ["【現在の状況】", f"- 季節: {season_ja}", f"- 時間帯: {time_of_day_ja}"]
-            if weather_info_str:
-                situation_status.append(weather_info_str)
-            situation_status.append("") # 改行用空行
+            situation_status = _situation_status(season_ja, time_of_day_ja, weather_info_str)
             
-            temp_location_context = ["【現在の場所と情景（お出かけモード）】"]
-            if temp_location_name:
-                temp_location_context.append(f"- 場所: {temp_location_name}")
-            if temp_scenery:
-                temp_location_context.append(f"- 今の情景: {temp_scenery}")
-            else:
-                temp_location_context.append("（一時的現在地モードですが、情景データが未設定です）")
+            temp_location_context = _temporary_location_lines(temp_location_name, temp_scenery)
             situation_prompt_parts.extend(situation_status + temp_location_context)
             print(f"  - [TempLocation] 一時的現在地モードでプロンプトを構築しました")
         else:
@@ -1681,10 +1666,7 @@ def context_generator_node(state: AgentState, *, read_persona=None):
                             if isinstance(space_def, str) and len(space_def) > 2000: space_def = space_def[:2000] + "\n...（長すぎるため省略）"
                             break
 
-            situation_status = ["【現在の状況】", f"- 季節: {season_ja}", f"- 時間帯: {time_of_day_ja}"]
-            if weather_info_str:
-                situation_status.append(weather_info_str)
-            situation_status.append("") # 改行用空行
+            situation_status = _situation_status(season_ja, time_of_day_ja, weather_info_str)
 
             situation_prompt_parts.extend(situation_status + [
                 "【現在の場所と情景】", f"- 場所: {location_display_name}", f"- 今の情景: {scenery_text}",
@@ -1871,15 +1853,7 @@ def context_generator_node(state: AgentState, *, read_persona=None):
             pending_feed = twitter_manager.consume_pending_feed(room_name)
             if pending_feed:
                 replied_urls = twitter_manager.get_replied_urls()
-                feed_lines = ["### 【Twitterからの通知】",
-                              "ユーザーがUIで確認した最新のメンション・通知です。返信が必要か判断してください。"]
-                for item in pending_feed[:10]:  # 最大10件に制限
-                    author = item.get("author", "Unknown")
-                    text = item.get("text", "")[:100]
-                    url = item.get("url", "")
-                    replied_mark = " （✅ 返信済み）" if url in replied_urls else ""
-                    feed_lines.append(f"- [{author}]: 「{text}」(URL: {url}){replied_mark}")
-                twitter_feed_section = "\n".join(feed_lines) + "\n"
+                twitter_feed_section = _format_twitter_feed(pending_feed, replied_urls)
                 print(f"  - [Context] Twitter通知リレーを注入しました（{len(pending_feed)}件）")
         except Exception as e:
             print(f"  - [Context] Twitter通知リレー読み込みエラー: {e}")
@@ -1915,23 +1889,12 @@ def context_generator_node(state: AgentState, *, read_persona=None):
 
         # 1. イベントログの取得
         roblox_events = consume_events(room_name)
-        event_lines = []
-        if roblox_events:
-            event_lines.append("\n### 【ROBLOXからのイベント通知】")
-            for ev in roblox_events:
-                timestamp = ev.get('timestamp', '')
-                time_str = f"[{timestamp[11:19]}] " if timestamp else ""
-                event_lines.append(f"- {time_str}[{ev.get('event_type', 'unknown')}] {ev.get('summary', '')}")
+        event_lines = _roblox_event_lines(roblox_events)
 
         # 2. 空間認識（レーダー）情報の取得
         spatial_data = get_spatial_data(room_name)
         objects = spatial_data.get("objects", [])
-        if objects:
-            event_lines.append("\n### 【ROBLOX周囲レーダー情報】")
-            event_lines.append("あなたの周囲（30スタッド以内）に見えるもの:")
-            for obj in objects:
-                # [Player/Object] 名称 (距離: X, 座標: [x,y,z])
-                event_lines.append(f"- [{obj.get('type', '?')}] {obj.get('name', 'unknown')} (距離: {obj.get('distance', '?')}, 座標: {obj.get('pos', '?')})")
+        event_lines.extend(_roblox_radar_lines(objects))
 
         if event_lines:
             roblox_events_section = "\n".join(event_lines) + "\n"
@@ -2450,21 +2413,7 @@ Twitterの実投稿（`post_tweet`）/Discord送信/Roblox/custom/外部投稿/P
     try:
         available_expressions_dict = room_manager.get_available_expression_files(room_name)
         if available_expressions_dict:
-            expr_names = ", ".join([f"`{name}`" for name in available_expressions_dict.keys()])
-            avatar_expression_manual_text = f"""
-        ## 【原則2.51】アバター表情の制御（演技への反映）
-        現在、あなたのアバターで使用可能な表情は以下の通りです：
-        {expr_names}
-
-        応答を生成する際、今この瞬間にあなたがユーザーに見せたい表情、あるいは特定の感情を込めた「演技」をしたい場合、会話テキストの**最後**（感情タグの直前）に以下の形式でタグを付加してください。これはユーザーへの視覚的なフィードバックとなります。
-
-        **フォーマット:** `【表情】…表情名…`
-        **例:** `やっと会えたね！【表情】…joy…`
-
-        **注意・作法:**
-        - この「見せたい表情」は、`<persona_emotion>`タグで報告する内的感情と一致している必要はありません（内心では不安だが、笑顔を作るといった表現が可能です）。
-        - 表情を頻繁に変える必要はありませんが、印象的な場面や感情が動いた瞬間には積極的に使用を検討してください。
-"""
+            avatar_expression_manual_text = _avatar_expression_manual(available_expressions_dict)
     except Exception as e:
         print(f"  - [Avatar] 表情リスト取得エラー: {e}")
 
@@ -2829,84 +2778,27 @@ def _move_system_dynamic_context_to_history(messages: list[BaseMessage]) -> list
     insert_index = _dynamic_context_insert_index(retained_messages)
     return retained_messages[:insert_index] + [_dynamic_context_message(dynamic_parts)] + retained_messages[insert_index:]
 
-def _message_has_tool_calls(message: BaseMessage) -> bool:
-    return bool(getattr(message, "tool_calls", None))
+from agent import anthropic_history
+from agent.anthropic_history import (
+    _anthropic_history_cache_boundary_index,
+    _count_anthropic_cache_control_blocks,
+    _message_has_tool_calls,
+    _message_text_content,
+)
 
-def _message_text_content(message: BaseMessage) -> str:
-    content = getattr(message, "content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        texts = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                texts.append(str(block.get("text", "")))
-        return "\n".join(text for text in texts if text)
-    return str(content or "")
 
 def _with_anthropic_cache_control(message: BaseMessage) -> BaseMessage | None:
-    if isinstance(message, ToolMessage) or _message_has_tool_calls(message):
-        return None
-    if not isinstance(message, (HumanMessage, AIMessage)):
-        return None
-    if not _message_text_content(message).strip():
-        return None
+    return anthropic_history._with_anthropic_cache_control(
+        message, has_tool_calls=_message_has_tool_calls, text_content=_message_text_content,
+    )
 
-    updated = copy.deepcopy(message)
-    content = updated.content
-    if isinstance(content, str):
-        updated.content = [{
-            "type": "text",
-            "text": content,
-            "cache_control": {"type": "ephemeral"},
-        }]
-        return updated
-    if isinstance(content, list):
-        blocks = [dict(block) if isinstance(block, dict) else block for block in content]
-        for index in range(len(blocks) - 1, -1, -1):
-            block = blocks[index]
-            if isinstance(block, dict) and block.get("type") == "text" and str(block.get("text", "")).strip():
-                block["cache_control"] = {"type": "ephemeral"}
-                updated.content = blocks
-                return updated
-    return None
-
-def _anthropic_history_cache_boundary_index(messages: list[BaseMessage]) -> int:
-    latest_human_index = len(messages)
-    for idx in range(len(messages) - 1, -1, -1):
-        if isinstance(messages[idx], HumanMessage):
-            latest_human_index = idx
-            break
-
-    dynamic_index = latest_human_index
-    for idx in range(latest_human_index - 1, -1, -1):
-        msg = messages[idx]
-        if isinstance(msg, HumanMessage) and isinstance(msg.content, str) and msg.content.startswith("【このターンの動的コンテキスト】"):
-            dynamic_index = idx
-            break
-    return dynamic_index
 
 def _add_anthropic_history_cache_control(messages: list[BaseMessage]) -> list[BaseMessage]:
-    boundary_index = _anthropic_history_cache_boundary_index(messages)
-    for idx in range(boundary_index - 1, -1, -1):
-        candidate = messages[idx]
-        updated = _with_anthropic_cache_control(candidate)
-        if updated is None:
-            continue
-        out = list(messages)
-        out[idx] = updated
-        return out
-    return messages
+    return anthropic_history._add_anthropic_history_cache_control(
+        messages, find_boundary=_anthropic_history_cache_boundary_index,
+        with_cache_control=_with_anthropic_cache_control,
+    )
 
-def _count_anthropic_cache_control_blocks(messages: list[BaseMessage]) -> int:
-    count = 0
-    for message in messages:
-        content = getattr(message, "content", None)
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("cache_control"):
-                    count += 1
-    return count
 
 def _prepare_messages_for_provider_cache(messages: list[BaseMessage], llm) -> list[BaseMessage]:
     if not (_is_openai_llm(llm) or _is_anthropic_llm(llm)):
@@ -4990,6 +4882,16 @@ def _execute_single_tool_inner(state: AgentState, tool_call: dict, current_signa
     return tool_msg
 
 
+from agent import graph_decisions
+from agent.graph_decisions import (
+    _identity_approval_message,
+    _identity_audit_fields,
+    _identity_backup_fallback,
+    _parse_supervisor_choice,
+    _supervisor_prompt,
+)
+
+
 def _identity_memory_approval_block_message(room_name: str, intent: str, timeline_id: str = "") -> str:
     """自律行動中のidentity memory編集を専用の提案ボックスへ退避する。"""
     try:
@@ -5001,16 +4903,7 @@ def _identity_memory_approval_block_message(room_name: str, intent: str, timelin
             intent=intent,
             timeline_id=timeline_id,
         )
-        request_id = str(request.get("request_id") or "")
-        lead = "【Identity編集提案を保存しました】" if created else "【Identity編集提案は既に承認待ちです】"
-        return (
-            f"{lead}\n"
-            "identity memory（自己同一性・プロフィール基盤の永続記憶）の編集は、"
-            "自律行動中はユーザー承認が必要です。\n"
-            "提案はMemoryタブの「ペルソナからの編集提案」で承認待ちになりました。"
-            "承認されるまでidentity memoryは変更しません。\n"
-            f"request_id: {request_id or '未発行'}"
-        )
+        return _identity_approval_message(request, created)
     except Exception as e:
         return f"【エラー】identity memory編集提案の保存に失敗したため、編集を中止しました: {e}"
 
@@ -5022,9 +4915,7 @@ def _create_required_identity_memory_backup(room_name: str) -> str:
         if backup_path:
             return backup_path
         _, _, _, memory_identity_path, _, _, _ = room_manager.get_room_files_paths(room_name)
-        if memory_identity_path and os.path.exists(memory_identity_path):
-            return "既存バックアップと同一内容のため新規バックアップなし"
-        return ""
+        return _identity_backup_fallback(bool(memory_identity_path and os.path.exists(memory_identity_path)))
     except Exception as e:
         print(f"  - [Identity Memory Backup] バックアップ作成失敗: {e}")
         return ""
@@ -5035,12 +4926,7 @@ def _record_identity_memory_audit(room_name: str, intent: str, status: str, deta
         from capability_policy_manager import CapabilityPolicyManager
 
         CapabilityPolicyManager(room_name).record_audit(
-            category="identity_memory",
-            action="plan_identity_memory_edit",
-            intent=intent,
-            status=status,
-            details=details,
-            related_timeline_id=timeline_id,
+            **_identity_audit_fields(intent, status, details, timeline_id)
         )
     except Exception as e:
         print(f"  - [Identity Memory Audit] 監査ログ記録をスキップ: {e}")
@@ -5236,25 +5122,7 @@ def supervisor_node(state: AgentState):
 
     # 選択肢の定義
     options = all_participants + ["FINISH"]
-    options_str = ', '.join(f'"{o}"' for o in options)
-
-    # --- [v19.1] 極限まで厳格化した進行ロジック・プロンプト ---
-    system_prompt = (
-        "【最重要指示: あなたの役割】\n"
-        "あなたはAIペルソナではなく、チャットシステムのプロトコル制御ロジックです。\n"
-        "挨拶、相槌、感想、感情表現、キャラクターとしてのなりきりは一切禁止されています。\n"
-        "出力は、次に発言するキャラクターを決定するJSON 1行のみに限定してください。\n\n"
-        "【発言権の割り当てアルゴリズム】\n"
-        "1. 指定された名前（キャラクター）の中から選ぶこと。\n"
-        "2. ユーザー（人間）は絶対に選ばないこと。ユーザーの介入が必要な場合は \"FINISH\" を選ぶこと。\n"
-        "3. 同じ人を連続で指名せず、可能な限り「未発言の候補者」から選ぶこと。\n"
-        "4. 全員が発言済み（未発言リストが空）の場合は、必ず \"FINISH\" を選ぶこと。\n\n"
-        "【現在の発言状況】\n"
-        f"- 今ターン発言済み: {speakers_this_turn}\n"
-        f"- 未発言の候補者: {remaining_speakers}\n\n"
-        f"【指名可能なリスト】: [{options_str}]\n\n"
-        '応答形式: {"next_speaker": "名前またはFINISH"}'
-    )
+    system_prompt = _supervisor_prompt(options, speakers_this_turn, remaining_speakers)
 
     try:
         # LLMFactoryでモデル作成済み
@@ -5279,30 +5147,9 @@ def supervisor_node(state: AgentState):
 
         raw_content = response.content.strip() if response and response.content else ""
 
-
-        # --- [v19.2] 超サニタイズ ＆ パース ---
-        # 思考タグ除去
-        cleaned_content = re.sub(r'\[THOUGHT\].*?\[/THOUGHT\]', '', raw_content, flags=re.DOTALL)
-        # HTMLタグ除去
-        cleaned_content = re.sub(r'<.*?>', '', cleaned_content, flags=re.DOTALL)
-
-        next_speaker = None
-        # JSONの波括弧を探す
-        json_match = re.search(r"\{.*?\}", cleaned_content, re.DOTALL)
-        if json_match:
-            try:
-                decision = json.loads(json_match.group(0))
-                next_speaker = decision.get("next_speaker")
-            except Exception as json_e:
-                print(f"  - JSONパース失敗: {json_e}", flush=True)
-
-        # 保険：名称直接マッチ (JSONがない、または内容が不適切な場合)
-        if next_speaker not in options:
-            for opt in options:
-                # 引用符付き、または単語として含まれているか
-                if f'"{opt}"' in raw_content or f"'{opt}'" in raw_content or opt in cleaned_content:
-                    next_speaker = opt
-                    break
+        next_speaker, parse_error = _parse_supervisor_choice(raw_content, options)
+        if parse_error is not None:
+            print(f"  - JSONパース失敗: {parse_error}", flush=True)
 
         # --- [v19.1] 無限ループ防止ロジック ---
         # AIが全員発言済みの状況で再度誰かを指名してしまった場合の強制 FINISH
@@ -5362,16 +5209,7 @@ def supervisor_node(state: AgentState):
     }
 
 def _should_remind_pending_capability(state: AgentState) -> bool:
-    pending = state.get("pending_capability_followup") or {}
-    if not pending or pending.get("reminded"):
-        return False
-    if not str(pending.get("intent") or "").strip():
-        return False
-    messages = state.get("messages") or []
-    if not messages:
-        return False
-    last_message = messages[-1]
-    return isinstance(last_message, AIMessage) and not bool(getattr(last_message, "tool_calls", None))
+    return graph_decisions._should_remind_pending_capability(state, ai_message_type=AIMessage)
 
 
 def capability_followup_node(state: AgentState):

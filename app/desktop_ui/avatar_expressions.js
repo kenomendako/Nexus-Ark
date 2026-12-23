@@ -4,6 +4,7 @@ import {AvatarLibrary} from './avatar_transfer.js';
 import {AvatarBreathing, DEFAULT_BREATHING} from './avatar_breathing.js';
 import {AvatarCutoutBrush} from './avatar_cutout_brush.js';
 import {INITIAL_FRAMING, encodeImage} from './avatar_animation.js';
+import {resolveExpression, selectExpressionAsset, touchImageKey} from './avatar_expression_logic.js';
 
 export const labels = {idle:'基本（待機）', thinking:'応答待ち（思考中）', profile:'プロフィール画像'};
 const recommendedModel = 'gemini-nano-banana-3';
@@ -702,8 +703,7 @@ export class AvatarExpressions {
   }
 
   touchImageKey(slot, asset) {
-    const info = this.config?.images[slot];
-    return info?.original_sha256 || asset?.hash || (info?.source === 'registered' ? info.version : null);
+    return touchImageKey(this.config?.images[slot], asset);
   }
 
   async prepareTouchImage(slot) {
@@ -734,12 +734,8 @@ export class AvatarExpressions {
       return;
     }
     if (!this.requested && state) this.refresh();
-    const reply = this.config && !state?.thinking && state?.reply?.id !== this.finishedReply ? state?.reply : null;
-    if (this.touchPin && (this.config?.mode === 'video' ||
-        this.config?.images[this.touchPin.slot]?.version !== this.touchPin.version)) this.touchPin = null;
-    // 展示の一時表情は、応答履歴・タッチの固定・保存設定に書き込まない。
-    const exhibition = this.exhibition?.room === this.context.room ? this.exhibition.slot : null;
-    const slot = exhibition || this.touchPin?.slot || (state?.thinking ? 'thinking' : reply?.expression || 'idle');
+    const {reply, touchPin, slot} = resolveExpression(this, state);
+    this.touchPin = touchPin;
     const videoMode = this.config?.mode==='video';
     const movie = videoMode ? this.videoAsset(slot) : null;
     const idleMovie = videoMode ? this.videoAsset('idle') : null;
@@ -765,10 +761,7 @@ export class AvatarExpressions {
       if (!playing) this.runtimeBreath.sync(breathing, false);
       return;
     }
-    const selected = activeVideo ||
-      (videoMode ? [profile,idle,show] : [show,idle,profile]).find(item=>item?.url);
-    const selectedSlot = !selected ? null :
-      selected === show ? slot : selected === idle ? 'idle' : selected === profile ? 'profile' : null;
+    const {selected, selectedSlot} = selectExpressionAsset({activeVideo, videoMode, profile, idle, show, slot});
     const depthEntry = (!videoMode && selectedSlot && selected?.version) ? this.depthAsset(selectedSlot, selected.version, breathing) : null;
     if (playing && keepStill && selected !== this.lastStill && depthEntry?.status === 'loading' &&
         this.runtimeBreath.webgl?.available && !matchMedia('(prefers-reduced-motion: reduce)').matches &&

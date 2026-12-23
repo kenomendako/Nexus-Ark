@@ -12,6 +12,17 @@ import config_manager
 import utils
 import room_manager
 
+from tools._twitter_tool_helpers import (
+    _draft_validation_error,
+    _format_pending_draft,
+    _format_recent_tweets,
+    _normalize_tweet,
+    _strip_reply_mention,
+    _tweet_entry_content,
+    _tweet_warning,
+    _vector_similarity,
+)
+
 logger = logging.getLogger(__name__)
 
 TWEET_DEDUP_LOOKBACK_DAYS = 7
@@ -37,36 +48,12 @@ def _parse_twitter_datetime(value: Any) -> Optional[datetime.datetime]:
         return None
 
 
-def _tweet_entry_content(entry: Dict[str, Any]) -> str:
-    for key in ("final_content", "filtered_content", "original_content", "content", "text"):
-        value = entry.get(key)
-        if value:
-            return str(value).strip()
-    return ""
-
-
 def _normalize_tweet_for_dedup(text: str) -> str:
-    text = unicodedata.normalize("NFKC", str(text or "")).lower()
-    text = re.sub(r"https?://\S+", " ", text)
-    text = re.sub(r"#\w+", " ", text)
-    chars = []
-    for char in text:
-        category = unicodedata.category(char)
-        if category in {"So", "Sk"}:
-            continue
-        if char.isspace():
-            continue
-        chars.append(char)
-    return "".join(chars)
+    return _normalize_tweet(text, unicodedata, re)
 
 
 def _cosine_similarity(left: List[float], right: List[float]) -> float:
-    dot = sum(a * b for a, b in zip(left, right))
-    left_norm = math.sqrt(sum(a * a for a in left))
-    right_norm = math.sqrt(sum(b * b for b in right))
-    if not left_norm or not right_norm:
-        return 0.0
-    return dot / (left_norm * right_norm)
+    return _vector_similarity(left, right, math.sqrt)
 
 
 def _tweet_text_similarity(left: str, right: str) -> float:
@@ -174,19 +161,7 @@ def _find_similar_tweet_candidate(content: str, room_name: str) -> Optional[Dict
 
 
 def _format_tweet_dedup_warning(match: Dict[str, Any]) -> str:
-    timestamp = match.get("timestamp")
-    when = timestamp.strftime("%Y-%m-%d %H:%M") if isinstance(timestamp, datetime.datetime) else "日時不明"
-    similarity = float(match.get("similarity", 0.0))
-    kind = "テキスト類似" if match.get("similarity_kind") == "text" else "意味的類似"
-    return (
-        "⚠️ 直近に似た内容の投稿/草稿があります。\n\n"
-        f"- 状態: {match.get('status', '不明')}\n"
-        f"- 日時: {when}\n"
-        f"- 類似度: {similarity:.3f}（{kind}）\n"
-        f"- 内容: {match.get('content', '')}\n\n"
-        "似た話題でも切り口が違えば問題ありません。"
-        "それでも投稿したい場合は `allow_similar=True` を付けて再実行してください。"
-    )
+    return _tweet_warning(match, datetime.datetime)
 
 
 def _recent_twitter_memory_summary(room_name: str) -> str:
@@ -214,24 +189,7 @@ def _recent_twitter_memory_summary(room_name: str) -> str:
         if len(drafts) >= TWEET_DEDUP_RECENT_SUMMARY_LIMIT:
             break
 
-    def _lines(items: List[str]) -> str:
-        if not items:
-            return "- （なし）"
-        lines = []
-        for item in items:
-            preview = item[:TWEET_DEDUP_RECENT_PREVIEW_CHARS]
-            if len(item) > TWEET_DEDUP_RECENT_PREVIEW_CHARS:
-                preview += "..."
-            lines.append(f"- {preview}")
-        return "\n".join(lines)
-
-    return (
-        "\n\n【最近の発信メモ】\n"
-        "直近の投稿済みツイート:\n"
-        f"{_lines(posted)}\n"
-        "未処理の草稿:\n"
-        f"{_lines(drafts)}"
-    )
+    return _format_recent_tweets(posted, drafts, TWEET_DEDUP_RECENT_PREVIEW_CHARS)
 
 
 def _format_previous_twitter_check(room_name: str) -> str:
@@ -275,19 +233,15 @@ def draft_tweet(content: str, motivation: str = "", room_name: str = "", reply_t
     """
     try:
         # リプライ用の @ユーザー名 が本文先頭にある場合は自動で取り除く（TwitterUIが自動補完するため不要）
-        import re
-        content = re.sub(r'^@[a-zA-Z0-9_]+\s*', '', content).strip()
+        content = _strip_reply_mention(content)
         
         # 下書き追加前に、文字数やフィルター結果を確認する
         res = twitter_manager.apply_privacy_filter(content, room_name=room_name)
         limit = twitter_manager.get_twitter_post_limit(room_name)
         
-        if res.get("twitter_length", 0) > limit:
-            return f"❌ エラー: 文字数制限超過 (Twitter換算 {res['twitter_length']}/{limit}文字)。\n短く要約するか、不要な情報を削ってから再実行してください。"
-
-        # 枚数制限チェック
-        if media_paths and len(media_paths) > 4:
-            return "❌ エラー: 画像は最大4枚までしか添付できません。"
+        error = _draft_validation_error(res, limit, media_paths)
+        if error:
+            return error
 
         # リストインデックスを利用して参照元を解決
         if reply_to_list_index is not None:
@@ -357,18 +311,7 @@ def draft_tweet(content: str, motivation: str = "", room_name: str = "", reply_t
                 return f"❌ 自動投稿に失敗しました: {error}\n下書きは承認キューに差し戻されています。"
         
         # --- 通常フロー（承認待ち） ---
-        message = f"Twitter下書き (ID: {draft_id}) を作成し、承認キューに追加しました。"
-        if media_paths:
-            message += f"（画像 {len(media_paths)} 枚添付）"
-            
-        if reply_to_url:
-            message += f"\n🔗 返信先: {reply_to_url}"
-            
-        if res["is_modified"]:
-            message += f"\n\n🚨 プライバシー保護のため、一部の文言を自動置換しました：\n「{res['filtered']}」"
-        
-        if res["warnings"]:
-            message += "\n\n⚠️ 警告：\n" + "\n".join([f"・{w}" for w in res["warnings"]])
+        message = _format_pending_draft(draft_id, media_paths, reply_to_url, res)
         
         # 承認要請の通知
         if twitter_manager.should_notify_on_approval(room_name):

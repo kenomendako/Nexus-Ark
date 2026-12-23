@@ -20,6 +20,19 @@ import closet_manager
 import usage_ledger
 from file_lock_utils import safe_json_read, safe_json_write
 
+from tools._image_helpers import (
+    _normalize_reference_image_paths,
+    _is_failed_caption,
+    _extract_openrouter_image_url,
+    _openrouter_model_supports_reference,
+    _supports_reference,
+    _with_reference_note,
+    _with_caption_note,
+    _compact_text,
+    _reference_prompt,
+    _openai_model_options,
+    _openai_image_params,
+)
 
 REFERENCE_IMAGE_LIMIT = 4
 REFERENCE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -30,22 +43,7 @@ REFERENCE_TEXT_MAX_CHARS = 260
 
 def image_model_supports_reference(provider: str, model: str) -> bool:
     """Return whether Nexus Ark currently passes reference image data to this image model."""
-    provider = str(provider or "").strip().lower()
-    model = str(model or "").strip().lower()
-    if provider == "gemini":
-        return config_manager.is_image_generation_model(model)
-    if provider == "openai":
-        return "gpt-image" in model
-    return False
-
-
-def _normalize_reference_image_paths(reference_image_paths: Optional[List[str]]) -> List[str]:
-    result = []
-    for path in reference_image_paths or []:
-        path = str(path or "").strip()
-        if path and path not in result:
-            result.append(path)
-    return result
+    return _supports_reference(provider, model, config_manager.is_image_generation_model)
 
 
 def _load_reference_images(reference_image_paths: Optional[List[str]]) -> List[Image.Image]:
@@ -122,19 +120,13 @@ def _reference_data_urls(reference_image_paths: Optional[List[str]]) -> List[str
 
 
 def _append_reference_unsupported_note(result: str, reference_image_paths: Optional[List[str]]) -> str:
-    if not _normalize_reference_image_paths(reference_image_paths):
-        return result
-    if str(result or "").startswith("【エラー】"):
-        return result
-    return f"{result}{REFERENCE_UNSUPPORTED_NOTE}"
+    return _with_reference_note(
+        result, reference_image_paths, _normalize_reference_image_paths, REFERENCE_UNSUPPORTED_NOTE,
+    )
 
 
 def _append_reference_caption_note(result: str, captioned: bool) -> str:
-    if not captioned:
-        return result
-    if str(result or "").startswith("【エラー】"):
-        return result
-    return f"{result}{REFERENCE_CAPTION_NOTE}"
+    return _with_caption_note(result, captioned, REFERENCE_CAPTION_NOTE)
 
 
 def _caption_cache_path(room_name: str) -> str:
@@ -166,15 +158,7 @@ def _write_caption_cache(room_name: str, data: dict) -> None:
 
 
 def _compact_reference_text(text: str) -> str:
-    text = " ".join(str(text or "").split())
-    if len(text) > REFERENCE_TEXT_MAX_CHARS:
-        return text[:REFERENCE_TEXT_MAX_CHARS].rstrip() + "..."
-    return text
-
-
-def _is_failed_caption(text: str) -> bool:
-    text = str(text or "").strip()
-    return not text or ("キャプション生成エラー" in text) or ("生成できませんでした" in text)
+    return _compact_text(text, REFERENCE_TEXT_MAX_CHARS)
 
 
 def resolve_reference_texts(room_name: str, reference_image_paths: Optional[List[str]], api_key_name: str = None) -> List[str]:
@@ -297,22 +281,6 @@ def _generate_with_gemini(
     return f"[Generated Image: {save_path}]{model_comment}\n📝 Prompt: {prompt}\n画像生成完了。この画像についてコメントを添えてください。\n[VIEW_IMAGE: {save_path}]"
 
 
-
-def _extract_openrouter_image_url(image_item) -> str:
-    if isinstance(image_item, dict):
-        image_url = image_item.get("image_url")
-        if isinstance(image_url, dict):
-            return image_url.get("url")
-        return image_url
-
-    image_url = getattr(image_item, "image_url", None)
-    if isinstance(image_url, dict):
-        return image_url.get("url")
-    if image_url is not None:
-        return getattr(image_url, "url", image_url)
-    return None
-
-
 def _generate_with_openrouter(
     prompt: str,
     model_name: str,
@@ -333,10 +301,7 @@ def _generate_with_openrouter(
     if reference_image_paths and not reference_urls:
         reference_texts = resolve_reference_texts(room_name, reference_image_paths, api_key_name=api_key_name)
         if reference_texts:
-            prompt = (
-                f"{prompt}\n\n[参考画像の外見]\n"
-                + "\n".join(f"- {text}" for text in reference_texts)
-            )
+            prompt = _reference_prompt(prompt, reference_texts)
             captioned_reference = True
 
     message_content = prompt
@@ -406,11 +371,6 @@ def _generate_with_openrouter(
     return _append_reference_unsupported_note(result, reference_image_paths)
 
 
-def _openrouter_model_supports_reference(model_name: str) -> bool:
-    model = str(model_name or "").strip().lower()
-    return "gemini" in model and "image" in model
-
-
 def _generate_with_openai(
     prompt: str,
     model_name: str,
@@ -433,14 +393,7 @@ def _generate_with_openai(
 
     client = OpenAI(base_url=base_url, api_key=api_key)
     
-    # モデルによってサイズを調整
-    size = "1024x1024"
-    if "dall-e-3" in model_name:
-        size = "1024x1024"  # DALL-E 3は1024x1024, 1792x1024, 1024x1792
-    
-    # gpt-image-1系モデルはresponse_formatをサポートしない（URLベースのみ）
-    is_gpt_image = "gpt-image" in model_name.lower() or "gptimage" in model_name.lower()
-    is_grok = "grok" in model_name.lower()
+    size, is_gpt_image, is_grok = _openai_model_options(model_name)
     print(f"  [OpenAI Image] is_gpt_image={is_gpt_image}, is_grok={is_grok}, size={size}")
 
     reference_files = []
@@ -451,10 +404,7 @@ def _generate_with_openai(
     elif reference_image_paths:
         reference_texts = resolve_reference_texts(room_name, reference_image_paths, api_key_name=api_key_name)
         if reference_texts:
-            prompt = (
-                f"{prompt}\n\n[参考画像の外見]\n"
-                + "\n".join(f"- {text}" for text in reference_texts)
-            )
+            prompt = _reference_prompt(prompt, reference_texts)
             captioned_reference = True
         reference_image_paths = None
     
@@ -462,16 +412,7 @@ def _generate_with_openai(
         # GPT Image モデル用（response_formatパラメータを渡さないが、b64_jsonで返る）
         print(f"  [OpenAI Image] Calling {'images.edit' if reference_files else 'images.generate'} (gpt-image mode, no response_format param)...")
         
-        gen_params = {
-            "model": model_name,
-            "prompt": prompt,
-            "n": 1,
-        }
-        if is_grok:
-            # Grok は size をサポートせず aspect_ratio を使用する
-            gen_params["extra_body"] = {"aspect_ratio": "1:1", "resolution": "1k"}
-        else:
-            gen_params["size"] = size
+        gen_params = _openai_image_params(model_name, prompt, size, is_gpt_image, is_grok)
 
         try:
             if reference_files:
@@ -512,17 +453,7 @@ def _generate_with_openai(
         # DALL-E等（b64_json対応）
         print(f"  [OpenAI Image] Calling images.generate (b64_json mode)...")
         
-        gen_params = {
-            "model": model_name,
-            "prompt": prompt,
-            "n": 1,
-            "response_format": "b64_json"
-        }
-        if is_grok:
-            # Grok は size をサポートせず aspect_ratio を使用する
-            gen_params["extra_body"] = {"aspect_ratio": "1:1", "resolution": "1k"}
-        else:
-            gen_params["size"] = size
+        gen_params = _openai_image_params(model_name, prompt, size, is_gpt_image, is_grok)
             
         response = client.images.generate(**gen_params)
         print(f"  [OpenAI Image] Response received")
@@ -777,10 +708,7 @@ def _generate_image_impl(
     if normalized_reference_paths and provider != "openai" and not image_model_supports_reference(provider, actual_model_name):
         reference_texts = resolve_reference_texts(room_name, normalized_reference_paths, api_key_name=api_key_name)
         if reference_texts:
-            prompt = (
-                f"{prompt}\n\n[参考画像の外見]\n"
-                + "\n".join(f"- {text}" for text in reference_texts)
-            )
+            prompt = _reference_prompt(prompt, reference_texts)
             reference_captioned = True
             print(f"  - [Image Reference] 参照画像をキャプションとしてプロンプトへ反映しました: {len(reference_texts)} 件")
         reference_image_paths = None

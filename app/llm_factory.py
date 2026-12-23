@@ -7,17 +7,15 @@ from langchain_google_genai import ChatGoogleGenerativeAI, HarmBlockThreshold, H
 from langchain_openai import ChatOpenAI
 # from langchain_anthropic import ChatAnthropic # 遅延読み込みに変更
 import config_manager
+from gemini_routing import is_vertex_connection
 import chat_latency
 import utils
 import gemini_api # 既存のGemini設定ロジックを再利用するため
-
-
-def _anthropic_model_deprecates_temperature(model_name: str) -> bool:
-    """Claude 4系以降はtemperature指定が400になるモデルがあるため送信しない。"""
-    normalized = (model_name or "").lower()
-    if not normalized.startswith("claude"):
-        return False
-    return "claude-3" not in normalized
+from llm_factory_utils import (
+    _anthropic_model_deprecates_temperature, _apply_gemini_response_reasoning,
+    _is_openai_official_base_url, build_anthropic_client_kwargs,
+    build_chat_openai_kwargs, uses_default_sampling,
+)
 
 
 def _build_anthropic_client_kwargs(
@@ -31,41 +29,17 @@ def _build_anthropic_client_kwargs(
     effort: str | None = None,
     thinking: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    kwargs = {
-        "model_name": model_name,
-        "anthropic_api_key": api_key,
-        "max_tokens": max_tokens,
-        "max_retries": max_retries,
-        "streaming": streaming,
-        "model_kwargs": model_kwargs or {},
-    }
-    if _anthropic_model_deprecates_temperature(model_name):
+    omit = _anthropic_model_deprecates_temperature(model_name)
+    if omit:
         print(f"  - [Anthropic] temperature is not sent for {model_name} because this model rejects it.")
-    else:
-        kwargs["temperature"] = temperature
-    if effort:
-        kwargs["effort"] = effort
-    if thinking:
-        kwargs["thinking"] = thinking
-    return kwargs
-
-
-def _is_openai_official_base_url(base_url: str | None) -> bool:
-    try:
-        value = (base_url or "").strip()
-        parsed = urlsplit(value if "://" in value else f"//{value}")
-        return (parsed.hostname or "").lower() == "api.openai.com"
-    except ValueError:
-        return False
+    return build_anthropic_client_kwargs(
+        model_name, api_key, temperature, max_retries, max_tokens, streaming,
+        model_kwargs, effort, thinking, omit_sampling=omit,
+    )
 
 
 def _openai_model_uses_default_sampling(model_name: str, base_url: str | None) -> bool:
-    normalized = (model_name or "").lower()
-    if not _is_openai_official_base_url(base_url):
-        return False
-    if normalized.startswith("gpt-5"):
-        return True
-    return normalized in {"o3", "o3-mini", "o4-mini"} or normalized.startswith(("o3-", "o4-mini-"))
+    return uses_default_sampling(model_name, _is_openai_official_base_url(base_url))
 
 
 def _openai_client_for_base_url(base_url: str | None):
@@ -132,27 +106,13 @@ def _build_chat_openai_kwargs(
     reasoning_effort: str | None = None,
     extra_body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    kwargs = {
-        "base_url": base_url,
-        "api_key": api_key,
-        "model": model_name,
-        "max_tokens": max_tokens,
-        "max_retries": max_retries,
-        "streaming": streaming,
-    }
-    if model_kwargs is not None:
-        kwargs["model_kwargs"] = model_kwargs
-    if reasoning_effort:
-        kwargs["reasoning_effort"] = reasoning_effort
-    if extra_body:
-        kwargs["extra_body"] = extra_body
-
-    if _openai_model_uses_default_sampling(model_name, base_url):
+    omit = _openai_model_uses_default_sampling(model_name, base_url)
+    if omit:
         print(f"  - [OpenAI] temperature/top_p are not sent for {model_name}; this model uses default sampling.")
-    else:
-        kwargs["temperature"] = temperature
-        kwargs["top_p"] = top_p
-    return kwargs
+    return build_chat_openai_kwargs(
+        base_url, api_key, model_name, temperature, top_p, max_tokens, max_retries,
+        streaming, model_kwargs, reasoning_effort, extra_body, omit_sampling=omit,
+    )
 
 
 def _resolve_response_reasoning_preference(target: dict[str, str], room_name: str | None):
@@ -198,27 +158,6 @@ def _response_reasoning_kwargs(target: dict[str, str], room_name: str | None) ->
         return {}, None
 
 
-def _apply_gemini_response_reasoning(
-    generation_config: dict[str, Any] | None,
-    preference: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    """Gemini既存thinking_levelへ主応答設定を橋渡しする。
-
-    Noneは未登録を表し、既存UIのthinking_levelを保つ。defaultは明示的な
-    provider既定値なので、gemini_api側でthinkingConfigを省略するsentinelへ
-    変換する。
-    """
-
-    if preference is None:
-        return generation_config
-    result = dict(generation_config or {})
-    effort = preference.get("effort", "default")
-    result["_response_reasoning_effort"] = effort
-    if effort != "default":
-        result["thinking_level"] = effort
-    return result
-
-
 def _ensure_anthropic_budget_capacity(max_tokens: Any, thinking: dict[str, Any] | None) -> Any:
     """manual thinking予算が可視出力を食い潰さないよう上限を確保する。"""
 
@@ -248,15 +187,7 @@ def _get_gemini_connection_module():
 def _is_vertex_connection(connection: Any) -> bool:
     """接続辞書が Vertex 接続かを秘密値へ触れずに判定する。"""
 
-    if not connection:
-        return False
-    module = _get_gemini_connection_module()
-    if module is not None:
-        try:
-            return bool(module.is_vertex(connection=connection))
-        except (AttributeError, TypeError, ValueError):
-            pass
-    return str(connection.get("backend", "")).strip().lower() == "vertex" if isinstance(connection, dict) else False
+    return is_vertex_connection(connection, _get_gemini_connection_module)
 
 
 def _get_gemini_connection(*, room_name: str | None = None, force_global: bool = False):

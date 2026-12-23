@@ -13,6 +13,14 @@ import google.genai.errors
 import requests
 from google.genai import types
 from openai import APIStatusError, OpenAI
+from audio_text_utils import (
+    _safe_filename_part,
+    _normalize_voicevox_base_url,
+    _parse_voicevox_parameters,
+    _parse_speakers_json,
+    _format_prompt,
+    _model_path,
+)
 
 
 MAX_TEXT_LENGTH = 8000
@@ -27,15 +35,7 @@ def _truncate_text(text: str) -> str:
 
 
 def _build_prompt(text: str, style_prompt: Optional[str]) -> str:
-    text_to_speak = _truncate_text(text or "")
-    if style_prompt and style_prompt.strip():
-        return f"{style_prompt.strip()}: {text_to_speak}"
-    return text_to_speak
-
-
-def _safe_filename_part(value: Any) -> str:
-    safe = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in str(value or "voice"))
-    return safe[:80] or "voice"
+    return _format_prompt(_truncate_text(text or ""), style_prompt)
 
 
 def _get_save_path(room_name: str, voice_id: str, extension: str = "wav") -> str:
@@ -47,8 +47,7 @@ def _get_save_path(room_name: str, voice_id: str, extension: str = "wav") -> str
 
 
 def _normalize_gemini_model_name(model_name: Optional[str]) -> str:
-    model = (model_name or DEFAULT_GEMINI_TTS_MODEL).strip()
-    return model if model.startswith("models/") else f"models/{model}"
+    return _model_path(model_name or DEFAULT_GEMINI_TTS_MODEL)
 
 
 def _write_wav(filepath: str, audio_data: bytes, channels: int = 1, rate: int = 24000, sample_width: int = 2) -> None:
@@ -349,16 +348,6 @@ def _generate_elevenlabs_tts(
     return filepath
 
 
-def _normalize_voicevox_base_url(base_url: Optional[str], provider: str) -> str:
-    default_urls = {
-        "aivisspeech": "http://127.0.0.1:10101",
-        "voicevox": "http://127.0.0.1:50021",
-        "coeiroink": "http://127.0.0.1:50032",
-    }
-    normalized = (base_url or default_urls.get(provider) or default_urls["voicevox"]).strip()
-    return normalized.rstrip("/") + "/"
-
-
 def _is_wsl_environment() -> bool:
     try:
         with open("/proc/version", "r", encoding="utf-8", errors="ignore") as f:
@@ -412,53 +401,6 @@ def _resolve_voicevox_speaker(base_url: str, voice_id: str) -> int:
             if style_id is not None:
                 return int(style_id)
     raise RuntimeError("VOICEVOX互換エンジンから話者IDを取得できませんでした。")
-
-
-def _parse_voicevox_parameters(style_prompt: Optional[str]) -> Dict[str, float]:
-    """
-    style_promptからVOICEVOX用の音響パラメータを抽出する。
-    対応フォーマット例: 
-      "話速: 1.2, 音高: -0.05, 抑揚: 1.1, 音量: 1.0"
-      "speedScale=1.2; pitchScale=-0.05"
-    """
-    import re
-    params = {}
-    if not style_prompt:
-        return params
-
-    patterns = {
-        "speedScale": [
-            r"話速[:= ]?\s*([0-9.]+)",
-            r"speedScale\s*[:= ]?\s*([0-9.]+)",
-            r"speed\s*[:= ]?\s*([0-9.]+)"
-        ],
-        "pitchScale": [
-            r"音高[:= ]?\s*([-0-9.]+)",
-            r"pitchScale\s*[:= ]?\s*([-0-9.]+)",
-            r"pitch\s*[:= ]?\s*([-0-9.]+)"
-        ],
-        "intonationScale": [
-            r"抑揚[:= ]?\s*([0-9.]+)",
-            r"intonationScale\s*[:= ]?\s*([0-9.]+)",
-            r"intonation\s*[:= ]?\s*([0-9.]+)"
-        ],
-        "volumeScale": [
-            r"音量[:= ]?\s*([0-9.]+)",
-            r"volumeScale\s*[:= ]?\s*([0-9.]+)",
-            r"volume\s*[:= ]?\s*([0-9.]+)"
-        ]
-    }
-
-    for key, pat_list in patterns.items():
-        for pat in pat_list:
-            match = re.search(pat, style_prompt, re.IGNORECASE)
-            if match:
-                try:
-                    params[key] = float(match.group(1))
-                    break
-                except ValueError:
-                    pass
-    return params
 
 
 def _try_generate_voicevox_compatible_tts(
@@ -1094,33 +1036,6 @@ def generate_audio_from_text(
         print(f"--- {error_message} 詳細: {e} ---")
         traceback.print_exc()
         return error_message
-
-
-def _parse_speakers_json(provider: str, speakers_data: Any) -> Dict[str, str]:
-    parsed = {}
-    if not isinstance(speakers_data, list):
-        return parsed
-
-    provider = provider.strip().lower()
-    if provider == "coeiroink":
-        for spk in speakers_data:
-            spk_name = spk.get("speakerName", "")
-            spk_uuid = spk.get("speakerUuid", "")
-            for style in spk.get("styles", []):
-                style_name = style.get("styleName", "")
-                style_id = style.get("styleId")
-                if spk_uuid and style_id is not None:
-                    key = f"{spk_uuid}:{style_id}"
-                    parsed[key] = f"{spk_name} ({style_name})"
-    else:
-        for spk in speakers_data:
-            spk_name = spk.get("name", "")
-            for style in spk.get("styles", []):
-                style_name = style.get("name", "")
-                style_id = style.get("id")
-                if style_id is not None:
-                    parsed[str(style_id)] = f"{spk_name} ({style_name})"
-    return parsed
 
 
 def _fetch_speakers_via_powershell(provider: str, base_url: str) -> Optional[Dict[str, str]]:

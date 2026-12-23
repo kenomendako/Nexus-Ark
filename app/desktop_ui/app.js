@@ -1,3 +1,8 @@
+import {createDeviceSettings} from './device_settings.js';
+import {avatarTouchLimit, recentAvatarTouches} from './recent_avatar_touches.js';
+import {messageTimestamp} from './message_timestamps.js';
+import {canAutoReleasePending, isInlineReplyTarget, pendingStatus, stoppableRequest} from './chat_pending.js';
+import {chatFileKind, chatTotalError, exceedsChatTotal} from './chat_attachments.js';
 import {randomUUID, canGenerateUUID, sha256Hex} from './crypto_compat.js';
 import './user_guide.js';
 import {LiteUpdateSettings} from './lite_update_settings.js';
@@ -33,7 +38,7 @@ import {renderChatMarkdown} from './chat_markdown.js';
 import {ManagementView} from './management.js';
 import {WorldBuilderView} from './world_builder.js';
 import {AvatarMotion} from './avatar_motion.js';
-import {AvatarTouchJournal,avatarRegionId,avatarRegionName,isCheekStroke,sameAvatarTouch} from './avatar_touch_journal.js';
+import {AvatarTouchJournal,isCheekStroke,sameAvatarTouch} from './avatar_touch_journal.js';
 
 if (window.isSecureContext && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register('/desktop/service-worker.js', {scope: '/desktop/'})
@@ -598,18 +603,7 @@ const recovered = document.createElement('div'); recovered.id='recovered-respons
 $('composer').before(recovered);
 const note = document.createElement('p'); note.id = 'g2-status'; note.setAttribute('role','status');
 $('composer').before(note);
-const avatarTouchLimit=8;
-const avatarTouchWindow=30*60*1000;
 const avatarTouchJoinGap=3000;
-function recentAvatarTouches(entries, now=Date.now()) {
-  if(!Array.isArray(entries))return [];
-  return entries.filter(entry=>entry&&(['cheek','hand'].includes(entry.part)
-    ||entry.part==='custom'&&avatarRegionId(entry.region_id)&&avatarRegionName(entry.region_name))
-    &&['poke','hold','stroke'].includes(entry.gesture)
-    &&Number.isInteger(entry.count)&&entry.count>=1&&entry.count<=99
-    &&Number.isInteger(entry.duration_ms)&&entry.duration_ms>=0&&entry.duration_ms<=120000
-    &&Number.isFinite(entry.at)&&entry.at<=now&&now-entry.at<=avatarTouchWindow).slice(-avatarTouchLimit);
-}
 function rememberAvatarTouch(touch) {
   if(!prefix||!selected)return;
   const s=state(), now=Date.now(), previous=s.avatarTouches;
@@ -627,12 +621,6 @@ function rememberAvatarTouch(touch) {
 }
 const CHAT_ATTACHMENT_LIMIT=10;
 const CHAT_FILE_BYTES=20*1024*1024;
-const CHAT_TURN_BYTES=50*1024*1024;
-const chatTotalError='添付は1回の送信につき合計50 MiBまでです。';
-function exceedsChatTotal(s, addedSize) {
-  // 旧下書きで容量が不明なファイルも、送信前のAPI照合で検査する。
-  return s.draftAttachments.reduce((sum, item) => sum + (item.size ?? 0), addedSize) > CHAT_TURN_BYTES;
-}
 function state(room = selected) {
   if (!states.has(room)) {
     const saved=read(`room:${room}`, {draft:'', pending:null, mutationPending:null, regenPending:null});
@@ -829,17 +817,6 @@ composerTools.addEventListener('keydown',event=>{
     event.preventDefault();closeComposerTools();composerToolsToggle.focus();
   }
 });
-function chatFileKind(path) {
-  const extension=path.split('.').at(-1)?.toLowerCase();
-  if(['png','jpg','jpeg','webp','gif','apng','bmp','avif','tiff','tif','heic','heif'].includes(extension))return '画像';
-  if(['mp3','wav','ogg','oga','m4a','aac','flac','opus'].includes(extension))return '音声';
-  if(extension==='webm')return '音声・動画';
-  if(['mp4','mov','mkv','mpeg','mpg','avi','3gp'].includes(extension))return '動画';
-  if(extension==='pdf')return 'PDF';
-  if(['md','markdown'].includes(extension))return 'Markdown';
-  if(['py','js','ts','json','html','htm','css','c','cpp','h','java','rs'].includes(extension))return 'コード';
-  return 'テキスト';
-}
 function canAddChatFiles(s) {
   return prefix && selected && storageOK && !s.busy && !(s.pending && !canAutoReleasePending(s)) && !s.regenPending && !s.uploading && !s.checkingAttachments;
 }
@@ -1081,20 +1058,8 @@ const regeneration=new MessageRegeneration({api:auth,state,selected:()=>selected
   refresh:()=>reconcile(selected,{fresh:true}),
   schedulePoll:(room)=>schedulePoll(room,state(room)),
 });
-function canAutoReleasePending(s=state()) {
-  // 復元不能な応答の保留解除には、所有者の明示確認が必要。
-  if (s.receipt?.state === 'response_unavailable') return false;
-  return Boolean(s.pending && s.receipt?.can_continue && !s.receipt?.response_saved
-    && !['sending','waiting'].includes(s.phase));
-}
-function isInlineReplyTarget(message, s=state()) {
-  if (s.receipt?.state === 'response_unavailable') return false;
-  const id=message?.client_message_id;
-  return Boolean(id && message.role==='user' && (message.edit_token || message.delete_token) && s.pending?.id===id
-    && s.summary?.reply_card?.client_message_id===id && s.receipt?.can_continue && !s.receipt?.response_saved);
-}
 function canReleaseReply(message) {
-  return Boolean(message && (message.edit_token || message.delete_token) && canAutoReleasePending());
+  return Boolean(message && (message.edit_token || message.delete_token) && canAutoReleasePending(state()));
 }
 async function releasePendingForAction(room=selected) {
   const s=state(room), epoch=connectionEpoch;
@@ -1178,36 +1143,16 @@ function drawReplyCard(row,message,s,canContinue) {
   }
   row.querySelector('.message-content').append(panel);
 }
-function pendingStatus(s) {
-  switch (s.phase) {
-    case 'loading': return '状態を確認中';
-    case 'sending': return '送信中';
-    case 'waiting': return '応答を待っています';
-    case 'not_found': return 'サーバー未受領';
-    case 'failed': return '保存失敗';
-    case 'interrupted': return '処理中断';
-    case 'projection_required': return '応答の復旧待ち';
-    case 'postprocessing': return s.receipt?.next_poll_after_ms ? '応答保存済み・状態確認中' : '応答保存済み・後続処理は未確認';
-    case 'response_unavailable': return '応答を復元できません';
-    default: return '結果不明';
-  }
-}
 function updateMessageInfo(row,message,{provisional=false}={}) {
   const info=row.querySelector('.message-info');
   const key=JSON.stringify([message.timestamp,message.model,message.role,provisional]);
   if(info.dataset.key===key)return;
   info.dataset.key=key;info.replaceChildren();
-  const date=typeof message.timestamp==='string'?new Date(message.timestamp):null;
-  if(date && !Number.isNaN(date.getTime())) {
-    const hasOffset=/(?:Z|[+-]\d\d:\d\d)$/i.test(message.timestamp);
-    // 時差なしの旧ログは端末側DSTなどで時計時刻を補正せず、そのまま表示する。
-    const wallClock=!hasOffset && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?$/.test(message.timestamp);
-    const label=wallClock?message.timestamp.slice(0,19).replaceAll('-','/').replace('T',' '):
-      date.toLocaleString('ja-JP',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
-    const time=text('time',label);
+  const formatted=messageTimestamp(message.timestamp,provisional);
+  if(formatted) {
+    const time=text('time',formatted.label);
     time.dateTime=message.timestamp;
-    time.title=provisional?'端末で送信を開始した時刻（正式な保存時刻ではありません）':
-      hasOffset?`表示時刻: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`:'保存ログの時刻（タイムゾーン記録なし）';
+    time.title=formatted.title;
     info.append(time);
     if(provisional)info.append(text('span','端末の仮時刻'));
   } else info.append(text('span','時刻未記録'));
@@ -1734,7 +1679,7 @@ function refresh({automatic = false, reconcileChat = true} = {}) {
       rooms=result;
       if (!rooms.length) notice('認証済み・利用できるルームがありません。');
       if (!rooms.some(room=>room.room_id === selected)) selected=rooms[0]?.room_id || '';
-      if(previousRoom!==selected)avatarMotion.clearTouch();
+      if(previousRoom!==selected){appearance.devices.roomChanged();avatarMotion.clearTouch();}
       const select=$('room-select'); select.replaceChildren();
       for (const room of rooms) { const option=text('option',room.display_name); option.value=room.room_id; select.append(option); }
       select.value=selected; $('room-count').textContent=`${rooms.length}件のルーム`;
@@ -1752,14 +1697,6 @@ function refresh({automatic = false, reconcileChat = true} = {}) {
   })().finally(() => { if (refreshFlight === operation) refreshFlight = null; });
   return operation.promise;
 }
-function stoppableRequest(s) {
-  if (!s.pending?.id || !s.pending.recovery_context || s.regenPending) return null;
-  if (s.phase==='sending' && s.busy) return s.pending.id;
-  if (s.phase==='waiting' && s.receipt?.client_message_id===s.pending.id &&
-      ['accepted','user_saved','running'].includes(s.receipt.state)) return s.pending.id;
-  return null;
-}
-
 async function stopResponse() {
   const room=selected, s=state(room), epoch=connectionEpoch;
   const id=stoppableRequest(s);
@@ -1998,7 +1935,7 @@ function selectRoom(room) {
   if(currentPage==='conversation')scrolls.set(selected,captureScroll());
   records.capture();clearTimeout(state().timer);avatarTouchJournal.leaveRoom(selected);
   avatarMotion.clearTouch();
-  selected=room;$('room-select').value=room;write('selection',selected);voiceIO?.roomChanged();resetChatSearch();
+  selected=room;appearance.devices.roomChanged();$('room-select').value=room;write('selection',selected);voiceIO?.roomChanged();resetChatSearch();
   $('chat-token-usage').textContent='';$('chat-token-usage').hidden=true;
   draw();
   void refreshTokenUsage(room);
@@ -2269,6 +2206,11 @@ function renderAvatarExpressions(s) {
   });
 }
 appearance=new AppearanceView({api:auth,room:()=>selected,epoch:()=>connectionEpoch,read,write,avatarChanged:key=>{if(appearance)renderAvatarExpressions(state());else avatarMotion.sync(key);},storageKey:key=>prefix?prefix+key:null,open:()=>{setPage('settings');appearance.selectCategory('appearance');},openAvatarSettings:()=>setPage('avatar-settings'),name:()=>rooms.find(room=>room.room_id===selected)?.display_name||selected});
+appearance.devices=createDeviceSettings({
+  host:$('devices-detail'), api:auth, read, write, room:()=>prefix && rooms.some(r=>r.room_id===selected) ? selected : '',
+  epoch:()=>connectionEpoch, name:()=>appearance.name(), back:()=>appearance.closeDetail(),
+  changed:()=>heartbeat?.sync(),
+});
 chatMask.bindSettings();
 appearance.memoryContext=new MemoryContextView({
   api:auth,host:$('memory-context-detail'),room:()=>prefix?selected:'',epoch:()=>connectionEpoch,
@@ -2827,7 +2769,7 @@ if (new URLSearchParams(location.search).get('heartbeat')==='1') {
         avatarMotion.exhibitionHand(hand);
       },
       available:()=>{
-        if (currentPage!=='conversation' || !selected || !prefix) return false;
+        if (currentPage!=='conversation' || !selected || !prefix || appearance.devices.busy) return false;
         const s=state();
         return s.checked && !s.group && !s.pending && !s.busy && !s.sendBlock && !s.uploading
           && !s.regenPending && !s.mutationPending && $('voice-recording-bar').hidden;

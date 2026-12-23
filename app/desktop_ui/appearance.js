@@ -53,7 +53,7 @@ export class AppearanceView {
     $('settings-dialog')?.remove();$('portrait')?.remove();document.querySelector('.scene-window')?.remove();
     this.view.innerHTML=`<div class="settings-shell">
       <nav class="settings-categories" aria-label="設定の分類"><button class="active" aria-current="page" id="appearance-category">表示・アバター</button>
-      <button type="button" id="api-keys-category">APIキー</button><button type="button" id="model-settings-category">モデル・プロバイダー</button><button type="button" id="model-extras-category">推論・生成・画像・検索</button><button type="button" id="conversation-voice-category">会話・音声</button><button type="button" id="memory-context-category">記憶・知識</button><button type="button" id="integrations-settings-category">通知・天気・カレンダー</button><button type="button" id="lite-settings-shortcut">スマホで使う（Lite）</button><button type="button" id="system-settings-category">データ・システム</button></nav>
+      <button type="button" id="api-keys-category">APIキー</button><button type="button" id="model-settings-category">モデル・プロバイダー</button><button type="button" id="model-extras-category">推論・生成・画像・検索</button><button type="button" id="conversation-voice-category">会話・音声</button><button type="button" id="memory-context-category">記憶・知識</button><button type="button" id="integrations-settings-category">通知・天気・カレンダー</button><button type="button" id="devices-category">デバイス連携</button><button type="button" id="lite-settings-shortcut">スマホで使う（Lite）</button><button type="button" id="system-settings-category">データ・システム</button></nav>
       <div class="settings-detail" id="appearance-detail"><button id="settings-categories-back" class="text-button">← 設定の分類へ戻る</button>
       <header class="settings-detail-header"><div><p id="appearance-room" class="eyebrow"></p><h2>表示・アバター</h2><p>配色・透明度・画像の表示と背景を調整します。</p></div></header>
       <details class="settings-card appearance-section" id="chat-mask-settings">
@@ -91,8 +91,9 @@ export class AppearanceView {
       <div class="settings-savebar"><span id="appearance-save-status" role="status"></span><div><button id="appearance-cancel" type="button" class="text-button">調整を取り消す</button><button id="appearance-save" type="submit" class="primary-button">保存する</button></div></div></form>
       <p class="setting-description">既存画像を表示します。透過画像は背景と重ね、不透明画像は元画像を保って表示します。</p>
       <p class="setting-description">静止画と表情の登録は「アバター・表情管理」から行えます。 <button id="appearance-open-avatar" type="button" class="secondary-button">アバター・表情管理を開く</button></p></div>
-      <div class="settings-detail" id="memory-context-detail" hidden></div><div class="settings-detail" id="conversation-voice-detail" hidden></div><div class="settings-detail" id="api-keys-detail" hidden></div><div class="settings-detail" id="model-settings-detail" hidden></div><div class="settings-detail" id="model-extras-detail" hidden></div><div class="settings-detail" id="integrations-settings-detail" hidden></div><div class="settings-detail" id="system-settings-detail" hidden></div></div>`;
+      <div class="settings-detail" id="memory-context-detail" hidden></div><div class="settings-detail" id="conversation-voice-detail" hidden></div><div class="settings-detail" id="api-keys-detail" hidden></div><div class="settings-detail" id="model-settings-detail" hidden></div><div class="settings-detail" id="model-extras-detail" hidden></div><div class="settings-detail" id="integrations-settings-detail" hidden></div><div class="settings-detail" id="devices-detail" hidden></div><div class="settings-detail" id="system-settings-detail" hidden></div></div>`;
     this.view.querySelector('#appearance-category').addEventListener('click',()=>this.selectCategory('appearance'));
+    $('devices-category').addEventListener('click',()=>this.selectCategory('devices'));
     $('system-settings-category').addEventListener('click',()=>this.selectCategory('system'));
     $('integrations-settings-category').addEventListener('click',()=>this.selectCategory('integrations'));
     $('memory-context-category').addEventListener('click',()=>this.selectCategory('memory'));
@@ -139,13 +140,15 @@ export class AppearanceView {
     const models=category==='models';
     const modelExtras=category==='model-extras';
     const integrations=category==='integrations';
-    for(const [id,active] of [['appearance-category',category==='appearance'],['model-settings-category',models],['model-extras-category',modelExtras],['conversation-voice-category',category==='voice'],['api-keys-category',category==='keys'],['memory-context-category',category==='memory'],['integrations-settings-category',integrations],['system-settings-category',category==='system']]) {
+    for(const [id,active] of [['appearance-category',category==='appearance'],['model-settings-category',models],['model-extras-category',modelExtras],['conversation-voice-category',category==='voice'],['api-keys-category',category==='keys'],['memory-context-category',category==='memory'],['integrations-settings-category',integrations],['devices-category',category==='devices'],['system-settings-category',category==='system']]) {
       const button=$(id);
       button.classList.toggle('active',active);
       if(active) button.setAttribute('aria-current','page');
       else button.removeAttribute('aria-current');
     }
     $('appearance-detail').hidden=category!=='appearance';
+    $('devices-detail').hidden=category!=='devices';
+    this.devices?.setActive(category==='devices');
     $('system-settings-detail').hidden=category!=='system';
     if(category==='system')this.systemSettings?.open();
     $('memory-context-detail').hidden=category!=='memory';
@@ -164,14 +167,16 @@ export class AppearanceView {
   }
   closeDetail() {
     this.view.classList.remove('settings-detail-open');
+    this.devices?.setActive(false);
     this.memoryContext?.setActive(false);
     this.conversationVoice?.setActive(false);
     this.modelSettings?.setActive(false);
     this.modelExtras?.setActive(false);
     this.integrations?.setActive(false);
   }
-  closePage() {this.modelSettings?.setActive(false);this.modelExtras?.setActive(false);this.integrations?.setActive(false);this.memoryContext?.setActive(false);this.conversationVoice?.setActive(false);}
+  closePage() {this.devices?.setActive(false);this.modelSettings?.setActive(false);this.modelExtras?.setActive(false);this.integrations?.setActive(false);this.memoryContext?.setActive(false);this.conversationVoice?.setActive(false);}
   openPage() {
+    if(!$('devices-detail').hidden) this.devices?.setActive(true);
     this.render();this.load();
     if(!$('system-settings-detail').hidden) this.systemSettings?.open();
     if(!$('memory-context-detail').hidden
@@ -199,7 +204,7 @@ export class AppearanceView {
     return this.states.get(key);
   }
   persist(s) {s.storageFailed=!this.write(`appearance:${s.scope}:${s.room}`,s.draft);if(s.storageFailed)s.message='調整を端末に保持できません。保存を保留します。';}
-  reset() {this.memoryContext?.reset();this.conversationVoice?.reset();this.modelSettings?.reset();this.modelExtras?.reset();this.integrations?.reset();this.background?.reset();this.states.clear();this.snapshot=null;this.loading=null;this.settingsSerial++;this.roomSerial++;this.activeRoom=null;this.clearImages();this.apply();this.imageStatus.textContent='画像は未取得です。';this.locationStatus.textContent='画像は未取得です。';$('location-name').textContent='現在地は未取得';$('location-caption').textContent='現在地は未取得';this.render();}
+  reset() {this.devices?.reset();this.memoryContext?.reset();this.conversationVoice?.reset();this.modelSettings?.reset();this.modelExtras?.reset();this.integrations?.reset();this.background?.reset();this.states.clear();this.snapshot=null;this.loading=null;this.settingsSerial++;this.roomSerial++;this.activeRoom=null;this.clearImages();this.apply();this.imageStatus.textContent='画像は未取得です。';this.locationStatus.textContent='画像は未取得です。';$('location-name').textContent='現在地は未取得';$('location-caption').textContent='現在地は未取得';this.render();}
   roomChanged() {
     this.memoryContext?.roomChanged();
     this.conversationVoice?.roomChanged();

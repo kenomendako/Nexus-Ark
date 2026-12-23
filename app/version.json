@@ -1,6 +1,6 @@
 {
-    "version": "0.6.0.3",
-    "release_date": "2026-12-22",
+    "version": "0.6.0.4",
+    "release_date": "2026-12-23",
     "min_python_version": "3.12.16",
     "github_repo": "kenomendako/Nexus-Ark",
     "lite_cloud_new_setup_release_channel": "limited_beta",

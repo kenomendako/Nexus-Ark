@@ -1,3 +1,4 @@
+import {roundId, checkHand} from './stopwatch_hand.js';
 // 個人のエピソードはファイル選択時だけ読み込む。組み込み問題は架空の動作確認用。
 export const sample = {
   intro:'……ようこそ。今から私が語る話は二つ。だが、嘘はそのうちの一つだけだ。\n言葉の裏まで見抜く自信はあるかい？',
@@ -123,7 +124,6 @@ export function readDeck(text,bytes) {
   return new TopicDeck(topics,goodbyes);
 }
 
-const roundId=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 export const PLAY_MS=4000;
 const LEGACY_MS=2400;
 export const RESULT_MS=2500;
@@ -133,20 +133,6 @@ const GRIP_MS=1000;
 const CHECK_BUDGET_MS=12500;
 const MIN_REACTION_MS=1000;
 const REVEAL_MS=1600; // C152の結果表示から握手案内までの時間と合わせる
-
-// 対応する一度の握り返しだけを端末の振動にする。説明や会話は転送しない。
-function checkHand(data,room,id) {
-  if (data?.version!==1 || data.type!=='avatar.hand_offer' || data.room_id!==room ||
-      data.operation_id!==id || data.region_id!=='hand') return 'undetermined';
-  if (['pending','off','declined'].includes(data.result)) return data.result;
-  if (data.result!=='returned' || !Array.isArray(data.events)) return 'undetermined';
-  const timestamp=value=>typeof value==='string' && /T.*(Z|[+-]\d\d:\d\d)$/.test(value)
-    ? Date.parse(value) : NaN;
-  const span=timestamp(data.resolved_at)-timestamp(data.offered_at);
-  const proof=data.events.filter(e=>e?.type==='avatar.hand_returned' &&
-    e.event_id===id+':returned' && e.occurred_at===data.resolved_at);
-  return span>=0 && span<12000 && proof.length===1 ? 'returned' : 'undetermined';
-}
 
 export class HeartbeatGame {
   constructor({deck, render, send, simulated, onFailure, expo=false, hand=null, replay=false, reveal=false, linger=false, goodbye=false, playMs, finale=null}) {

@@ -1,3 +1,4 @@
+import {setSettingsActive, reloadActiveSettings} from './settings_activation.js';
 export function bindImageModel(select, input) {
   select.onchange = () => { if (select.value) input.value = select.value; };
   input.oninput = () => {
@@ -266,13 +267,11 @@ export class ModelExtrasView {
   }
 
   setActive(active) {
-    if (this.active === active) return;
-    this.active = active;
-    if (active) void this.load();
+    setSettingsActive(this, active);
   }
 
   roomChanged() {
-    if (this.active) void this.load();
+    reloadActiveSettings(this);
   }
 
   reset() {

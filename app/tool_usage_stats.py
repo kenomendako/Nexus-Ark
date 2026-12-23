@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from datetime_utils import parse_iso_datetime
 import constants
 from file_lock_utils import safe_json_read, safe_json_write
 
@@ -29,12 +30,7 @@ def _normalize_status(status: str) -> str:
 
 
 def _parse_datetime(value: object) -> Optional[datetime.datetime]:
-    if not value:
-        return None
-    try:
-        return datetime.datetime.fromisoformat(str(value))
-    except Exception:
-        return None
+    return parse_iso_datetime(value)
 
 
 def get_stats(room_name: str) -> Dict:

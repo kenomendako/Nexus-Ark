@@ -172,7 +172,9 @@ class UpdateSupervisor:
         self.layout = GenerationLayout(self.paths.root)
         self.command_runner = command_runner or subprocess.run
         self.process_factory = process_factory or subprocess.Popen
-        self.environ = dict(environ or os.environ)
+        self.environ = dict(os.environ if environ is None else environ)
+        # uv run --isolated の一時環境も app や uv sync へ継承しない。
+        self.environ.pop("VIRTUAL_ENV", None)
         self.trial_timeout_seconds = float(trial_timeout_seconds)
         self.rollback_timeout_seconds = float(rollback_timeout_seconds)
         self.poll_interval_seconds = float(poll_interval_seconds)
@@ -452,6 +454,22 @@ class UpdateSupervisor:
         data["updated_at"] = int(time.time())
         JournalStore(self.layout.journal_path).write(data)
 
+    @staticmethod
+    def _generation_error(stage: str, exc: Exception) -> SupervisorError:
+        detail = type(exc).__name__
+        if isinstance(exc, OSError):
+            # 例外本文や絶対パスは表示せず、既知の世代名だけに限定する。
+            if getattr(exc, "winerror", None) is not None:
+                detail += f" (WinError {exc.winerror})"
+            if exc.filename:
+                name = Path(os.fsdecode(exc.filename)).name
+                if name in {"app", ".venv", "runtime", "pyproject.toml", "uv.lock",
+                            "app.next", ".venv.next", "runtime.next", "transaction.json"}:
+                    detail += f" [{name}]"
+        if isinstance(exc, PermissionError):
+            detail += "。通常終了後に最新版ZIPのInspectFailedUpdate.batで状態を確認してください。"
+        return SupervisorError(f"更新世代の{stage}に失敗しました: {detail}")
+
     def _resume_prepared(self, journal: dict[str, Any], app_dir: Path) -> Any:
         """電源断がpreparedで止まった場合はswitchから安全に再開する。"""
 
@@ -470,7 +488,10 @@ class UpdateSupervisor:
                 validate_bound_runtime(exact["manifest"], self.paths.root / "runtime.next")
         except Exception as exc:
             raise SupervisorError(f"prepared世代の再検証に失敗しました: {type(exc).__name__}") from exc
-        switched = switch_generations(self.layout, journal)
+        try:
+            switched = switch_generations(self.layout, journal)
+        except OSError as exc:
+            raise self._generation_error("再開時の切替", exc) from exc
         return self._trial_and_commit(switched, app_dir=self.paths.app)
 
     def _assert_retry_stopped(self, *, own_transaction_lock: bool = False) -> None:
@@ -535,6 +556,7 @@ class UpdateSupervisor:
         if os.path.lexists(retry_guard):
             raise SupervisorError("明示再試行が中断しています。記録を保持して個別に診断してください")
         self._assert_retry_path(self.paths.app / "nexus_ark.lock")
+        self._check_host_python()
         self._assert_retry_stopped()
         original = self._load_journal()
         if not original or original.get("phase") != UpdatePhase.ROLLED_BACK.value:
@@ -671,19 +693,21 @@ class UpdateSupervisor:
                 raise SupervisorError("前回の更新transactionが未解決です")
 
         try:
+            stage = "準備"
             prepared = prepare_transaction(
                 self.layout,
                 staging_app,
                 staging_runtime=staging_runtime,
                 python_env_builder=self._build_next_python_env,
             )
+            stage = "切替"
             switched = switch_generations(self.layout, prepared)
         except SupervisorError:
             raise
         except Exception as exc:
             # prepare/switch writes its own journal and switch rolls back on
             # rename faults.  Do not delete staging or next generations here.
-            raise SupervisorError(f"更新世代の準備・切替に失敗しました: {type(exc).__name__}") from exc
+            raise self._generation_error(stage, exc) from exc
         return self._trial_and_commit(switched, app_dir=self.paths.app)
 
     # ------------------------------------------------------------------
@@ -888,9 +912,23 @@ class UpdateSupervisor:
             env=environment,
         )
 
+    def _check_host_python(self) -> None:
+        # venv の python が外部への symlink でも、解決前のパスと prefix を確認する。
+        for name in (".venv", ".venv.next", ".venv.previous"):
+            generation = self.paths.root / name
+            for value in (sys.executable, sys.prefix):
+                path = Path(value).absolute()
+                if path.is_relative_to(generation) or path.resolve().is_relative_to(generation.resolve()):
+                    raise UnsafeGenerationError(
+                        f"更新用Pythonが{name}を使用中のため、切替前に停止しました。"
+                        "最新版ZIPを別に展開し、更新失敗後はRecoverFailedUpdate.bat、"
+                        "通常の起動設定の修復にはPrepareSecureUpdate.batを使用してください。"
+                    )
+
     def run(self) -> int:
         """データ移行と排他し、未完了のコピーを起動しない。"""
         try:
+            self._check_host_python()
             with UpdateLock(self.paths.root / "data-transfer.lock", uuid.uuid4().hex,
                             reclaim_stale=True):
                 if os.path.lexists(self.paths.root / ".data-import-incomplete"):

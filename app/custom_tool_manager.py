@@ -13,6 +13,7 @@ import tempfile
 from typing import List, Callable, Dict, Any, Tuple, Optional
 import traceback
 import httpx
+import custom_tool_metadata as tool_metadata
 from langchain_core.tools import tool, BaseTool
 
 try:
@@ -301,17 +302,8 @@ class CustomToolManager:
         _MCP_TOOLS_CACHE = all_mcp_tools
         return all_mcp_tools
 
-    @staticmethod
-    def metadata_key(source: str, source_name: str, tool_name: str) -> str:
-        """設定保存用の安定キーを生成する。"""
-        return f"{source}:{source_name}:{tool_name}"
-
-    @staticmethod
-    def _shorten(text: str, limit: int = 180) -> str:
-        value = " ".join(str(text or "").split())
-        if len(value) <= limit:
-            return value
-        return value[:limit - 1].rstrip() + "..."
+    metadata_key = staticmethod(tool_metadata.metadata_key)
+    _shorten = staticmethod(tool_metadata._shorten)
 
     def _normalize_tool_metadata(
         self,
@@ -322,33 +314,15 @@ class CustomToolManager:
         description: str = "",
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        meta = dict(metadata or {})
-        summary = meta.get("summary") or self._shorten(description)
-        return {
-            "source": source,
-            "source_name": source_name,
-            "tool_name": tool_name,
-            "display_name": meta.get("display_name") or tool_name,
-            "summary": summary,
-            "use_when": meta.get("use_when", ""),
-            "result_prompt": meta.get("result_prompt") or DEFAULT_CUSTOM_TOOL_RESULT_PROMPT,
-            "visibility": meta.get("visibility", "normal"),
-            "metadata_key": self.metadata_key(source, source_name, tool_name),
-        }
+        return tool_metadata.normalize_tool_metadata(
+            source=source, source_name=source_name, tool_name=tool_name,
+            description=description, metadata=metadata, shorten=self._shorten,
+            make_key=self.metadata_key, default_prompt=DEFAULT_CUSTOM_TOOL_RESULT_PROMPT,
+        )
 
     def _extract_module_metadata(self, module: Any, tool_name: str) -> Dict[str, Any]:
         raw = getattr(module, "NEXUS_TOOL_METADATA", None)
-        if not isinstance(raw, dict):
-            return {}
-
-        if tool_name in raw and isinstance(raw.get(tool_name), dict):
-            return dict(raw[tool_name])
-
-        # 単一ツールファイル向けの省略形: NEXUS_TOOL_METADATA = {"summary": "..."}
-        known_keys = {"display_name", "summary", "use_when", "result_prompt", "visibility"}
-        if any(k in raw for k in known_keys):
-            return dict(raw)
-        return {}
+        return tool_metadata.extract_metadata(raw, tool_name)
 
     def _build_local_tool_metadata(
         self,
@@ -405,12 +379,7 @@ class CustomToolManager:
     @classmethod
     def get_tool_result_prompt(cls, tool: Callable, was_error: bool = False) -> str:
         meta = getattr(tool, "nexus_tool_metadata", None)
-        if not isinstance(meta, dict):
-            return ""
-        prompt = meta.get("result_prompt") or DEFAULT_CUSTOM_TOOL_RESULT_PROMPT
-        if was_error and "失敗" not in prompt and "エラー" not in prompt:
-            prompt += " 失敗やエラーが含まれる場合は、成功したように扱わず正直に説明してください。"
-        return str(prompt).strip()
+        return tool_metadata.result_prompt(meta, was_error, DEFAULT_CUSTOM_TOOL_RESULT_PROMPT)
 
     def _run_sync(self, coro):
         """非同期コルーチンを同期的に実行するヘルパー"""
@@ -694,16 +663,7 @@ class CustomToolManager:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    @staticmethod
-    def get_dependencies(code: str) -> List[str]:
-        """コード内の # dependencies: pkg1, pkg2 形式のコメントを抽出する"""
-        deps = []
-        for line in code.splitlines():
-            line = line.strip()
-            if line.startswith("# dependencies:"):
-                parts = line.replace("# dependencies:", "").split(",")
-                deps.extend([p.strip() for p in parts if p.strip()])
-        return deps
+    get_dependencies = staticmethod(tool_metadata.get_dependencies)
 
     @classmethod
     def ensure_plugin_file_dependencies(cls, file_path: str, filename: str = "") -> bool:

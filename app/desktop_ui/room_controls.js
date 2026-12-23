@@ -1,3 +1,5 @@
+import {validateTemporary, temporaryFields} from './temporary_location_state.js';
+import {sameContext} from './room_context.js';
 import {randomUUID} from './crypto_compat.js';
 const $ = id => document.getElementById(id);
 
@@ -95,7 +97,7 @@ export class RoomControls {
 
   sameRoom(view) {
     const context = this.context();
-    return Boolean(view && context && view.room === context.room && view.epoch === context.epoch);
+    return sameContext(view, context);
   }
 
   current(view) {
@@ -548,25 +550,21 @@ export class RoomControls {
 
   renderTemporary(view) {
     const data = view.temporary;
-    $('temporary-location-name').value = data?.location_name || '';
-    $('temporary-location-scenery').value = data?.scenery_text || '';
+    const fields = temporaryFields(data);
+    $('temporary-location-name').value = fields.name;
+    $('temporary-location-scenery').value = fields.scenery;
     $('temporary-location-status').textContent = data ? (data.active ? '適用中' : '解除済み') : '';
     this.renderPhoto(view,data);
     this.temporaryButtons();
   }
 
-  validateTemporary(view, data) {
-    if (data.room_id !== view.room || typeof data.active !== 'boolean' || !/^[a-f0-9]{64}$/.test(data.revision)) {
-      throw new Error('temporary location mismatch');
-    }
-  }
-
   async loadTemporary(view) {
     if (!this.current(view) || view.kind !== 'location' || view.busy) return;
     const previous = view.temporary;
+    const fields = temporaryFields(previous);
     if ((previous || $('temporary-location-scenery').value || $('temporary-location-name').value)
-        && ($('temporary-location-name').value !== (previous?.location_name || '')
-          || $('temporary-location-scenery').value !== (previous?.scenery_text || ''))
+        && ($('temporary-location-name').value !== fields.name
+          || $('temporary-location-scenery').value !== fields.scenery)
         && !window.confirm('入力中の内容を破棄して、保存済みの状態を表示しますか？')) return;
     view.temporary = null;
     view.busy = true;
@@ -575,7 +573,7 @@ export class RoomControls {
     try {
       const data = await this.api.temporaryLocation(view.room);
       if (!this.current(view)) return;
-      this.validateTemporary(view, data);
+      validateTemporary(view.room, data);
       view.temporary = data;
       this.renderTemporary(view);
     } catch {
@@ -612,7 +610,7 @@ export class RoomControls {
         payload.image_path = view.savedSelectionImagePath;
       }
       const data = await this.api.temporaryLocation(view.room, payload);
-      this.validateTemporary(view, data);
+      validateTemporary(view.room, data);
       if (this.sameRoom(view)) this.locationChanged(data.active
         ? data.location_name || '一時的現在地' : view.data?.current_location);
       if (this.current(view)) {

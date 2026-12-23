@@ -13,6 +13,7 @@ import uuid
 from copy import deepcopy
 
 import constants
+import goal_formatting as formatting
 from filelock import Timeout
 from episodic_memory_manager import EpisodicMemoryManager
 from resolution_memory import is_substantive_reflection, save_resolution_insight
@@ -150,7 +151,7 @@ class GoalManager:
                             if value not in current_values:
                                 current_values.append(value)
                         existing_goal["related_values"] = current_values
-                    goals[goal_type].sort(key=lambda x: x.get("priority", 999))
+                    goals[goal_type].sort(key=formatting.priority_key)
                     goal_id = existing_goal["id"]
                     return goals
 
@@ -166,7 +167,7 @@ class GoalManager:
             if goal_type == "long_term" and related_values:
                 new_goal["related_values"] = related_values
             goals[goal_type].append(new_goal)
-            goals[goal_type].sort(key=lambda x: x.get("priority", 999))
+            goals[goal_type].sort(key=formatting.priority_key)
             return goals
 
         self._update_goals(mutate)
@@ -240,29 +241,18 @@ class GoalManager:
         self._update_goals(mutate)
         return result
 
-    @staticmethod
-    def _parse_goal_time(value):
-        try:
-            return datetime.datetime.strptime(str(value), '%Y-%m-%d %H:%M:%S')
-        except (ValueError, TypeError):
-            return None
+    _parse_goal_time = staticmethod(formatting._parse_goal_time)
 
     @classmethod
     def _last_progress_time(cls, goal):
-        dates = [cls._parse_goal_time(goal.get("created_at"))]
-        for note in goal.get("progress_notes", []):
-            if isinstance(note, str) and note.startswith("[") and "]" in note:
-                stamp, body = note[1:].split("]", 1)
-                if body.strip():
-                    dates.append(cls._parse_goal_time(stamp))
-        return max((d for d in dates if d is not None), default=None)
+        return formatting.last_progress_time(goal, cls._parse_goal_time)
 
     def get_review_candidates(self, limit: int = 3, *, now=None, goal_data=None) -> List[Dict]:
         """状態を変更せず、古さ・件数・保留期日から少数の再検討候補を返す。"""
         now = now or datetime.datetime.now()
         data = goal_data if goal_data is not None else self._load_goals()
         active_short = [g for g in data.get("short_term", []) if g.get("status") == "active"]
-        active_short.sort(key=lambda g: g.get("priority", 999))
+        active_short.sort(key=formatting.priority_key)
         excess = {g.get("id") for g in active_short[10:]}
         candidates = []
         for kind in ("short_term", "long_term"):
@@ -469,10 +459,7 @@ class GoalManager:
     def get_prompt_goal_snapshot(self, max_short: int = 3, max_long: int = 2, *, goal_data=None) -> Dict:
         """目標本文と他の提示欄の重複判定で、同じ選択結果を共有する。"""
         goals = goal_data if goal_data is not None else self._load_goals()
-        return {
-            kind: [g for g in goals.get(kind, []) if g.get("status") == "active"][:limit]
-            for kind, limit in (("short_term", max_short), ("long_term", max_long))
-        }
+        return formatting.prompt_snapshot(goals, max_short, max_long)
 
     def get_goals_for_prompt(self, max_short: int = 3, max_long: int = 2, *, goal_snapshot: Optional[Dict] = None) -> str:
         """
@@ -486,25 +473,7 @@ class GoalManager:
             プロンプト注入用のテキスト
         """
         snapshot = goal_snapshot if goal_snapshot is not None else self.get_prompt_goal_snapshot(max_short, max_long)
-        short_term = snapshot.get("short_term", [])
-        long_term = snapshot.get("long_term", [])
-        
-        if not short_term and not long_term:
-            return ""
-        
-        lines = ["【現在の目標】"]
-        
-        if short_term:
-            lines.append("▼ 短期目標:")
-            for g in short_term:
-                lines.append(f"  - {g['goal']}")
-        
-        if long_term:
-            lines.append("▼ 長期目標:")
-            for g in long_term:
-                lines.append(f"  - {g['goal']}")
-        
-        return "\n".join(lines)
+        return formatting.goals_for_prompt(snapshot)
     
     def get_goals_for_reflection(self, max_short: int = 10, max_long: int = 3, *, goal_snapshot: Optional[Dict] = None) -> str:
         """
@@ -519,34 +488,7 @@ class GoalManager:
             省察用のテキスト（IDと作成日付き）
         """
         snapshot = goal_snapshot if goal_snapshot is not None else self.get_prompt_goal_snapshot(max_short, max_long)
-        short_term = snapshot.get("short_term", [])
-        long_term = snapshot.get("long_term", [])
-        
-        if not short_term and not long_term:
-            return "現在設定されている目標はありません。"
-        
-        lines = ["【現在のアクティブな目標一覧】"]
-        lines.append("※達成した目標や、もう追求しない目標があれば completed_goals / abandoned_goals で指定してください。")
-        lines.append("")
-        
-        if short_term:
-            lines.append("▼ 短期目標:")
-            for g in short_term:
-                goal_id = g.get("id", "")
-                goal_text = g.get("goal", "")
-                created = g.get("created_at", "").split(" ")[0]
-                lines.append(f"  - [{goal_id}] {goal_text} (作成: {created})")
-        
-        if long_term:
-            lines.append("")
-            lines.append("▼ 長期目標:")
-            for g in long_term:
-                goal_id = g.get("id", "")
-                goal_text = g.get("goal", "")
-                created = g.get("created_at", "").split(" ")[0]
-                lines.append(f"  - [{goal_id}] {goal_text} (作成: {created})")
-        
-        return "\n".join(lines)
+        return formatting.goals_for_reflection(snapshot)
     
     def should_run_level2_reflection(self, days_threshold: int = 7) -> bool:
         """週次省察を実行すべきか判定"""
@@ -597,56 +539,7 @@ class GoalManager:
     # Bulk Operations (for AI-driven updates)
     # ==========================================
 
-    @staticmethod
-    def _validate_reflection_updates(updates):
-        """不正な後続項目で部分保存しないよう、書き込み前に全入力を検証する。"""
-        if updates == []:  # 旧睡眠プロンプトの「変更なし」との互換
-            return {}
-        if not isinstance(updates, dict):
-            raise ValueError("goal_updatesはオブジェクトで指定してください。")
-
-        def text_field(item, key, *, required=False):
-            value = item.get(key)
-            if value is None and not required:
-                return
-            if not isinstance(value, str) or (required and not value.strip()):
-                raise ValueError(f"{key}は{'空でない' if required else ''}文字列で指定してください。")
-
-        for section in ("progress_updates", "goal_reviews", "completed_goals", "abandoned_goals", "new_goals"):
-            items = updates.get(section, [])
-            if not isinstance(items, list):
-                raise ValueError(f"{section}は配列で指定してください。")
-            for item in items:
-                if section == "completed_goals" and isinstance(item, str) and item.strip():
-                    continue  # 旧形式の達成ID配列
-                if not isinstance(item, dict):
-                    raise ValueError(f"{section}の各項目はオブジェクトで指定してください。")
-                text_field(item, "goal" if section == "new_goals" else "goal_id", required=True)
-                if section == "progress_updates":
-                    text_field(item, "note", required=True)
-                elif section == "goal_reviews":
-                    text_field(item, "decision", required=True)
-                    if item["decision"] not in {"continue", "pause", "resume"}:
-                        raise ValueError("decisionはcontinue/pause/resumeで指定してください。")
-                    text_field(item, "reason", required=True)
-                    interval = item.get("review_interval_days", 30)
-                    if type(interval) is not int or not 1 <= interval <= 365:
-                        raise ValueError("再確認間隔は1〜365日で指定してください。")
-                elif section == "completed_goals":
-                    text_field(item, "reflection")
-                elif section == "abandoned_goals":
-                    text_field(item, "reason")
-                else:
-                    if item.get("type", "short_term") not in ("short_term", "long_term"):
-                        raise ValueError("typeはshort_term/long_termで指定してください。")
-                    priority = item.get("priority", 1)
-                    if type(priority) is not int or priority < 1:
-                        raise ValueError("priorityは1以上の整数で指定してください。")
-                    values = item.get("related_values")
-                    if values is not None and (not isinstance(values, list) or
-                                               any(not isinstance(v, str) for v in values)):
-                        raise ValueError("related_valuesは文字列の配列で指定してください。")
-        return updates
+    _validate_reflection_updates = staticmethod(formatting._validate_reflection_updates)
 
     def apply_reflection_updates(self, updates: Dict[str, Any], *, expected_goals=None):
         """本人が明示した更新を適用。睡眠前snapshotと異なる目標は再読まで保持する。"""

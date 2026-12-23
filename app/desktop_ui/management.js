@@ -1,3 +1,4 @@
+import {sameContext, belongsToRoom, activePayloadBelongsToRoom} from './room_context.js';
 import {DesktopChess} from './desktop_chess.js';
 import {AtelierView} from './atelier_view.js';
 import {DelegationCatalogView} from './delegation_catalog.js';
@@ -26,20 +27,6 @@ function element(tag, value = '', className = '') {
   if (className) item.className = className;
   if (value !== null && value !== undefined) item.textContent = String(value);
   return item;
-}
-
-function sameContext(left, right) {
-  return Boolean(left && right && left.room === right.room && left.epoch === right.epoch);
-}
-
-function belongsToRoom(value, room) {
-  return Boolean(value && typeof value === 'object' && value.room_id === room);
-}
-
-function activePayloadBelongsToRoom(value, room) {
-  return belongsToRoom(value, room) && Array.isArray(value.requests) && value.requests.every(
-    request => request && typeof request === 'object' && request.room_id === room,
-  );
 }
 
 function displayTime(value) {

@@ -1,15 +1,7 @@
 // Liteの既存契約と独自UIの所有者向けAPIを使う。
-export class ApiError extends Error {
-  constructor(status, detail, retryAfter = null) {
-    super(`HTTP ${status}`);
-    this.status = status;
-    this.code = detail?.code;
-    this.apiMessage = typeof detail?.message==='string' ? detail.message : typeof detail==='string' ? detail : null;
-    this.retryAfterMs = status === 429
-      ? (retryAfter && /^\d+$/.test(retryAfter) ? Math.max(1, Number(retryAfter)) * 1000 : 60000)
-      : 0;
-  }
-}
+import {ApiError, roomPath, requestHeaders} from './adapter_http.js';
+
+export {ApiError};
 
 export class DesktopApi {
   constructor(token) { this.token = token; }
@@ -19,8 +11,7 @@ export class DesktopApi {
     const signal = externalSignal && timeoutSignal && typeof AbortSignal.any === 'function'
       ? AbortSignal.any([externalSignal, timeoutSignal])
       : externalSignal || timeoutSignal;
-    const headers = {Authorization: `Bearer ${this.token}`};
-    if (!(request.body instanceof FormData)) headers['Content-Type'] = 'application/json';
+    const headers = requestHeaders(this.token, request.body);
     const response = await fetch(path, {
       ...request, headers,
       cache: 'no-store', ...(signal ? {signal} : {}),
@@ -83,7 +74,7 @@ export class DesktopApi {
     }
     return response.json();
   }
-  roomPath(room, suffix) { return `/api/v1/rooms/${encodeURIComponent(room)}/${suffix}`; }
+  roomPath(room, suffix) { return roomPath(room, suffix); }
   items(room, target) {
     return this.get(this.roomPath(room, 'items?' + new URLSearchParams({target})));
   }

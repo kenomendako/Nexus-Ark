@@ -1,5 +1,6 @@
 # gemini_api.py (Dual-State Architecture Implementation)
 
+from gemini_routing import is_vertex_connection
 import chat_latency
 import tiktoken
 import traceback
@@ -27,6 +28,15 @@ from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 import config_manager
 import gemini_retry_policy
 from gemini_retry_policy import classify_quota_limit as _classify_gemini_429_limit
+from gemini_payload_utils import (
+    _is_gemini_3_family_model,
+    _is_gemini_503_error,
+    _outer_retry_policy,
+    _extract_recent_capability_category_impl,
+    _tool_names_since_last_human_impl,
+    _convert_lc_to_gg_for_count_impl,
+    _compose_working_memory_token_section,
+)
 import constants
 import room_manager
 import utils
@@ -168,18 +178,7 @@ def _get_gemini_connection_module():
 def _is_vertex_connection(connection=None) -> bool:
     """接続辞書の backend だけを見て Vertex 経路を判定する。"""
 
-    if not connection:
-        return False
-    module = _get_gemini_connection_module()
-    if module is not None:
-        try:
-            return bool(module.is_vertex(connection=connection))
-        except (AttributeError, TypeError, ValueError):
-            pass
-    return (
-        isinstance(connection, dict)
-        and str(connection.get("backend", "")).strip().lower() == "vertex"
-    )
+    return is_vertex_connection(connection, _get_gemini_connection_module)
 
 
 def _get_connection(*, room_name=None, force_global=False):
@@ -205,9 +204,6 @@ def _create_google_client(connection=None, api_key=None, http_options=None):
         return genai.Client(vertexai=False, api_key=api_key)
     return genai.Client(vertexai=False, api_key=api_key, http_options=http_options)
 
-def _is_gemini_3_family_model(model_name: str) -> bool:
-    return re.search(r"gemini[-_\s]?3(?:[.\-_]?\d+)?", (model_name or "").lower()) is not None
-
 def _is_gemini_3_flash_family(model_name: str) -> bool:
     model_name_lower = (model_name or "").lower()
     return _is_gemini_3_family_model(model_name_lower) and "flash" in model_name_lower
@@ -224,24 +220,8 @@ def _cap_sequence_for_all_history(items: list) -> list:
     return items
 
 
-def _is_gemini_503_error(err_str: str, *, is_429: bool = False) -> bool:
-    """429として確定したエラーを503再試行ルートへ誤分類しないための判定。"""
-    if is_429:
-        return False
-    text = (err_str or "").upper()
-    return "503" in text or "UNAVAILABLE" in text or "OVERLOADED" in text
-
-
 def _gemini_503_outer_retry_policy(*, autonomous_action_mode: bool) -> tuple[int, bool]:
-    """
-    invoke_nexus_agent_stream 外側の503リトライ方針。
-
-    agent_node 内でも同一キー短期リトライを行うため、UIから止めにくい自律行動では
-    外側の再実行を最小限にし、503でキー総当たりしない。
-    """
-    if autonomous_action_mode:
-        return 1, False
-    return gemini_retry_policy.UNAVAILABLE_RETRIES, True
+    return _outer_retry_policy(autonomous_action_mode, gemini_retry_policy)
 
 
 VOICE_SENSITIVE_CAPABILITY_CATEGORIES = {
@@ -285,35 +265,11 @@ VOICE_SENSITIVE_TOOL_NAMES = {
 
 
 def _extract_recent_capability_category(messages: List[Any]) -> str:
-    """現在のユーザーターン内で最後に要求された能力カテゴリを抽出する。"""
-    for msg in reversed(messages or []):
-        if isinstance(msg, HumanMessage):
-            break
-        if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "request_capability":
-            content = msg.content if isinstance(msg.content, str) else str(msg.content)
-            match = re.search(r"\{.*?\}", content, re.DOTALL)
-            if not match:
-                return ""
-            try:
-                payload = json.loads(match.group(0))
-            except Exception:
-                return ""
-            return str(payload.get("category", "")).strip().lower()
-    return ""
+    return _extract_recent_capability_category_impl(messages, HumanMessage, ToolMessage)
 
 
 def _tool_names_since_last_human(messages: List[Any]) -> List[str]:
-    names: List[str] = []
-    for msg in reversed(messages or []):
-        if isinstance(msg, HumanMessage):
-            break
-        if isinstance(msg, ToolMessage):
-            names.append(getattr(msg, "name", ""))
-        elif isinstance(msg, AIMessage):
-            for call in getattr(msg, "tool_calls", []) or []:
-                if isinstance(call, dict):
-                    names.append(str(call.get("name", "")))
-    return list(reversed([name for name in names if name]))
+    return _tool_names_since_last_human_impl(messages, HumanMessage, ToolMessage, AIMessage)
 
 
 def _can_use_lightweight_429_fallback(latest_state_values: Dict[str, Any], *, autonomous_action_mode: bool) -> bool:
@@ -402,35 +358,8 @@ def get_model_token_limits(
         return None
 
 def _convert_lc_to_gg_for_count(messages: List[Union[SystemMessage, HumanMessage, AIMessage]]) -> List[Dict]:
-    contents = []
-    for msg in messages:
-        role = "model" if isinstance(msg, AIMessage) else "user"
-        sdk_parts = []
-        if isinstance(msg.content, str):
-            sdk_parts.append({"text": msg.content})
-        elif isinstance(msg.content, list):
-            for part_data in msg.content:
-                if not isinstance(part_data, dict): continue
-                part_type = part_data.get("type")
-                if part_type == "text": sdk_parts.append({"text": part_data.get("text", "")})
-                elif part_type == "image_url":
-                    url_data = part_data.get("image_url", {}).get("url", "")
-                    if url_data.startswith("data:"):
-                        try:
-                            header, encoded = url_data.split(",", 1); mime_type = header.split(":")[1].split(";")[0]
-                            sdk_parts.append({"inline_data": {"mime_type": mime_type, "data": encoded}})
-                        except: pass
-                elif part_type == "media_url":
-                    url_data = part_data.get("media_url", "")
-                    if url_data.startswith("data:"):
-                        try:
-                            header, encoded = url_data.split(",", 1)
-                            mime_type = header.split(":")[1].split(";")[0]
-                            sdk_parts.append({"inline_data": {"mime_type": mime_type, "data": encoded}})
-                        except: pass
-                elif part_type == "media": sdk_parts.append({"inline_data": {"mime_type": part_data.get("mime_type", "application/octet-stream"),"data": part_data.get("data", "")}})
-        if sdk_parts: contents.append({"role": role, "parts": sdk_parts})
-    return contents
+    return _convert_lc_to_gg_for_count_impl(messages, AIMessage)
+
 
 def count_tokens_from_lc_messages(messages: List, model_name: str, api_key: str) -> int:
     """
@@ -468,25 +397,6 @@ def count_tokens_from_lc_messages(messages: List, model_name: str, api_key: str)
         print(f"ローカル・トークン計算エラー: {e}")
         # 最悪の場合、文字数/2 程度で返す
         return sum(len(str(m.content)) for m in messages) // 2
-
-
-def _compose_working_memory_token_section(
-    active_slot: str,
-    content: str,
-    available_slots: List[str],
-) -> str:
-    """Gemini見積もり用WM節。terminal本文を含めず、他slot概要は保持する。"""
-    body = str(content or "").strip()
-    slots = [str(slot).strip() for slot in (available_slots or []) if str(slot).strip()]
-    section = ""
-    if body:
-        section = (
-            f"\n### 現在のプラン・ワーキングメモリ "
-            f"(アクティブスロット: {active_slot})\n{body}\n"
-        )
-    if slots:
-        section += f"\n※ 他の利用可能なスロット: {', '.join(slots)}\n"
-    return section
 
 
 # --- 日付ベースフィルタリング関数 ---

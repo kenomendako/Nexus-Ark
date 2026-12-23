@@ -14,7 +14,8 @@ the existing legacy migration remains the only path for them.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$TargetRoot,
-    [Parameter(Mandatory = $true)][string]$TemplatePath
+    [Parameter(Mandatory = $true)][string]$TemplatePath,
+    [switch]$AllowRolledBackNext
 )
 
 Set-StrictMode -Version 2.0
@@ -33,15 +34,17 @@ $KnownOldStartSha256 = @(
     '837c25b9c4b4c5fb30d7f2f6d6081ed8daa4f0bfcbe2aeb31cddca9ddeb24b39', # 3.12.15 LF
     'e3070fbc412577aff121d8a8aff33bb0bd15c790fce205580926569299de7c37', # 3.12.15 CRLF
     '3bafb0efb475fdd9bd9e686739a461018c1612dc092a356b9bf8a9ed2538684a', # 3.12.16 LF before import guard
-    '184427c65309ebc1f45b2d2a2c5f71ee2ec1e70cb40c458a35449c1b06705241' # 3.12.16 CRLF before import guard
+    '184427c65309ebc1f45b2d2a2c5f71ee2ec1e70cb40c458a35449c1b06705241', # 3.12.16 CRLF before import guard
+    'd01dc08b7184ad2ea2eb9679e2ff1d0a47e9446fa5f80f9907e9f36766c5410a', # 3.12.16 LF with import guard
+    '94efac6d885ca3e7745cc6772621fd9712763cdcff6807cb38198383c7ec03f3' # 3.12.16 CRLF with import guard
 )
 
 # These are the current canonical launchers, including the data-import guard.
 # Keep this list fixed: TemplatePath is an input location, not an authorization
 # boundary.
 $KnownNewStartSha256 = @(
-    'd01dc08b7184ad2ea2eb9679e2ff1d0a47e9446fa5f80f9907e9f36766c5410a', # 3.12.16 LF with import guard
-    '94efac6d885ca3e7745cc6772621fd9712763cdcff6807cb38198383c7ec03f3' # 3.12.16 CRLF with import guard
+    '2ce2e7dd62a69f9db2ae2d948ad2400171eed96fe78b76eae9e4e2b139f988b5', # isolated LF
+    'b993bdc5da3e580dffd552805b9d72e16eea29f3a6dc90ce8d5a88c69abea686' # isolated CRLF
 )
 
 function Get-NormalizedPath {
@@ -167,7 +170,7 @@ function Assert-CanonicalTemplate {
     if ($text -match '(?i)robocopy' -or $text -match '(?i)uv\s+sync') {
         throw '新しいStart.batに旧式更新または直接依存同期が含まれています。'
     }
-    if ($text -notmatch '(?i)--no-project\s+--managed-python\s+--python\s+cpython@3\.12\.16') {
+    if ($text -notmatch '(?i)--isolated\s+--no-project\s+--managed-python\s+--python\s+cpython@3\.12\.16') {
         throw '新しいStart.batがmanaged CPython 3.12.16を固定していません。'
     }
     if ($text -notmatch '(?i)update_host\.supervisor') {
@@ -180,6 +183,16 @@ function Assert-NoUpdateBlockers {
     param([Parameter(Mandatory = $true)][string]$Root, [switch]$OwnRefreshLock)
 
     Assert-NexusLauncherMaintenance -Root $Root -KnownStartHashes @($KnownOldStartSha256 + $KnownNewStartSha256) -OwnLease:$OwnRefreshLock
+    # Recovery alone may retain next trees. Reuse the host validator in
+    # its own scope so its functions and script parameters cannot shadow ours.
+    if ($AllowRolledBackNext) {
+        & {
+            param($Installation)
+            . (Join-Path $PSScriptRoot 'RepairSecureUpdateHost.ps1')
+            $journal = Get-RolledBackUpdateJournal -Root $Installation
+            Assert-RolledBackNextTree -Root $Installation -Journal $journal
+        } $Root
+    }
     # Any of these paths means another update or a prior partial launcher
     # operation may still own the tree.  Do not infer that it is stale.
     foreach ($relative in @(
@@ -194,6 +207,7 @@ function Assert-NoUpdateBlockers {
         $candidate = Join-Path $Root $relative
         if (Test-Path -LiteralPath $candidate) {
             Assert-NoReparseAncestors -Path $candidate -Label $relative
+            if ($AllowRolledBackNext -and $relative -in @('app.next', '.venv.next')) { continue }
             throw ('更新またはStart.batのlockが残っているため停止します: {0}' -f $relative)
         }
     }
@@ -337,7 +351,7 @@ function Invoke-Refresh {
         Assert-NoUpdateBlockers -Root $rootPath
         Assert-AppLockClear -Root $rootPath
         Assert-TargetProcessesStopped -Root $rootPath
-        Write-Host '[Nexus Ark] protected Start.batは既にmanaged CPython 3.12.16です。'
+        Write-Host '[Nexus Ark] protected Start.batは既に分離されたmanaged CPython 3.12.16です。'
         return
     }
     if ($KnownOldStartSha256 -notcontains $currentSha) {

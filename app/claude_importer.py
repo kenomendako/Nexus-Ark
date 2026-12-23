@@ -5,8 +5,7 @@ import os
 import traceback
 from typing import Optional, Any, List, Tuple
 
-import zipfile
-import tempfile
+from conversation_archive import resolve_export_path
 import room_manager
 
 def resolve_conversations_file_path(file_path: str) -> str:
@@ -14,40 +13,7 @@ def resolve_conversations_file_path(file_path: str) -> str:
     ファイルパスを受け取り、ZIPであれば解凍して conversations.json のパスを返す。
     ZIPでない場合はそのまま返す。
     """
-    if not file_path.lower().endswith('.zip'):
-        return file_path
-
-    try:
-        # 解凍先の一時ディレクトリを作成
-        temp_dir = tempfile.mkdtemp()
-        print(f"[Claude Importer] Extracting ZIP file to: {temp_dir}")
-        
-        with zipfile.ZipFile(file_path, 'r') as zip_ref:
-            zip_ref.extractall(temp_dir)
-            
-        # conversations.json を探す
-        json_path = os.path.join(temp_dir, 'conversations.json')
-        if os.path.exists(json_path):
-            print(f"[Claude Importer] Found conversations.json at: {json_path}")
-            return json_path
-            
-        # 見つからない場合、ルートにある .json ファイルを探索してみる
-        for root, dirs, files in os.walk(temp_dir):
-            for file in files:
-                if file.endswith('.json'):
-                     potential_path = os.path.join(root, file)
-                     print(f"[Claude Importer] conversations.json not found, using alternative JSON: {potential_path}")
-                     return potential_path
-        
-        print(f"[Claude Importer] WARNING: No JSON file found in ZIP.")
-        return file_path # 失敗したので元のパスを返す
-        
-    except zipfile.BadZipFile:
-        print(f"[Claude Importer] Error: File is not a valid ZIP file.")
-        return file_path
-    except Exception as e:
-        print(f"[Claude Importer] Error extracting ZIP: {e}")
-        return file_path
+    return resolve_export_path(file_path, "[Claude Importer]")
 
 
 def get_claude_thread_list(file_path: str) -> List[Tuple[str, str]]:

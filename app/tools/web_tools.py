@@ -13,6 +13,16 @@ import time
 import config_manager
 import constants
 
+from tools._web_helpers import (
+    _extract_html_text,
+    _format_ddg_results,
+    _format_google_results,
+    _format_tavily_results,
+    _format_url_results,
+    _is_pdf_url,
+    _truncate_page_text,
+)
+
 # Tavilyのインポート（インストールされていない場合のフォールバック対応）
 try:
     from langchain_tavily import TavilySearch, TavilyExtract
@@ -115,47 +125,7 @@ def _search_with_tavily(query: str) -> str:
         )
         results = tavily.invoke(query)
         
-        if not results:
-            return "[情報: Tavily検索で結果が見つかりませんでした]"
-        
-        # 結果を整形
-        formatted_parts = []
-        citations = []
-        
-        # Tavilyの回答がある場合は最初に表示
-        if isinstance(results, dict):
-            if results.get("answer"):
-                formatted_parts.append(f"**AI要約:**\n{results['answer']}\n")
-            
-            for result in results.get("results", []):
-                title = result.get("title", "No Title")
-                url = result.get("url", "#")
-                content = result.get("content", "")
-                
-                # コンテンツを適度な長さに切り詰め
-                if len(content) > 500:
-                    content = content[:500] + "..."
-                
-                formatted_parts.append(f"### {title}\n{content}")
-                citations.append(f"- [{title}]({url})")
-        elif isinstance(results, list):
-            # リスト形式の場合
-            for result in results:
-                title = result.get("title", "No Title")
-                url = result.get("url", "#")
-                content = result.get("content", "")
-                
-                if len(content) > 500:
-                    content = content[:500] + "..."
-                
-                formatted_parts.append(f"### {title}\n{content}")
-                citations.append(f"- [{title}]({url})")
-        
-        final_response = "\n\n".join(formatted_parts)
-        if citations:
-            final_response += "\n\n**引用元 (Tavily):**\n" + "\n".join(citations)
-        
-        return final_response
+        return _format_tavily_results(results)
         
     except Exception as e:
         print(f"  - Tavily検索でエラー: {e}")
@@ -250,22 +220,7 @@ def _search_with_ddg(query: str) -> str:
         if status == "timeout":
             return "[エラー: DuckDuckGo検索が時間内に完了しませんでした]"
         return "[エラー: DuckDuckGo検索を実行できませんでした]"
-    if not results:
-        return "[情報: DuckDuckGo検索で結果が見つかりませんでした]"
-
-    formatted_results = []
-    citations = []
-    for res in results:
-        title = res.get("title", "No Title")
-        href = res.get("href", "#")
-        body = res.get("body", "")
-        formatted_results.append(f"### {title}\n{body}")
-        citations.append(f"- [{title}]({href})")
-
-    final_response = "\n\n".join(formatted_results)
-    if citations:
-        final_response += "\n\n**引用元 (DuckDuckGo):**\n" + "\n".join(citations)
-    return final_response
+    return _format_ddg_results(results)
 
 
 def _search_with_google(query: str) -> str:
@@ -328,25 +283,7 @@ def _search_with_google(query: str) -> str:
                 config=generation_config_with_tool
             )
 
-            grounding_attributions = []
-            text_parts = []
-            if response and response.candidates and response.candidates[0].content.parts:
-                for part in response.candidates[0].content.parts:
-                    if part.text:
-                        text_parts.append(part.text)
-            if response and response.candidates and hasattr(response.candidates[0], 'grounding_attributions'):
-                for attribution in response.candidates[0].grounding_attributions:
-                    if attribution.web:
-                        title = attribution.web.title or "無題のページ"
-                        grounding_attributions.append(f"- [{title}]({attribution.web.uri})")
-
-            if not text_parts and not grounding_attributions:
-                return "[情報：Web検索で結果が見つかりませんでした]"
-
-            final_response = "".join(text_parts)
-            if grounding_attributions:
-                final_response += "\n\n**引用元:**\n" + "\n".join(grounding_attributions)
-            return final_response.strip()
+            return _format_google_results(response)
 
         except Exception as e:
             if vertex_mode:
@@ -497,7 +434,7 @@ def read_url_tool(urls: list[str], room_name: str) -> str:
     for url in urls_to_fetch:
         try:
             # 1. PDF判定（拡張子またはURLパターン）
-            is_pdf = url.lower().split('?')[0].endswith('.pdf')
+            is_pdf = _is_pdf_url(url)
             
             if is_pdf:
                 if not PYPDF_AVAILABLE:
@@ -542,8 +479,7 @@ def read_url_tool(urls: list[str], room_name: str) -> str:
                         item = results[0] if isinstance(results, list) else results.get("results", [{}])[0]
                         content = item.get("raw_content", item.get("content", ""))
                         if content:
-                            if len(content) > 3000:
-                                content = content[:3000] + "\n...(省略)..."
+                            content = _truncate_page_text(content)
                             formatted_parts.append(f"## {url}\n\n{content}")
                             continue
                 except Exception as e:
@@ -555,11 +491,7 @@ def read_url_tool(urls: list[str], room_name: str) -> str:
             })
             response.raise_for_status()
 
-            soup = BeautifulSoup(response.text, 'html.parser')
-            for script in soup(["script", "style"]):
-                script.decompose()
-
-            text = soup.get_text(separator='\n', strip=True)
+            text = _extract_html_text(response.text, BeautifulSoup)
 
             # 4. JS主体ページ対策：抽出が薄ければ Playwright で描画後の本文を取得する
             if len(text.strip()) < PLAYWRIGHT_FALLBACK_MIN_CHARS:
@@ -568,18 +500,11 @@ def read_url_tool(urls: list[str], room_name: str) -> str:
                     print(f"  - [Playwright] 動的ページを描画して取得しました: {url}")
                     text = rendered
 
-            if len(text) > 3000:
-                text = text[:3000] + "\n...(省略)..."
+            text = _truncate_page_text(text)
 
             formatted_parts.append(f"## {url}\n\n{text}")
             
         except Exception as e:
             formatted_parts.append(f"## {url}\n\n[取得失敗: {e}]")
 
-    if not formatted_parts:
-        return "[情報: コンテンツを取得できませんでした]"
-    
-    final_response = "\n\n---\n\n".join(formatted_parts)
-    num_ok = sum(1 for p in formatted_parts if "[取得失敗" not in p)
-    
-    return f"**取得完了 ({num_ok}/{len(formatted_parts)}件)**\n\n{final_response}\n\n**読み取った情報を元に、ペルソナとして適切な回答を行ってください。**"
+    return _format_url_results(formatted_parts)

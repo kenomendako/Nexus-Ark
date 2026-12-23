@@ -28,10 +28,10 @@ import time
 import uuid
 from typing import Any, Dict, Literal, Optional
 
+from api.lite_location_limits import MAX_SCENERY_TEXT_LENGTH, MAX_SOURCE_DESCRIPTION_LENGTH
+
 
 MAX_REQUEST_ID_LENGTH = 200
-MAX_SCENERY_TEXT_LENGTH = 4_000
-MAX_SOURCE_DESCRIPTION_LENGTH = 500
 
 
 _CURRENT_LITE_REQUEST: contextvars.ContextVar[Optional["LiteRequestScope"]] = contextvars.ContextVar(

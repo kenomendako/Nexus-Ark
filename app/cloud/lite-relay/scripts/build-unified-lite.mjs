@@ -21,6 +21,12 @@ const UI_ASSET_NAMES = [
   "index.html",
   "static/app.js",
   "static/chat-image-details.js",
+  "static/lite-item-preview.js",
+  "static/lite-redactions.js",
+  "static/lite-connection-messages.js",
+  "static/lite-notifications.js",
+  "static/lite-datetime.js",
+  "static/lite-attachments.js",
   "static/styles.css",
   "static/pairing-handoff.js",
   "static/lite-continuity-state.js",
@@ -77,6 +83,12 @@ await writeFile(
 );
 await copyFile(path.join(sourceRoot, "static/styles.css"), path.join(staticRoot, "styles.css"));
 await copyFile(path.join(sourceRoot, "static/chat-image-details.js"), path.join(staticRoot, "chat-image-details.js"));
+await copyFile(path.join(sourceRoot, "static/lite-item-preview.js"), path.join(staticRoot, "lite-item-preview.js"));
+await copyFile(path.join(sourceRoot, "static/lite-redactions.js"), path.join(staticRoot, "lite-redactions.js"));
+await copyFile(path.join(sourceRoot, "static/lite-connection-messages.js"), path.join(staticRoot, "lite-connection-messages.js"));
+await copyFile(path.join(sourceRoot, "static/lite-notifications.js"), path.join(staticRoot, "lite-notifications.js"));
+await copyFile(path.join(sourceRoot, "static/lite-datetime.js"), path.join(staticRoot, "lite-datetime.js"));
+await copyFile(path.join(sourceRoot, "static/lite-attachments.js"), path.join(staticRoot, "lite-attachments.js"));
 await copyFile(path.join(sourceRoot, "static/pairing-handoff.js"), path.join(staticRoot, "pairing-handoff.js"));
 await copyFile(path.join(sourceRoot, "static/lite-continuity-state.js"), path.join(staticRoot, "lite-continuity-state.js"));
 await copyFile(path.join(sourceRoot, "static/travel-adapter.js"), path.join(staticRoot, "travel-adapter.js"));

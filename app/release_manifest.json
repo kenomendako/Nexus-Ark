@@ -1,7 +1,7 @@
 {
   "components": {
     "app": {
-      "version": "0.6.0.3"
+      "version": "0.6.0.4"
     },
     "python_env": {
       "declared_min_python_version": "3.12.16",
@@ -37,8 +37,8 @@
     {
       "kind": "owned",
       "path": "RELEASE_NOTES.md",
-      "sha256": "622138eabfd1f077aa1ee87569d7d096cdb352c1888b68a30e923cea2be1151a",
-      "size": 51510
+      "sha256": "5be630265064db2b31702c990c0230bca9ce20177092ae141293c6aa2ba740be",
+      "size": 53909
     },
     {
       "kind": "owned",
@@ -66,6 +66,18 @@
     },
     {
       "kind": "owned",
+      "path": "agent/anthropic_history.py",
+      "sha256": "42c06cc094d3a3004ecb301020ffc565cb4759ce4b5a4c413d55c56a8f67c904",
+      "size": 3432
+    },
+    {
+      "kind": "owned",
+      "path": "agent/context_formatting.py",
+      "sha256": "7a0ff3358024229870c5a430d4105523f3e942818127190997d82fbb5b741f94",
+      "size": 5114
+    },
+    {
+      "kind": "owned",
       "path": "agent/decision_client.py",
       "sha256": "a0d924e5eac220b40d3ac886055674603e042f68b63ffd54a7ee78ce9f4a0bfa",
       "size": 5007
@@ -85,8 +97,14 @@
     {
       "kind": "owned",
       "path": "agent/graph.py",
-      "sha256": "d113466fcdf249c7c7f95347868aec846e3a864a8d3dc505c441d7201fa25dce",
-      "size": 302258
+      "sha256": "343e3e4696d69e69df5380435bdba86a7ee3bc624547d81ce30f77220ef77fdf",
+      "size": 292748
+    },
+    {
+      "kind": "owned",
+      "path": "agent/graph_decisions.py",
+      "sha256": "84890ce2841e802f971801904b6690bd4c8a9aa20790f8d6f85710469f83fdea",
+      "size": 4504
     },
     {
       "kind": "owned",
@@ -168,9 +186,15 @@
     },
     {
       "kind": "owned",
+      "path": "agent_delegation/formatting.py",
+      "sha256": "90bd0ad9a5c7da525a4afdc250833f840f1cf414ca62f94714657f4258849170",
+      "size": 5409
+    },
+    {
+      "kind": "owned",
       "path": "agent_delegation/manager.py",
-      "sha256": "ff92c9944835663b988fd394c00cdc88f5feeb610c961d00bf80ece8f8ea730a",
-      "size": 106001
+      "sha256": "2ab050b2c976312f946479a5c1e3f239a2ca718249c193bfa4ba7b6f6a2997eb",
+      "size": 101215
     },
     {
       "kind": "owned",
@@ -271,8 +295,8 @@
     {
       "kind": "owned",
       "path": "agent_skills/atelier-api-buttons.md",
-      "sha256": "551c1ee96cac474b95dc0cc6c467b15c746d9dde5efdf2a3c66a994bcd27a238",
-      "size": 18543
+      "sha256": "602f37bb55adde9cb814232db915a9c158f9191f40364b6b1c2c1b5ef800e369",
+      "size": 2924
     },
     {
       "kind": "owned",
@@ -313,8 +337,14 @@
     {
       "kind": "owned",
       "path": "alarm_manager.py",
-      "sha256": "9565f4046451d415d621a4e7700871551de6bd1b24320a1a25f396563c7b0877",
-      "size": 133514
+      "sha256": "efeec21273136da3154347852039f6b91f2daba4a399f874d75fc4df1c7a4491",
+      "size": 129720
+    },
+    {
+      "kind": "owned",
+      "path": "alarm_schedule_utils.py",
+      "sha256": "ef79588932150d21a423fae4f70cac7e9becc0be9440b635915752748c088bc6",
+      "size": 4214
     },
     {
       "kind": "owned",
@@ -441,6 +471,18 @@
       "path": "api/avatar_transfer.py",
       "sha256": "887d59ab4a7e5b8a31a9164fd37bf1ac3ac5b47248c29d30d690566e5c24347d",
       "size": 14896
+    },
+    {
+      "kind": "owned",
+      "path": "api/calendar_routes.py",
+      "sha256": "f6b6690ce8f9eb2b31dd10fc0c1bd6849a81933dca3981f56b3aaf3673d18720",
+      "size": 1382
+    },
+    {
+      "kind": "owned",
+      "path": "api/calendar_service.py",
+      "sha256": "5d775dd1d8a59ef0b2de0ae4a0dd1fe7958cbdfb3d58949b678ef05c2c05e6cc",
+      "size": 4895
     },
     {
       "kind": "owned",
@@ -781,14 +823,38 @@
     {
       "kind": "owned",
       "path": "api/desktop_ui.py",
-      "sha256": "7900f86a97d012f9a2deca40ea28d74b703be782bd0c6bf82f8272030430b6bf",
-      "size": 2792
+      "sha256": "f72b2076cc9102c1c18405456e15386a290598f9bfc6a0b08e524f09caac8e56",
+      "size": 3303
     },
     {
       "kind": "owned",
       "path": "api/heartbeat_finale.py",
       "sha256": "338186622f7e41a77936dd25bec6caa33873ff44d6d22e00b7866c846a347ded",
       "size": 18141
+    },
+    {
+      "kind": "owned",
+      "path": "api/history_routes.py",
+      "sha256": "774b369d7c074e2e810be0d53ccdbca0541bc965c51819e14632de8005453b2d",
+      "size": 4113
+    },
+    {
+      "kind": "owned",
+      "path": "api/history_service.py",
+      "sha256": "03291c2547e95f78d82de496bf3eda782b05ea4af19018131acbe80c94917a38",
+      "size": 6064
+    },
+    {
+      "kind": "owned",
+      "path": "api/letter_routes.py",
+      "sha256": "39b4504a66f452c11207a89eb5d15e730d2a41ba95b1d8b243faa458955f128d",
+      "size": 2336
+    },
+    {
+      "kind": "owned",
+      "path": "api/letter_service.py",
+      "sha256": "65f89dc46cda1707018c60b912bd0928ebd9ef4688f80072a3df5991d6ab6b9a",
+      "size": 1851
     },
     {
       "kind": "owned",
@@ -805,14 +871,20 @@
     {
       "kind": "owned",
       "path": "api/lite_location_generation.py",
-      "sha256": "994154d7656412b949c50d05dfbad75a6afb4baf3c400838e18c231452907e68",
-      "size": 9375
+      "sha256": "3de7a31ca5c46ebbddd2ef09f56f3e1b9554302da72f7b250d11123fcd9a14fe",
+      "size": 9559
     },
     {
       "kind": "owned",
       "path": "api/lite_location_library.py",
-      "sha256": "69fc7f78c957cd750d73cccaeabb5b3979a5c0fb79fe5356f49eed785c230c5e",
-      "size": 11982
+      "sha256": "d95a725fd50f40ee42203259434a501a33e2837cbe2727f3dced263c662167a2",
+      "size": 12007
+    },
+    {
+      "kind": "owned",
+      "path": "api/lite_location_limits.py",
+      "sha256": "f6183cb2938643daabddea3fc700ec7d4beaa674019d474a7edc9088e82e915e",
+      "size": 173
     },
     {
       "kind": "owned",
@@ -823,14 +895,38 @@
     {
       "kind": "owned",
       "path": "api/lite_runtime_controls.py",
-      "sha256": "755546b743c0daea301ac56b1b92232c0fe219dd765b5533eeae0cbc9665a20c",
-      "size": 25218
+      "sha256": "b5e25b2cc729980f70be1c1154f80202336b2dc3d2415bff45afae4cba744b7d",
+      "size": 25243
     },
     {
       "kind": "owned",
       "path": "api/lite_thought_translation.py",
       "sha256": "fbaa7f74e9e181aa997ef0ebb8ce5006632b23b1440cd8df4bff5bf87b97f31b",
       "size": 3346
+    },
+    {
+      "kind": "owned",
+      "path": "api/note_routes.py",
+      "sha256": "2409d0d9c8fd7f27cd103418f65f75b300872ca15ebe56e8d064e39f89856457",
+      "size": 3351
+    },
+    {
+      "kind": "owned",
+      "path": "api/note_service.py",
+      "sha256": "9de6242200404f50b1b40498d338cb4caeae957edd74609ca170883d4e3df77d",
+      "size": 6055
+    },
+    {
+      "kind": "owned",
+      "path": "api/notification_routes.py",
+      "sha256": "060a413b26b5ef41449b46bafdae96f314fe240eda9b6e6b277531f809abe2fb",
+      "size": 4740
+    },
+    {
+      "kind": "owned",
+      "path": "api/notification_service.py",
+      "sha256": "787211881f6b4b0bcf8760e5180dce839a7494b849d8d23ac2ce6858da2d2074",
+      "size": 7803
     },
     {
       "kind": "owned",
@@ -870,6 +966,18 @@
     },
     {
       "kind": "owned",
+      "path": "api/room_status_routes.py",
+      "sha256": "9c11692a80fb2c580114eea302b99f00df97b2c9e07570dfb3207e63cce5a482",
+      "size": 570
+    },
+    {
+      "kind": "owned",
+      "path": "api/room_status_service.py",
+      "sha256": "dea2b77154f4b76a8ace32bb1effaa291d527bfee85b021aced7465dec50f81b",
+      "size": 11856
+    },
+    {
+      "kind": "owned",
       "path": "api/schemas.py",
       "sha256": "44e97072a488455dba01e0a6b7d850fa1e5402b63553c83efff90854e8062712",
       "size": 24883
@@ -877,14 +985,14 @@
     {
       "kind": "owned",
       "path": "api/server.py",
-      "sha256": "7ce2bb731516edca8b63df6504ecb9f66c1f4ffae8d8ffd3935667dc5799f970",
-      "size": 148426
+      "sha256": "cc58364e1f9f2ad42907749514c04e6942d5ed982b827fd8318d2a5bf042f56a",
+      "size": 135796
     },
     {
       "kind": "owned",
       "path": "api/service.py",
-      "sha256": "9c33b0fbae472c1d01b1c6c48ae227701a71d02f7821611ab7f51db4486eb4cb",
-      "size": 131252
+      "sha256": "b994d37a1d621bd62bebaf5d7f26f8ae25351c75beb5eb933c401ca47bf58e45",
+      "size": 99452
     },
     {
       "kind": "owned",
@@ -894,9 +1002,21 @@
     },
     {
       "kind": "owned",
+      "path": "api/twitter_routes.py",
+      "sha256": "84692ef6565634d5a5887721a2200dc737dca9e88d20126ade3d9ebf13dc0eb8",
+      "size": 2103
+    },
+    {
+      "kind": "owned",
       "path": "api/world_settings.py",
       "sha256": "e05924e10a17d16cf9b99c73d3c2ee5e375d5ba347c85189f65e5999226a0e1e",
       "size": 3036
+    },
+    {
+      "kind": "owned",
+      "path": "api_images.py",
+      "sha256": "77f90624193421bebb7242732584ec789fdeaf27b5021cb3a36596692b26cfc3",
+      "size": 4017
     },
     {
       "kind": "owned",
@@ -1207,8 +1327,8 @@
     {
       "kind": "owned",
       "path": "assets/sample_persona/Olivie/knowledge/02_ui_overview.md",
-      "sha256": "2cfa8dc493901457c688e72ace8d2e8fb2d9e02fe0706ae4415b9cb8224346f3",
-      "size": 41630
+      "sha256": "7f495f11987b353ef6772fbf8cdefc022dac4b07467dd245f43cff37786ba42b",
+      "size": 45429
     },
     {
       "kind": "owned",
@@ -1273,8 +1393,8 @@
     {
       "kind": "owned",
       "path": "assets/sample_persona/Olivie/knowledge/11_troubleshooting.md",
-      "sha256": "8d5e223df36a2a127b47982c1320f73ba5cefe81eaf242eea983eeb2ca81a5d5",
-      "size": 30957
+      "sha256": "3cb9c78ecd60bbdcc4ef1c69a24815d0fb760908805fc524aa111bf5c72af3e3",
+      "size": 31907
     },
     {
       "kind": "owned",
@@ -1303,19 +1423,19 @@
     {
       "kind": "owned",
       "path": "assets/sample_persona/Olivie/rag_data/faiss_index_dynamic/index.faiss",
-      "sha256": "38a236cb5cfb0df3afa5f3f07cfca4c52745f0c490f93930d6e03f76a4440feb",
-      "size": 10850349
+      "sha256": "d376e2560f2d65f546a670dc0c0c9b0bce61944004f878c1e9e6519bb5a71418",
+      "size": 10924077
     },
     {
       "kind": "owned",
       "path": "assets/sample_persona/Olivie/rag_data/faiss_index_dynamic/index.pkl",
-      "sha256": "ffbf80ba2deac7439456083d05f2a045f4fc9fe07b30f7294a0e9c69a280918c",
-      "size": 570232
+      "sha256": "70c5ecd0306e8f9d68cada6fececf8597a177155ff9fd93842621a42e465e212",
+      "size": 575504
     },
     {
       "kind": "owned",
       "path": "assets/sample_persona/Olivie/rag_data/faiss_index_dynamic/model_info.json",
-      "sha256": "179c3a0798bf5a24be53f059a6a222c7e39efca5982260871573ee59017effe1",
+      "sha256": "51c9660909564d20573821a6eb92c27d39eaec3dcc34c7a82f1c1691502a7c18",
       "size": 175
     },
     {
@@ -1507,8 +1627,14 @@
     {
       "kind": "owned",
       "path": "audio_manager.py",
-      "sha256": "825884d421fecfd3ce534f55be712563af8a9e643ca1a13975aedf409d6b97df",
-      "size": 48488
+      "sha256": "b4fcfcca5dc3751f14a1f8fbada7d7f1b05dd6f691dbdf6c8deff32bd09d2eba",
+      "size": 45446
+    },
+    {
+      "kind": "owned",
+      "path": "audio_text_utils.py",
+      "sha256": "37669f544ae05a9b1e629a8ada6796a81483688907a137c019ec4d819ba525b7",
+      "size": 3510
     },
     {
       "kind": "owned",
@@ -1591,14 +1717,14 @@
     {
       "kind": "owned",
       "path": "chatgpt_importer.py",
-      "sha256": "e00f1ac107326bf5139841cbed54020e7d48975338a07530922d9cee2e9221cb",
-      "size": 9990
+      "sha256": "e580a79971c1014333fb5fe556172d5b0f9ad8ba334cc6e6a57dedb556d965da",
+      "size": 8590
     },
     {
       "kind": "owned",
       "path": "claude_importer.py",
-      "sha256": "400b8e8866a5dd9010782e4d212469348d343f068853ac5a2c978fec9ec1b59e",
-      "size": 6374
+      "sha256": "2024ff70383ec90dde9752797c7bfc423e6ff4adf2e36d5d28d33bff8d4034f2",
+      "size": 4979
     },
     {
       "kind": "owned",
@@ -1614,9 +1740,15 @@
     },
     {
       "kind": "owned",
+      "path": "closet_formatting.py",
+      "sha256": "b9db434a64fa7844ecdb3391d307f6e8bd14d80f0b099957f028f28c469c6653",
+      "size": 2809
+    },
+    {
+      "kind": "owned",
       "path": "closet_manager.py",
-      "sha256": "70a965186c5bc9bae7ce12631465cde972005e3d4b039ef52ea077e2d1076559",
-      "size": 43293
+      "sha256": "3ee2e0a4908a57d368220b0d36731c31d3ecc24eb258b291c269621c679df10a",
+      "size": 41234
     },
     {
       "kind": "owned",
@@ -1735,14 +1867,14 @@
     {
       "kind": "owned",
       "path": "cloud/lite-relay/public/service-worker.js",
-      "sha256": "a829449647f159c03e217ed4d7f9f1663410ab26a4e635d4e80cc415f8f4d3cf",
-      "size": 6395
+      "sha256": "5b58654cbb0affc1c77542db511487c14b3eb71afd42b93c156777e13cbb1d52",
+      "size": 6636
     },
     {
       "kind": "owned",
       "path": "cloud/lite-relay/public/static/app.js",
-      "sha256": "1ddd8985dd0b2636fc7959f24f3ce46bb418ac9faa4633383e2e269eef426a9b",
-      "size": 330726
+      "sha256": "e0d9e4daa7c3127449488bf2cc289a23d33e5c090f7bb08feb246f52a287b3f5",
+      "size": 324310
     },
     {
       "kind": "owned",
@@ -1752,15 +1884,51 @@
     },
     {
       "kind": "owned",
+      "path": "cloud/lite-relay/public/static/lite-attachments.js",
+      "sha256": "3de2cbe69517541512a886d3511cdb7f5abf15335d0253da48239f8e36ac84b5",
+      "size": 1260
+    },
+    {
+      "kind": "owned",
       "path": "cloud/lite-relay/public/static/lite-build.json",
-      "sha256": "68edf2510fc56bcca7cacd2748d2b7164b065277a4f5237b19fc7342ad161b41",
+      "sha256": "f7f5f0ef53f221d34432205ecdad17ac0265d7386133ba2d909d747e06fc17d8",
       "size": 134
+    },
+    {
+      "kind": "owned",
+      "path": "cloud/lite-relay/public/static/lite-connection-messages.js",
+      "sha256": "469d33aab25a56bb692206d2f16135f205c8973928d2276de297ae4bcd617c51",
+      "size": 1051
     },
     {
       "kind": "owned",
       "path": "cloud/lite-relay/public/static/lite-continuity-state.js",
       "sha256": "09eebaf5fb4c2657e64fc6eb4443263f69a3445712431203b6d97eac1c98bfda",
       "size": 2570
+    },
+    {
+      "kind": "owned",
+      "path": "cloud/lite-relay/public/static/lite-datetime.js",
+      "sha256": "c343f223b98544590358313e8dc06258144adfa88ff44f0cbbddf23019c15474",
+      "size": 1086
+    },
+    {
+      "kind": "owned",
+      "path": "cloud/lite-relay/public/static/lite-item-preview.js",
+      "sha256": "14ca8a8dba13061bfff904619a777776a09f440ba743b3a5fcf9df6a046bce1e",
+      "size": 1671
+    },
+    {
+      "kind": "owned",
+      "path": "cloud/lite-relay/public/static/lite-notifications.js",
+      "sha256": "8470d5935ff3ff3d3df24b9060be00dccfff989780a3a579e4c86a19f22ce5f4",
+      "size": 1234
+    },
+    {
+      "kind": "owned",
+      "path": "cloud/lite-relay/public/static/lite-redactions.js",
+      "sha256": "43e1bae40392548c5e49c1ba1ea5498fd5be09b09017e7a9daf815b6483125b9",
+      "size": 1254
     },
     {
       "kind": "owned",
@@ -1789,14 +1957,14 @@
     {
       "kind": "owned",
       "path": "cloud/lite-relay/scripts/build-unified-lite.mjs",
-      "sha256": "a15657f71bbb001c7397148b6e1fd47da5a84d1c8437c1484a70f9f548e5907f",
-      "size": 4322
+      "sha256": "17c2d1af4450ed28dd89e8c9f45e36853f263525f2a8ff3302dd53b78f6a18e4",
+      "size": 5225
     },
     {
       "kind": "owned",
       "path": "cloud/lite-relay/scripts/validate-sw-boundary.mjs",
-      "sha256": "6fc32533586dfd8b12d248275a344a08042232a8827db6c32bed974247838139",
-      "size": 8097
+      "sha256": "2cb276f07fcfcdcfcccebe753d2b95d2da504924f22dd1a370fffd5bed6c493c",
+      "size": 8311
     },
     {
       "kind": "owned",
@@ -2005,14 +2173,26 @@
     {
       "kind": "owned",
       "path": "config_manager.py",
-      "sha256": "8aa2492351276d9afbdda848ecc63b569d62ed8eae3a853e6e318f5e6225d6cb",
-      "size": 196821
+      "sha256": "0e4d881f0e9a02c508630192e8208ac502ecb4e8c959cef5b5b2b188a7202f28",
+      "size": 191929
     },
     {
       "kind": "owned",
       "path": "constants.py",
       "sha256": "414ee73d32365987a143cec2d6abc2aa6c36e292a095161828d81b68fad20617",
       "size": 15317
+    },
+    {
+      "kind": "owned",
+      "path": "content_parsing.py",
+      "sha256": "aecb0423e050f3352b3b10522be832e0becaf79e14a8d00bdbf6e603f0e0ea01",
+      "size": 5841
+    },
+    {
+      "kind": "owned",
+      "path": "conversation_archive.py",
+      "sha256": "138808c5a161227631dad8b75a1f5ea72d7431917b2e79bfde09949e2a798414",
+      "size": 1385
     },
     {
       "kind": "owned",
@@ -2023,8 +2203,14 @@
     {
       "kind": "owned",
       "path": "custom_tool_manager.py",
-      "sha256": "94531544be9c0127d47337b14b8ce41d62f9cbe145ed8e0fafdc978ed27be73d",
-      "size": 34859
+      "sha256": "1830efc6a33b66677bbebfcc9f7021a6f4e3bddbb8af4d1b023f893d72bbabd0",
+      "size": 33180
+    },
+    {
+      "kind": "owned",
+      "path": "custom_tool_metadata.py",
+      "sha256": "2597dbed64acbc3de41549a371a432963c022758c1267a069541c167e06f9ee3",
+      "size": 2548
     },
     {
       "kind": "owned",
@@ -2040,9 +2226,27 @@
     },
     {
       "kind": "owned",
+      "path": "datetime_utils.py",
+      "sha256": "21ce6fe2fb0569089871fcd8eb0d896f65b88ae36b2c66d18fefadc63ab17bd8",
+      "size": 402
+    },
+    {
+      "kind": "owned",
+      "path": "delegation_limits.py",
+      "sha256": "3170698527b06f248805af043fd6cde22ae6df5b00457733844ca9e308d9d77b",
+      "size": 3807
+    },
+    {
+      "kind": "owned",
       "path": "desktop_ui/adapter.js",
-      "sha256": "b024a6f0f30424f0bfe9e9b723a7750873414e9afec9b73532e89a07d8299de4",
-      "size": 36977
+      "sha256": "8d030a618243e1e1f58cfa2a699dfbb461443aa98e04a6c3dcc5ab2b621d1fd9",
+      "size": 36501
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/adapter_http.js",
+      "sha256": "48aa59c7442412643f9db6edffbc9c7b1c49d352790a4f927bc709034399983f",
+      "size": 753
     },
     {
       "kind": "owned",
@@ -2053,14 +2257,14 @@
     {
       "kind": "owned",
       "path": "desktop_ui/app.js",
-      "sha256": "30e9c832157c99e5bba05977919fc0ad859af44e20dc9d56bd6165ef648032dc",
-      "size": 154391
+      "sha256": "7ae6a4f52b8fe973e64ad4191f3586d1a0f55a86490cec1f4eae0a0ccdd9fda3",
+      "size": 150914
     },
     {
       "kind": "owned",
       "path": "desktop_ui/appearance.js",
-      "sha256": "9280302556eb1d8f5a646790a712773405b8c3c42a460249c7f888494a8d15cb",
-      "size": 43498
+      "sha256": "9021a291822331be4d41f095142f4b0260fbff3ed358a01f090f99e1173168db",
+      "size": 44021
     },
     {
       "kind": "owned",
@@ -2095,8 +2299,14 @@
     {
       "kind": "owned",
       "path": "desktop_ui/avatar_blink.js",
-      "sha256": "9e5cc8eca5a5cf2b38ec810cbe6d6ffedb0e8d03ca2c0ee85c5e30433fad1089",
-      "size": 35729
+      "sha256": "3d88bee9c4a747931a23c486e9ed4a40973868eb69664f0a11b34e5123d2f4a8",
+      "size": 35152
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/avatar_blink_timing.js",
+      "sha256": "0bcbc589e0cfae71de06958429a881e9a1e8e01406b76a474df671c05cdfee11",
+      "size": 875
     },
     {
       "kind": "owned",
@@ -2112,9 +2322,15 @@
     },
     {
       "kind": "owned",
+      "path": "desktop_ui/avatar_expression_logic.js",
+      "sha256": "fd6f7b581b2ae314be54aff0eba8e8c2c1ac9c0fcd1bfeb495d97c489ff2d8c4",
+      "size": 1207
+    },
+    {
+      "kind": "owned",
       "path": "desktop_ui/avatar_expressions.js",
-      "sha256": "367f2664d7bc6013b2e0432530a24f5136da45df7f09213c5afe9d4dcf3a0191",
-      "size": 57963
+      "sha256": "8b1d0c197d717c2289082b444ec69085522097e738d9c79ea4e7f716d48641ea",
+      "size": 57315
     },
     {
       "kind": "owned",
@@ -2125,8 +2341,14 @@
     {
       "kind": "owned",
       "path": "desktop_ui/avatar_motion.js",
-      "sha256": "bbd78eff38e8e3b7ce50400378aa83be61caf992120d0c28660b14a86b7c5041",
-      "size": 66487
+      "sha256": "220a3075362a87eeabadf844643e53297d0973b03a43a4c2c73e45b6fa92008b",
+      "size": 65918
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/avatar_motion_math.js",
+      "sha256": "c44e504acc0d8a1d1009c207c048461f1d76a703ea60428c94bc6da36bc85bf9",
+      "size": 718
     },
     {
       "kind": "owned",
@@ -2154,6 +2376,12 @@
     },
     {
       "kind": "owned",
+      "path": "desktop_ui/chat_attachments.js",
+      "sha256": "bf49783a34479d75132c8614795da49313bb553e2ba77389cf65f4f94fb869d6",
+      "size": 1066
+    },
+    {
+      "kind": "owned",
       "path": "desktop_ui/chat_backup_settings.js",
       "sha256": "9f08e08078e09038c3e40f70041aa1046f5716a409c3930727b93faecd398dd7",
       "size": 6235
@@ -2169,6 +2397,12 @@
       "path": "desktop_ui/chat_mask.js",
       "sha256": "cdf91867d5353ec86b85248bf234639908e6d96bd3777aa0519dd636d94dc0bb",
       "size": 6120
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/chat_pending.js",
+      "sha256": "129ec634d57e56495159f7504bf4c21573fc717daaeb1f778ab5a06bdc88cfe8",
+      "size": 1762
     },
     {
       "kind": "owned",
@@ -2298,6 +2532,18 @@
     },
     {
       "kind": "owned",
+      "path": "desktop_ui/device_connection.js",
+      "sha256": "7bda4451bf6f405b2a849d20e45a9e95c2f78efb8bbe50b963048e003e1d63eb",
+      "size": 5613
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/device_settings.js",
+      "sha256": "41d3b18c4806c650a15c9d0fd07cb7272f897000d3c665918647be079c2455fe",
+      "size": 12706
+    },
+    {
+      "kind": "owned",
       "path": "desktop_ui/external_sns.css",
       "sha256": "ef2c20b0d8d94bb540f1c75d06d979a8edde0619071daee11c63bddcbbc369ce",
       "size": 1510
@@ -2335,20 +2581,20 @@
     {
       "kind": "owned",
       "path": "desktop_ui/heartbeat_chat.js",
-      "sha256": "0a53f4709cbbce6a20e05df157c08b901d5fdea0bfd0a4398a055e81d8176f79",
-      "size": 21962
+      "sha256": "a75ca85e76b88fa285588faf58c32298705a00bd3305041e8aa7b63729c64a4a",
+      "size": 19381
     },
     {
       "kind": "owned",
       "path": "desktop_ui/heartbeat_game.js",
-      "sha256": "741d75348210f4b1a7c28345beafc234396be12194a1256842af6315764e7055",
-      "size": 17520
+      "sha256": "3bfc701af5e4260324663e46718e44f22ba6aacac30df056281cec4c48c4e110",
+      "size": 16600
     },
     {
       "kind": "owned",
       "path": "desktop_ui/heartbeat_serial.js",
-      "sha256": "d1f66aa1d193bf156a7c12992d403945dff911f9be7267b21120ea8b8962b6c0",
-      "size": 8385
+      "sha256": "3702e275246f11407c93ba1c894cb9b1d29118d0bc5cde83aa47215f654ffb75",
+      "size": 4101
     },
     {
       "kind": "owned",
@@ -2377,8 +2623,8 @@
     {
       "kind": "owned",
       "path": "desktop_ui/integrations_settings.js",
-      "sha256": "1e757e14c5826f57d1cd0ed31aca99e72f96231ddcf3ef6f84c95cdcedf876b4",
-      "size": 23917
+      "sha256": "f6af03f184025a54e8fc48c4463d3597a9f80d6fe231448f1229eaf2495879ef",
+      "size": 23929
     },
     {
       "kind": "owned",
@@ -2413,8 +2659,8 @@
     {
       "kind": "owned",
       "path": "desktop_ui/management.js",
-      "sha256": "f71fcf5099f83239cc0e1e5b4d104f9fa2424ea807e91433528a34942e922d61",
-      "size": 34683
+      "sha256": "dee19dc0aa402e48d3707fa84f5cf3bf4676321c17addae262d8485a92b96eeb",
+      "size": 34286
     },
     {
       "kind": "owned",
@@ -2442,9 +2688,15 @@
     },
     {
       "kind": "owned",
+      "path": "desktop_ui/message_timestamps.js",
+      "sha256": "9b8a728b7af02b3631b2518146089438503b8c2ee189e514084ba0173fe2d0b0",
+      "size": 962
+    },
+    {
+      "kind": "owned",
       "path": "desktop_ui/model_extras.js",
-      "sha256": "283b3b99d27ab0596f4d6ec08ed995c5e2c75db4afa155fbfe2bad6dddcc5961",
-      "size": 29474
+      "sha256": "ed5ed0b738326cddcf442382b41e5640763165fa484e1e50f6583ec0b515b246",
+      "size": 29486
     },
     {
       "kind": "owned",
@@ -2475,6 +2727,12 @@
       "path": "desktop_ui/reading_panel.js",
       "sha256": "193de8eb2e049d4c05d4dd0d941023ae2de9d57e6a0347aacec9f88b1a85e8bd",
       "size": 11072
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/recent_avatar_touches.js",
+      "sha256": "b4ce02f9310939c16ef56f24937464030701bb52a71ed2464dbee7e1a1bcf0b7",
+      "size": 749
     },
     {
       "kind": "owned",
@@ -2514,9 +2772,15 @@
     },
     {
       "kind": "owned",
+      "path": "desktop_ui/room_context.js",
+      "sha256": "57e8019b1fd3dc9ba68a19dc9bc450f1b89305ba8eeb106df14e8c2508faa16c",
+      "size": 507
+    },
+    {
+      "kind": "owned",
       "path": "desktop_ui/room_controls.js",
-      "sha256": "8f2eb2ebf1edbdd4a2bc2a6c562d9a47bf6f0a16432dfd9fc0a38e93bd26d556",
-      "size": 40794
+      "sha256": "7da1e1a3f4b4f61b407b502526db7d958f87dbad639fb416bd97aa11f321cc2e",
+      "size": 40677
     },
     {
       "kind": "owned",
@@ -2539,14 +2803,50 @@
     {
       "kind": "owned",
       "path": "desktop_ui/settings.css",
-      "sha256": "094e2ca45ea8f2ac7907dec17ba29eb1566cf7f8d25916b8f0bd5045e4bbf981",
-      "size": 15426
+      "sha256": "296a6aa419589235cb4b1e75e782998487082f36ca3f1d8c0c7bb762c0cdc9d7",
+      "size": 17184
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/settings_activation.js",
+      "sha256": "d57337dba6d66ff5e0bb8ea135bc746f9117a3145714c308d4f090801a673b7e",
+      "size": 231
     },
     {
       "kind": "owned",
       "path": "desktop_ui/skills.js",
       "sha256": "fcc108b3f845e07d64fcdf2607dcf2319d2c40b6e58f298945cab6026d963f22",
       "size": 11020
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/stopwatch_breath.js",
+      "sha256": "e84a80736a9da115c762e49192945e8bae3c2d1296b917112923955af0689308",
+      "size": 5033
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/stopwatch_face.js",
+      "sha256": "eb1e36b1bbb7e0fbdb19571e1d9fe6ed8812d2a0d0df1ad645df637f0f34f49d",
+      "size": 2935
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/stopwatch_hand.js",
+      "sha256": "e7163dca71a32ba9e8f199f087d112134dd91a302548687bc2eaec13d0ceb2bb",
+      "size": 3231
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/stopwatch_serial.js",
+      "sha256": "789fdc2c5f1f528027b8f2776cea9bce1737a53c27f958c7986840d49e879e46",
+      "size": 8296
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/stopwatch_transfer.js",
+      "sha256": "4b994d319c21cf04d71fc18981efd5b9bb0725e7a73ab978c982e259fa07c3bc",
+      "size": 4459
     },
     {
       "kind": "owned",
@@ -2565,6 +2865,12 @@
       "path": "desktop_ui/system_settings.js",
       "sha256": "bdc95290840b6f50a130b562a7eccf6ea4411ac42c3fd7b2663c514afaebdbc8",
       "size": 11879
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/temporary_location_state.js",
+      "sha256": "96666919b3816bed6cd8b1abc45b3816688028986e96462d97df599bdd4b7f3b",
+      "size": 349
     },
     {
       "kind": "owned",
@@ -2593,8 +2899,14 @@
     {
       "kind": "owned",
       "path": "desktop_ui/world_builder.js",
-      "sha256": "58e1465780b0665693b1b02926c62e00beecf12ee51bc895dc0cd771d2d24bcd",
-      "size": 28533
+      "sha256": "88dac0931a7dc792c9bc73197e1d58d889e86cf6a11ded4b5caaf9546c0bfb67",
+      "size": 27505
+    },
+    {
+      "kind": "owned",
+      "path": "desktop_ui/world_snapshot.js",
+      "sha256": "7c40593e7e265d1c1eafc50812fa8097058f3e224f17be92e6f4bb248924268e",
+      "size": 1084
     },
     {
       "kind": "owned",
@@ -2604,9 +2916,15 @@
     },
     {
       "kind": "owned",
+      "path": "discord_formatting.py",
+      "sha256": "3f834c885d223c1e49f4df8905d5fbcd99a3dfdf5b286912ef3fd33c7828f23d",
+      "size": 2926
+    },
+    {
+      "kind": "owned",
       "path": "discord_manager.py",
-      "sha256": "ce2183d85d5888f715eda2c8f3b40a31d68a2e8c5a2629ccf21b086b4dcd3979",
-      "size": 113613
+      "sha256": "de0b60c26f02b9bdf46584549738a90a5fc0e270c229bdac63d5c98321bddb64",
+      "size": 111767
     },
     {
       "kind": "owned",
@@ -2623,8 +2941,8 @@
     {
       "kind": "owned",
       "path": "docs/user_guide/02_ui_overview.md",
-      "sha256": "2cfa8dc493901457c688e72ace8d2e8fb2d9e02fe0706ae4415b9cb8224346f3",
-      "size": 41630
+      "sha256": "7f495f11987b353ef6772fbf8cdefc022dac4b07467dd245f43cff37786ba42b",
+      "size": 45429
     },
     {
       "kind": "owned",
@@ -2689,8 +3007,8 @@
     {
       "kind": "owned",
       "path": "docs/user_guide/11_troubleshooting.md",
-      "sha256": "8d5e223df36a2a127b47982c1320f73ba5cefe81eaf242eea983eeb2ca81a5d5",
-      "size": 30957
+      "sha256": "3cb9c78ecd60bbdcc4ef1c69a24815d0fb760908805fc524aa111bf5c72af3e3",
+      "size": 31907
     },
     {
       "kind": "owned",
@@ -2719,8 +3037,14 @@
     {
       "kind": "owned",
       "path": "dreaming_manager.py",
-      "sha256": "b180d1b132eef1e3c2ad8aab316ad59cdadd73ab6cae23451db2aedd21ae98aa",
-      "size": 59363
+      "sha256": "0766947e30386867007bd01627bffefe5003924be1aabe317a6bde2bcf72426f",
+      "size": 55208
+    },
+    {
+      "kind": "owned",
+      "path": "dreaming_utils.py",
+      "sha256": "51fd147f314b8663aa929efd2ecab49a11bc87938d9d7954f545407c238a6d1c",
+      "size": 4860
     },
     {
       "kind": "owned",
@@ -2755,14 +3079,26 @@
     {
       "kind": "owned",
       "path": "entity_memory_manager.py",
-      "sha256": "ee7ac5c0e38f6f229bc1135ca0df2516fc662f09ddf2bf487332c1a6247b85c2",
-      "size": 97518
+      "sha256": "d618cc4346effea0e1b09e1071cd267ec1fb1bcd0ddf55e2b0f5ddd4a8837ac3",
+      "size": 93339
+    },
+    {
+      "kind": "owned",
+      "path": "entity_memory_utils.py",
+      "sha256": "b6c19c6c769b09c8069cf94c714380303a8452a352051fcacab2c0c2b27c1536",
+      "size": 5402
     },
     {
       "kind": "owned",
       "path": "episodic_memory_manager.py",
-      "sha256": "dca4ae8350497a61bcccc9fc7d602e515aa08b36c6e3b58ed320baaccc68dafa",
-      "size": 112103
+      "sha256": "d9f56a96174b0be4dfcbdb634f26ca10c0df98dfd8ecf7fbda6a5620a1007aa2",
+      "size": 107577
+    },
+    {
+      "kind": "owned",
+      "path": "episodic_memory_utils.py",
+      "sha256": "697dfaa2c2fb81dc018adbac1074cb9be35d0e45c5a03fd2a3a5fa57384b9d53",
+      "size": 5631
     },
     {
       "kind": "owned",
@@ -2785,8 +3121,8 @@
     {
       "kind": "owned",
       "path": "gemini_api.py",
-      "sha256": "bfe92281e34448e685cce537818cf75b8fc549fb5ad2044915164516deb8cddf",
-      "size": 153727
+      "sha256": "deac9c0241f86ca42d53237966aef47446e7d5469480f393198663cbd72e9c6a",
+      "size": 149565
     },
     {
       "kind": "owned",
@@ -2814,9 +3150,21 @@
     },
     {
       "kind": "owned",
+      "path": "gemini_payload_utils.py",
+      "sha256": "e140301d86d916c772ed4133363d50d4e97b051ea44c6960e96bf43b92903087",
+      "size": 4989
+    },
+    {
+      "kind": "owned",
       "path": "gemini_retry_policy.py",
       "sha256": "d66a6ce310ce4dbcdeda6c2cbbf90bed3a02e80691e316285b875edcd9d244d1",
       "size": 1609
+    },
+    {
+      "kind": "owned",
+      "path": "gemini_routing.py",
+      "sha256": "c24ec0bcb2f326e489fcee826fa83bbf848330744f23935cc5938746d007ef9c",
+      "size": 695
     },
     {
       "kind": "owned",
@@ -2826,9 +3174,15 @@
     },
     {
       "kind": "owned",
+      "path": "goal_formatting.py",
+      "sha256": "4cdd43b2c8c5c11ea00af41c498f2f520f8d8931f33f67191f57c7b34145425b",
+      "size": 5691
+    },
+    {
+      "kind": "owned",
       "path": "goal_manager.py",
-      "sha256": "62d7a434c56d03517a7cb39f28feb39767ccc99700bae5aa077d325f8497fb42",
-      "size": 33558
+      "sha256": "7052e4d50e29fbc0957d33de719b51710aabee73f91b0709b949d8028855f430",
+      "size": 28092
     },
     {
       "kind": "owned",
@@ -2871,6 +3225,12 @@
       "path": "knowledge_files.py",
       "sha256": "1260595a6f65042daa31a1373c6d1b2db4354d804dcbd8959f91b5715056024d",
       "size": 3649
+    },
+    {
+      "kind": "owned",
+      "path": "launch_runtime.py",
+      "sha256": "ae97cc1702a056b1d0152de0bcdfea6e9f06ddc2b191d60af817cd4000a6015c",
+      "size": 2508
     },
     {
       "kind": "owned",
@@ -2928,15 +3288,21 @@
     },
     {
       "kind": "owned",
+      "path": "lite_cloud_schedules.py",
+      "sha256": "2639d15ec1de8aef37f91090ece40c8bf63827216bc5866a6e99821fa6cf0d35",
+      "size": 1769
+    },
+    {
+      "kind": "owned",
       "path": "lite_cloud_setup.py",
-      "sha256": "498e95b66d3e8db275a3ed1038dbcc05c9007ee03c4f5dfc5280c8eaa015e1b9",
-      "size": 213421
+      "sha256": "a1d9160f64f6068645ddb0754c665570b9e1c3291ad45e88ad799617708fdc40",
+      "size": 192248
     },
     {
       "kind": "owned",
       "path": "lite_development_runtime.py",
-      "sha256": "2f2e96d7c4f73a18ba63bf8bd0fdc6840f361f956c61e7fe9f04b68af94490cc",
-      "size": 9581
+      "sha256": "7d53f79b49519cc9bb276686d9ddf5a70ccefc9399a757e2710c429dff649b82",
+      "size": 9642
     },
     {
       "kind": "owned",
@@ -2947,14 +3313,32 @@
     {
       "kind": "owned",
       "path": "lite_runtime.py",
-      "sha256": "ebe4815910b8673a9a53068f8c39adb03ef82142ce6dcf1a1d106f9f9155bcef",
-      "size": 6688
+      "sha256": "7e5aacc25b799c048ab06c016f391c8590790a209136fca7aac60dab0458943a",
+      "size": 6706
+    },
+    {
+      "kind": "owned",
+      "path": "lite_runtime_versions.py",
+      "sha256": "3f0cbf4ef74aa3df6e94f578dd935149255ad42c4be42420449b2875c1d3a02b",
+      "size": 176
+    },
+    {
+      "kind": "owned",
+      "path": "lite_setup_operations.py",
+      "sha256": "cd1e6bd3b6f3477f72ea854ccffc666b4e2fe766645ab30f334bde4908fd9b61",
+      "size": 8688
+    },
+    {
+      "kind": "owned",
+      "path": "lite_setup_plan.py",
+      "sha256": "6d0d7f216dd811e782635e36758f64aba672069b76ec44c4f42bdcecc1d70405",
+      "size": 16112
     },
     {
       "kind": "owned",
       "path": "lite_travel.py",
-      "sha256": "eb61fd5157e5b9b674b98dd70ade0145af3886416fd352fbbdc477e46c7b38f6",
-      "size": 141953
+      "sha256": "f9f7fe16b5f74aed89923e7af42dcdd10c71acb4226b1d7566bac21c2adf9cb5",
+      "size": 134138
     },
     {
       "kind": "owned",
@@ -2964,9 +3348,15 @@
     },
     {
       "kind": "owned",
+      "path": "lite_travel_utils.py",
+      "sha256": "1d61934d727c69a0a6b317c591c6e3ab3bc78095a2c35c2ea3e7adcf1bd36b5d",
+      "size": 9501
+    },
+    {
+      "kind": "owned",
       "path": "lite_ui_build.py",
-      "sha256": "b50c0962579f718f6e9fc3ddbaa94d7cf28d57fd3fe0b210842c8a05fd6b58ae",
-      "size": 2673
+      "sha256": "c5ce56d87e8b0f8cf8693fe92415c828f5bcc300b5865fc3539942a8aa252f3c",
+      "size": 2884
     },
     {
       "kind": "owned",
@@ -2977,8 +3367,14 @@
     {
       "kind": "owned",
       "path": "llm_factory.py",
-      "sha256": "e734b038499c81c9d579702f6b0e60a01dce264504b8fd45d3515eaab6d98267",
-      "size": 57946
+      "sha256": "2b53c898e43cc4393043c31b0e323211e1d4f0b2606b77ad51a32ac23d182f16",
+      "size": 55855
+    },
+    {
+      "kind": "owned",
+      "path": "llm_factory_utils.py",
+      "sha256": "b39f507a4ab3963f66d7c157077ad34933393db597f8049ddcdfa37684b98da4",
+      "size": 3532
     },
     {
       "kind": "owned",
@@ -3073,14 +3469,14 @@
     {
       "kind": "owned",
       "path": "mobile_app/service-worker.js",
-      "sha256": "f4a231cb7b32b151114bd8084a91e7f61f37cce51666fb2466cb0be323e36789",
-      "size": 6480
+      "sha256": "605f2a3978a9bb54b64666378ec75c20e4441fdb3a6bdab411baa3d193e310c1",
+      "size": 6751
     },
     {
       "kind": "owned",
       "path": "mobile_app/static/app.js",
-      "sha256": "36d4df5ac2b23b4fd05683acdb5f47a297f3138477ef93798ab23ba2dc03406b",
-      "size": 330820
+      "sha256": "1813ebfaea601f8900aaea5e50af5fb8f26a7056f13123b8d822a7c6463dd1fc",
+      "size": 324404
     },
     {
       "kind": "owned",
@@ -3090,15 +3486,51 @@
     },
     {
       "kind": "owned",
+      "path": "mobile_app/static/lite-attachments.js",
+      "sha256": "3de2cbe69517541512a886d3511cdb7f5abf15335d0253da48239f8e36ac84b5",
+      "size": 1260
+    },
+    {
+      "kind": "owned",
       "path": "mobile_app/static/lite-build.json",
-      "sha256": "68edf2510fc56bcca7cacd2748d2b7164b065277a4f5237b19fc7342ad161b41",
+      "sha256": "f7f5f0ef53f221d34432205ecdad17ac0265d7386133ba2d909d747e06fc17d8",
       "size": 134
+    },
+    {
+      "kind": "owned",
+      "path": "mobile_app/static/lite-connection-messages.js",
+      "sha256": "469d33aab25a56bb692206d2f16135f205c8973928d2276de297ae4bcd617c51",
+      "size": 1051
     },
     {
       "kind": "owned",
       "path": "mobile_app/static/lite-continuity-state.js",
       "sha256": "09eebaf5fb4c2657e64fc6eb4443263f69a3445712431203b6d97eac1c98bfda",
       "size": 2570
+    },
+    {
+      "kind": "owned",
+      "path": "mobile_app/static/lite-datetime.js",
+      "sha256": "c343f223b98544590358313e8dc06258144adfa88ff44f0cbbddf23019c15474",
+      "size": 1086
+    },
+    {
+      "kind": "owned",
+      "path": "mobile_app/static/lite-item-preview.js",
+      "sha256": "14ca8a8dba13061bfff904619a777776a09f440ba743b3a5fcf9df6a046bce1e",
+      "size": 1671
+    },
+    {
+      "kind": "owned",
+      "path": "mobile_app/static/lite-notifications.js",
+      "sha256": "8470d5935ff3ff3d3df24b9060be00dccfff989780a3a579e4c86a19f22ce5f4",
+      "size": 1234
+    },
+    {
+      "kind": "owned",
+      "path": "mobile_app/static/lite-redactions.js",
+      "sha256": "43e1bae40392548c5e49c1ba1ea5498fd5be09b09017e7a9daf815b6483125b9",
+      "size": 1254
     },
     {
       "kind": "owned",
@@ -3127,14 +3559,20 @@
     {
       "kind": "owned",
       "path": "motivation_manager.py",
-      "sha256": "e3cb373f9e5f32296172c4d615bf92624d0c8904ce9c4dba5db05298ac387b41",
-      "size": 99810
+      "sha256": "a2a08c065d6bef2a5bb5e281006078a0e546587c479a2562184e4c7d4b5bf303",
+      "size": 92404
+    },
+    {
+      "kind": "owned",
+      "path": "motivation_scoring.py",
+      "sha256": "f12dc4c80417641b79e39d2d5a11ede1c5040079f140664e779e25d271d69dc0",
+      "size": 7982
     },
     {
       "kind": "owned",
       "path": "nexus_ark.py",
-      "sha256": "e0ec0d1028b687ebfd4b8f31dac4defeb1048c06188bcc4e6979c6700099f873",
-      "size": 945006
+      "sha256": "aaaf351d15e62ffa826ac8b28ca235e199dbc9617a86b1040b24e0daee7535e7",
+      "size": 588046
     },
     {
       "kind": "owned",
@@ -3192,6 +3630,12 @@
     },
     {
       "kind": "owned",
+      "path": "profile_parsing.py",
+      "sha256": "4e984c5f64de973ba56aedf09cc1aa2f135922d933181e315ab90619f94a57b2",
+      "size": 3993
+    },
+    {
+      "kind": "owned",
       "path": "project_read_policy.py",
       "sha256": "356ca0c766d4971900c5ee75d6259ba51dc2c3340442e546f9e3d1ebb1a22683",
       "size": 5049
@@ -3223,14 +3667,20 @@
     {
       "kind": "owned",
       "path": "rag_manager.py",
-      "sha256": "9806d0eadbd255caf5f80b72fa793286dad4e632caaecf1b7f63ea316cb39eed",
-      "size": 157863
+      "sha256": "25f5f5ad2419eb058c7150e87e40adbb77b32d1e225549b4d0046cf084dd1287",
+      "size": 147888
     },
     {
       "kind": "owned",
       "path": "rag_status.py",
       "sha256": "6b21f16accea85ea86ac397a4595ea15bbf5c06c06cb23ad11c566dcde0cbb20",
       "size": 708
+    },
+    {
+      "kind": "owned",
+      "path": "rag_text_utils.py",
+      "sha256": "6221a50657e30824977ff80d6542c891a773f7fde1e85a0602ee589555536200",
+      "size": 11652
     },
     {
       "kind": "owned",
@@ -3259,26 +3709,26 @@
     {
       "kind": "owned",
       "path": "release/PrepareExistingUpdate.ps1",
-      "sha256": "e3c221000e73460bb54db7932b3c629c2d01f60d7771dcc99d9da06243cc08fa",
-      "size": 49363
+      "sha256": "4de57522c72ad2bd0743ab2a8f23b6fd7ad959c09c08c213e09720a355722532",
+      "size": 49531
     },
     {
       "kind": "owned",
       "path": "release/RecoverFailedUpdate.ps1",
-      "sha256": "138e9a231e2cb8fd7d437c5026abc2ec6f6e9566dde3cfc5d265c47dc60d3642",
-      "size": 12085
+      "sha256": "d21b75754baa8377a44f349f74615c7973ea9bf657de0322021854c26e89a0e9",
+      "size": 12417
     },
     {
       "kind": "owned",
       "path": "release/RefreshSecureLauncher.ps1",
-      "sha256": "d144b1cc71e10842ab1d287c103becbd171304474e0fe1df97e97fbb76748785",
-      "size": 19025
+      "sha256": "dd9a3b165946c1c30093d9820eee054380aa567ba0b4e2f50de62fc260e58a8b",
+      "size": 19825
     },
     {
       "kind": "owned",
       "path": "release/RepairSecureUpdateHost.ps1",
-      "sha256": "0fd4b37f06734b1fab70b7ef76984a8ad989f0a868995516dc87aef345459bb0",
-      "size": 89361
+      "sha256": "ad3a681a9cad5adb425f3232919188b1638e935241d2e4171d2ce77817db2059",
+      "size": 90509
     },
     {
       "kind": "owned",
@@ -3355,8 +3805,8 @@
     {
       "kind": "owned",
       "path": "release/update_host_bridge/Start.bat",
-      "sha256": "184427c65309ebc1f45b2d2a2c5f71ee2ec1e70cb40c458a35449c1b06705241",
-      "size": 2063
+      "sha256": "b993bdc5da3e580dffd552805b9d72e16eea29f3a6dc90ce8d5a88c69abea686",
+      "size": 2309
     },
     {
       "kind": "owned",
@@ -3396,9 +3846,15 @@
     },
     {
       "kind": "owned",
+      "path": "room_config_utils.py",
+      "sha256": "78d7ef1f18c65aa87fbf94cae5f5c54ada241b441d319bae67cec150e79757fc",
+      "size": 2080
+    },
+    {
+      "kind": "owned",
       "path": "room_manager.py",
-      "sha256": "b8ed0074defe504802866f82a16691dc6429da0164ed2fb7634112f266409252",
-      "size": 81001
+      "sha256": "88de0b49ad0e7097476e65094dde0cb5436660b65a0daf8fc349a21cd75d453d",
+      "size": 79637
     },
     {
       "kind": "owned",
@@ -3499,8 +3955,8 @@
     {
       "kind": "owned",
       "path": "site/guide/02_ui_overview.html",
-      "sha256": "90c06282e8a11690bde5988ba0a9878d10430f6d941f27f5a2b0b7fef743b508",
-      "size": 46114
+      "sha256": "83220d4f432de0a1896e6f7a6e770180fdb1349ebf8cfecd27a2adb34eea4a69",
+      "size": 49974
     },
     {
       "kind": "owned",
@@ -3565,8 +4021,8 @@
     {
       "kind": "owned",
       "path": "site/guide/11_troubleshooting.html",
-      "sha256": "61fe1b507b22b0edf28be4f12a6922518279e3fcac4119611d3bc222ee7ba1a1",
-      "size": 35515
+      "sha256": "cd0c7a40f4d4442abdb24fa32bb2111f512abb1f5bf8e3447e3b7a653523dd6c",
+      "size": 36504
     },
     {
       "kind": "owned",
@@ -3673,8 +4129,68 @@
     {
       "kind": "owned",
       "path": "tool_usage_stats.py",
-      "sha256": "d59829649b0031b07901147927ea0c059d888ea5a5b0067fcd4e727eb01da94f",
-      "size": 7336
+      "sha256": "2d55a85abceb589517422a530212631a8e2778b906bddda4641b2dd4ce927771",
+      "size": 7271
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_calendar_helpers.py",
+      "sha256": "e9c30c58450cf44280e203aabbba217ff63decef8732893f5f57664ffdffd136",
+      "size": 5155
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_delegation_helpers.py",
+      "sha256": "3cba302a79a21014fba2f9bf4c6e4111b71bae72fce95e708b3c0ce80182d34c",
+      "size": 8833
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_image_helpers.py",
+      "sha256": "69e5b50d3d773bbb121f2fe2f66de2095ed58ce5528517b5d59f74f13178b5c0",
+      "size": 3253
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_introspection_helpers.py",
+      "sha256": "5e47814d9f6fe386afe18865ba7f7961a380f5750bb346c1d0ccadfb1bfbaf42",
+      "size": 4212
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_item_helpers.py",
+      "sha256": "426f256af8289b270d0c45f9eb23010748925406b77935ae0f042328c9d94bbb",
+      "size": 5406
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_memory_helpers.py",
+      "sha256": "b8d521343afe8ba2ca693679e1e5983832732f230c8548550c2a644ab2152d75",
+      "size": 10685
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_twitter_tool_helpers.py",
+      "sha256": "a123abf04421ec1d41336a7c5f1ee2d930df1fb268d659995640be3417f652ef",
+      "size": 3737
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_watchlist_helpers.py",
+      "sha256": "4ad957370f6b5a30b78d78461b0be386f8e886e88f28f85ee39ec0e487a73c06",
+      "size": 2749
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_web_helpers.py",
+      "sha256": "8b1ba8c4ff8b453bb6b41039f59e09c451229d0a6ab780e61662fb384180a164",
+      "size": 4049
+    },
+    {
+      "kind": "owned",
+      "path": "tools/_working_memory_helpers.py",
+      "sha256": "550d1be391a7cb05a876938a784e3893ddc7b7c3b8a6d6df543232bab989372c",
+      "size": 11386
     },
     {
       "kind": "owned",
@@ -3685,8 +4201,8 @@
     {
       "kind": "owned",
       "path": "tools/agent_delegation_tools.py",
-      "sha256": "e7f66538d36cac6de5e7e92a7508aaa19d6628fa20e6cac0d8cddafc26e86107",
-      "size": 51054
+      "sha256": "aa75ca14ca5df756f3c86ec80b07aedb03db719bca5c5f757b0052b90a43a75e",
+      "size": 42327
     },
     {
       "kind": "owned",
@@ -3763,26 +4279,26 @@
     {
       "kind": "owned",
       "path": "tools/google_calendar_tools.py",
-      "sha256": "2a6593b8cf619db4b655c9d61a92d97b184e301a584314a02479ece2ba61e946",
-      "size": 28263
+      "sha256": "c84a6120a1846f55e33d481f27f6e59736ece9c43e41d2551a0ac176a0fe678c",
+      "size": 24395
     },
     {
       "kind": "owned",
       "path": "tools/image_tools.py",
-      "sha256": "4acfcf90ebbc9454e4125f297fe5e62738ba6c27e74d23edee6028b237220bd7",
-      "size": 45350
+      "sha256": "cc52d59e95cb86b278b3a47fc9276724f3b74d27f6aa7f56b6510ea01042b802",
+      "size": 42907
     },
     {
       "kind": "owned",
       "path": "tools/introspection_tools.py",
-      "sha256": "61bdf52511108480aa7f11cb454ef8b0e1dfb598f27babd8776903d169d56e7e",
-      "size": 30789
+      "sha256": "752ca8685b651067b58ed1c03ae2fe42b3d5e11be328d87ee96c621ab88e9aee",
+      "size": 27131
     },
     {
       "kind": "owned",
       "path": "tools/item_tools.py",
-      "sha256": "f5835dc12e689c64404f975e91fac76b727031501964968ead6925a70c78ec8e",
-      "size": 29495
+      "sha256": "e2a61cd4b4d8f92cdea31ca92d8847160d01b32791eaedcf6419c8a354289af7",
+      "size": 23561
     },
     {
       "kind": "owned",
@@ -3799,8 +4315,8 @@
     {
       "kind": "owned",
       "path": "tools/memory_tools.py",
-      "sha256": "c1f4d1c512238ecde371ad8d73d3ac762759bc924ce240628be9344ff5872f5f",
-      "size": 45660
+      "sha256": "a35c845ce9ea21c513b8d340a9064d1d57034e698f06e7a64b4b00f9bbe7d43f",
+      "size": 36315
     },
     {
       "kind": "owned",
@@ -3895,14 +4411,14 @@
     {
       "kind": "owned",
       "path": "tools/twitter_tools.py",
-      "sha256": "755c85b580630be5098242caf111efcb3a96f64d8326df2b611e579e1849f4fa",
-      "size": 25017
+      "sha256": "81ce3df06714e8be4f9d9cea056532cc364d6ee31a6321fa6ede4f1976a3cd10",
+      "size": 22353
     },
     {
       "kind": "owned",
       "path": "tools/watchlist_tools.py",
-      "sha256": "bff7bf14e07c9056b59c074cbd8eb86b898653d0c352acca72b262a4ad49aae8",
-      "size": 15149
+      "sha256": "d7f70dbc34e6d6e332a1a49cbc6bcc81cafe87a91ee4e1121c5d4243f6abb438",
+      "size": 12949
     },
     {
       "kind": "owned",
@@ -3913,14 +4429,14 @@
     {
       "kind": "owned",
       "path": "tools/web_tools.py",
-      "sha256": "9c897ac3ada73605cdc2ed5022d4ff6398d421cab5dec6f12fac9e93eb14520b",
-      "size": 27138
+      "sha256": "904b978f239a4deaaf04d767a6cd681453fb8cf197a9e6d3b55419d399853edd",
+      "size": 23470
     },
     {
       "kind": "owned",
       "path": "tools/working_memory_tools.py",
-      "sha256": "dd8b5a0dc52c18c49dd4a419ed3489d02536f4e47ae05e05117b410e73b7ffad",
-      "size": 63783
+      "sha256": "0f73b35a1c50e62bdfda1a13e239fc694f03a58316f891c1b0058b688e654df2",
+      "size": 56458
     },
     {
       "kind": "owned",
@@ -3954,15 +4470,21 @@
     },
     {
       "kind": "owned",
+      "path": "twitter_formatting.py",
+      "sha256": "77d136a809a504d09192a37c8beed02a712fe84fb349398dd3c6be0033f8cc5e",
+      "size": 3053
+    },
+    {
+      "kind": "owned",
       "path": "twitter_manager.py",
-      "sha256": "438c2b2f7986f2236b0ee8df6a8815cbbbd090a21c82439f6b7af39543dfa810",
-      "size": 33002
+      "sha256": "36ffabb58144f69afba6f2c786d661a0fdec9dc1fc111e75c8412dcd8f34d326",
+      "size": 30408
     },
     {
       "kind": "owned",
       "path": "ui_handlers/__init__.py",
-      "sha256": "bfdf63a04714f40af894d168e19acab7952b8f233dd3850407bb2131aeb28f03",
-      "size": 1145761
+      "sha256": "802fcd8691d9128ed4c770d0b48d40ec21be10216f02470669d2df4d05fdb3d5",
+      "size": 903737
     },
     {
       "kind": "owned",
@@ -3978,6 +4500,12 @@
     },
     {
       "kind": "owned",
+      "path": "ui_handlers/alarms.py",
+      "sha256": "0e8a2909337d283e4ef33934f06006500cef6f2d4afef62d83c3cf8eba679de0",
+      "size": 7207
+    },
+    {
+      "kind": "owned",
       "path": "ui_handlers/app_updates.py",
       "sha256": "38b5442aceee4fc8b69c8b7eb5974c841a1929db4107ec5836a51ea644556ddc",
       "size": 4762
@@ -3990,9 +4518,33 @@
     },
     {
       "kind": "owned",
+      "path": "ui_handlers/audio_tts.py",
+      "sha256": "7de5b1baf345024d9801bf396a6003874f9aaa260b4a2bc9f985498db427b5e7",
+      "size": 3987
+    },
+    {
+      "kind": "owned",
       "path": "ui_handlers/browser_runtime.py",
       "sha256": "d6af037582fef6314f71680f56f0b3cdc9c377fc4924d73705ad7945a8c2aa4b",
       "size": 9847
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/calendar.py",
+      "sha256": "2fa15d744875d3b69b69bc246ed2fcad8bf33c5c4a75e8c4b0ff3c8a95a196ee",
+      "size": 5923
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/closet_bridge.py",
+      "sha256": "6f52909ce80795d1dd5ff4cfa596c182f78343522e59af20ec21e0748f134d33",
+      "size": 1800
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/closet_views.py",
+      "sha256": "b940669f5e59895782a07ae46455dfbeec12352431ad9a4a62a5d4c6b5c884ed",
+      "size": 6148
     },
     {
       "kind": "owned",
@@ -4014,9 +4566,33 @@
     },
     {
       "kind": "owned",
+      "path": "ui_handlers/dropdown_views.py",
+      "sha256": "2125bb828dfd71c26beaae1cb662d0002ba2215c050a22a00f611480e4f8892a",
+      "size": 1011
+    },
+    {
+      "kind": "owned",
       "path": "ui_handlers/emotions.py",
       "sha256": "116261302243803b88aba3a0de14152e0986ce786047d50e23529dc74c6e6926",
       "size": 33981
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/error_formatting.py",
+      "sha256": "487ccf6c2136b7d328a1cbd5c60e5c9c1151485431e514b4d9f1f2f578753e7b",
+      "size": 1495
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/expression_views.py",
+      "sha256": "2844a1dc5b2d974a0e08335634a14318946e02a55f969d5004f7845d7b903fac",
+      "size": 6602
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/external_guidance.py",
+      "sha256": "774a9ca2f3b4d377d7ba1c76eae45895d9f648fa786ad7008a4b97634e0b4d32",
+      "size": 10645
     },
     {
       "kind": "owned",
@@ -4026,9 +4602,135 @@
     },
     {
       "kind": "owned",
+      "path": "ui_handlers/group_views.py",
+      "sha256": "a39d6bd6d74cfa688130e41089cbb34ddd145f2af1b3b99b1e96f71f2bfd06c9",
+      "size": 778
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/guides.py",
+      "sha256": "32bad124c713febb5afcd582073471ee1210bb62676982ebebe4a9f6aef12c0b",
+      "size": 4337
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/image_generation.py",
+      "sha256": "bd845ba43b25b51bb6b43d0272a99d622e1c61c96d7c8ba40378affe24d363cd",
+      "size": 3220
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/image_model_views.py",
+      "sha256": "8d2809281f5a8d2c83aa0c8903d026599a78b32595c08f196dea532dc92fd2b4",
+      "size": 3514
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/image_templates.py",
+      "sha256": "a756d270c2dd35cc6b53272ab63097ce7468d86892688da48f21a72f2b83017f",
+      "size": 2727
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/import_selection.py",
+      "sha256": "4b2a79c45e04e3d58142d873e83d657d20037239bc3893fef45689145a296f44",
+      "size": 2072
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/internal_model_views.py",
+      "sha256": "f73e6bc5e9e8e22e8b4b97df0c7afaf340ea4076c0af54566ec75befee5db6f8",
+      "size": 2944
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/inventory_editor.py",
+      "sha256": "bc65487e8b48343b0a40a4303a06e1957fe7bb30123b33f7b4695cd5b2cd806a",
+      "size": 12871
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/inventory_views.py",
+      "sha256": "9b5da95797c26d5a8a9ecece8bda02b69d367dec2299aae373031b9ad66e1fe4",
+      "size": 4010
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/item_details.py",
+      "sha256": "239808b46f1a6234f5dcc8a77f5ac3c1ec230d29d8e735ed37a26cf4c7d21451",
+      "size": 4639
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/key_validation.py",
+      "sha256": "284172be5921a2f182d96c0cb13898093488c65c172e187a00f8d90c20c352f9",
+      "size": 730
+    },
+    {
+      "kind": "owned",
       "path": "ui_handlers/knowledge.py",
       "sha256": "55c1ead2875af1584a62dd196dab0f9f9495705e93a26f071b91ad0bbc4457e5",
       "size": 8562
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_connection_views.py",
+      "sha256": "f43f0336961ca88d5a090ef49884040e6545b0586baad93ec7cf596c6b705134",
+      "size": 10772
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_connectivity_views.py",
+      "sha256": "876b373ca2870315657fb8e370e1a7003044480e562c028464575a0bfa92af6d",
+      "size": 2844
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_departure_views.py",
+      "sha256": "e702c75fbbf0c405cb07bb6ee7b229be44c10f3bfbe77eda7b3bfa8b93b75bb9",
+      "size": 3675
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_model_views.py",
+      "sha256": "0b0487c17a295a1c8434e1c6f9cba1ff236ab9e1c9624b348192587255fd8839",
+      "size": 6340
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_outing_views.py",
+      "sha256": "f8f55d0c1019c70ac4a14742a2ed2ae07404613e445a301b96eea1c8939dacbe",
+      "size": 4442
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_recovery.py",
+      "sha256": "c60745f388b83b5bfad6f6f3450c9d8cbcb2ee2677ffe8a31ab1989e0df7af47",
+      "size": 19822
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_registration_views.py",
+      "sha256": "3df4e1b05aabd20ce1f302103b450a2510ef1b9df09b270f85329ccad2fecce1",
+      "size": 4436
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_setup.py",
+      "sha256": "3ce31697cd622f7e5569b9aeaf1a9537312812f1c32d5b046f66b6d4fbd0b664",
+      "size": 16754
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_snapshot_views.py",
+      "sha256": "39f6761eb312d69aac9b0e088919b51b45ea49c959bf2901dcbcb247e2ad5e05",
+      "size": 1761
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/lite_start_views.py",
+      "sha256": "cea02e12eb9ade12384a212fc635c291c1eac95f8c9b08f2b00dba9922b1076a",
+      "size": 660
     },
     {
       "kind": "owned",
@@ -4038,9 +4740,45 @@
     },
     {
       "kind": "owned",
+      "path": "ui_handlers/lite_validation.py",
+      "sha256": "6cbed6ee1bd79e813daba75a07aa601d931fee9fd9253889d30f169cc4522f18",
+      "size": 5025
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/local_plugins.py",
+      "sha256": "79c1a041bd0c45c8cd25e7938aed68ea0cfab1ed1648564540ad0a19a17b47df",
+      "size": 5528
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/location_items_views.py",
+      "sha256": "2e4fc866ba78c1ac828f40f7c4901f8278672d3aec3e0d90016b5154b1a027c9",
+      "size": 1938
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/log_backups.py",
+      "sha256": "bcdc46541b91627fe2e7e85f3ebbb6519fba53a04bb19c2ebb0c85d64257c2c6",
+      "size": 3878
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/mcp.py",
+      "sha256": "25c9439ad5c137be03afb1af0dd71fbf2a322d4e5b2a4b40a0f4d0a8fed29351",
+      "size": 18717
+    },
+    {
+      "kind": "owned",
       "path": "ui_handlers/memory.py",
       "sha256": "843d96ca8c2e6c2489524290dd2ac9baca14fd0c6790bdca09ae5fa61e6ef00f",
       "size": 123485
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/model_options.py",
+      "sha256": "f1fc6426b7b9c09edb075b9bebf61ccd89a28d26bb758b5c8c5f79d87bcb4a38",
+      "size": 2948
     },
     {
       "kind": "owned",
@@ -4050,15 +4788,51 @@
     },
     {
       "kind": "owned",
+      "path": "ui_handlers/outing_preview.py",
+      "sha256": "1a8974d6f2a37103667a6392054a714d78968d34be9ac13a1e6e4e569539fb66",
+      "size": 5151
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/playbook_views.py",
+      "sha256": "d14a2f112c95d3b4d8ea4aa884ab71af50de1cc68aac8bb073d3fc7e8b06c463",
+      "size": 9530
+    },
+    {
+      "kind": "owned",
       "path": "ui_handlers/provider_connections.py",
       "sha256": "2beb4f3bef4c67edf7c535306bf0838f544b06f31a8eafb4b309aafd222495f4",
       "size": 5972
     },
     {
       "kind": "owned",
+      "path": "ui_handlers/redaction.py",
+      "sha256": "33e1f5a39206020dc6c3bf62b68e6ccec763849ddc2a1ec5248e8c065deb53bd",
+      "size": 6218
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/research_views.py",
+      "sha256": "89288d981a9d60d6b05b0557712a51dc04857b86b19f49192671bd55ac081617",
+      "size": 3594
+    },
+    {
+      "kind": "owned",
       "path": "ui_handlers/response_reasoning.py",
       "sha256": "6fc26a16f24b5fbc7952d4664a9d3c3d6b244389adc561e47750b332f8e7fa9e",
       "size": 21128
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/roles.py",
+      "sha256": "85ddba2e7047cf9e2cf7e53134e04502e65f2d1cf9468004fa3ca97b8586db98",
+      "size": 6892
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/row_selection.py",
+      "sha256": "c1376242e76d4d78efedb03c0d8b6b1d08fb8d9cf6955f017adfa03eadef58b8",
+      "size": 367
     },
     {
       "kind": "owned",
@@ -4080,9 +4854,147 @@
     },
     {
       "kind": "owned",
+      "path": "ui_handlers/timers.py",
+      "sha256": "f8fdcca8d2f8d748213c94216c47d77253b2862bc4e19b18f60e652ed0b3efb5",
+      "size": 1587
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/travel_views.py",
+      "sha256": "9e3a5fe09c68e8b794b34f9e54c378246a92d8054423a189315eec80f28848aa",
+      "size": 2639
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/turn_cost_views.py",
+      "sha256": "5962d129ceacdf236627a9ead66505c334506136cbeb2bf934abf4bff117c150",
+      "size": 1636
+    },
+    {
+      "kind": "owned",
       "path": "ui_handlers/twitter.py",
       "sha256": "f1973c4d2bfda51980cff24b29f389f3ba6e06e60713b48eb9a2f3297d6d0c8e",
       "size": 33390
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/usage_panel.py",
+      "sha256": "1a71dff58d9c5ee9e84829a9972489bfa12b844344d794b84e85f4d3e4f25e17",
+      "size": 1433
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/usage_summary.py",
+      "sha256": "1a370b854e5fb43747420583996f9f21bb406650d8abaccffd5198447c3d0151",
+      "size": 8403
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/user_closet_views.py",
+      "sha256": "c516d3037beb9b8778b802561b1bb43536a0cf19eeb9cbb51f6139a3ad229f74",
+      "size": 7597
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/weather.py",
+      "sha256": "a6ffbac6d7672cb42dc6b765c1e86ae23a02b3d515e591e5aa2a9ff940d97c85",
+      "size": 9334
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/world_loader.py",
+      "sha256": "c179f35a6fffef49598bf49969f370c0979151674907645a2521b3b022e09032",
+      "size": 1431
+    },
+    {
+      "kind": "owned",
+      "path": "ui_handlers/world_views.py",
+      "sha256": "4e681cb7c30b986d981a3c66fc5187bbe2c1791d247ea7226fbba9c00e54a2dc",
+      "size": 2379
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/__init__.py",
+      "sha256": "83788b0bd49d6b4732a83f32f0f004f516e98641821b8dbc17371c25fa5d2547",
+      "size": 44
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/atelier_delegation_tab.py",
+      "sha256": "0da04f7bd86190c37a985da5775c3294af221008971e742a6dc78560a1cb1358",
+      "size": 53220
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/autonomy_tab.py",
+      "sha256": "a552237c9926d6d0c39124b824e7c47d078a5c318f25334812e83151e0c92ca8",
+      "size": 19639
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/chat_conversation_tab.py",
+      "sha256": "6e4f6c490b2bd19b87041bc9faf347f167e7ea00986f085d01b9a61e58b8a8fe",
+      "size": 28535
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/chat_management_tabs.py",
+      "sha256": "3d2535ccca24106f39ca06ec32dae6bf6cc490c95a3b28907d7409409c825401",
+      "size": 13219
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/debug_console_tab.py",
+      "sha256": "d44a129e865f312c566e3db8ff3b19b2a698b6378ad27f59d1fe4fbf92f28cd3",
+      "size": 911
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/external_connections_tab.py",
+      "sha256": "55fcf9c6dbdeeba75863b1fda1c87fcdcd3a99168288877dc8b56e8be0a7b64a",
+      "size": 148328
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/items_closet_tab.py",
+      "sha256": "e13c3c0285aa1c35e14526e970d3590c8bd7aea08f0e34439c8d70c3e451136b",
+      "size": 43988
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/knowledge_tab.py",
+      "sha256": "9a7a1eea4cbe537254cc50b87d1a83dd032695638a57c8ecb4ffdec60808294c",
+      "size": 4742
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/memory_notes_tab.py",
+      "sha256": "19adcda30ae6930766373f8787811e399ad23e41ea5a51fc0774fac8e066ec6e",
+      "size": 56640
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/settings_common_tab.py",
+      "sha256": "46ebaafcf514c20f4f436ab97c59b112c2a42e23e40dfa10ab70cdc2b0bc2d42",
+      "size": 72970
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/settings_individual_tab.py",
+      "sha256": "9b876bb484a4324b4b483971b5d1dfe7913047f2528d5546ad04ddc1514992f7",
+      "size": 35214
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/settings_tools_tabs.py",
+      "sha256": "6c980fd6fe170c121e92243567682d06036f8c86608f23a601a16a7df5f88dc0",
+      "size": 43018
+    },
+    {
+      "kind": "owned",
+      "path": "ui_sections/world_builder_tab.py",
+      "sha256": "435b17c3a8ec1210c768fa28251be66d0bc5c86d7986318591f5fd9e3c6280e0",
+      "size": 4239
     },
     {
       "kind": "owned",
@@ -4117,8 +5029,8 @@
     {
       "kind": "owned",
       "path": "update_host/supervisor.py",
-      "sha256": "d2539b3f81721145326367202424327283feba1296541c79fb01799d71027897",
-      "size": 45747
+      "sha256": "7d468b18452615665db59cc0de6a6d13bc5d830d3bbdbd7fba97b5238ddbf1ec",
+      "size": 47911
     },
     {
       "kind": "owned",
@@ -4159,8 +5071,8 @@
     {
       "kind": "owned",
       "path": "utils.py",
-      "sha256": "d29b07b14a26ecaf7e007e1a6b2c6a9923d2055257a0a7350c24bf7e4c8fdf59",
-      "size": 142155
+      "sha256": "6c08c68c889970f41042348e43ea785310ca226fbded258cd61bfe13e872869b",
+      "size": 132967
     },
     {
       "kind": "owned",
@@ -4171,7 +5083,7 @@
     {
       "kind": "owned",
       "path": "version.json",
-      "sha256": "8d2ec9380a103ed1cf229f07bf525f40e425eef3d68eff63598997b4b1bc693e",
+      "sha256": "0138d203c2ba440d882a984850d6c758f966dd6fcfdb9b4d2f2410dea3b79e0a",
       "size": 237
     },
     {
@@ -4211,12 +5123,12 @@
       "size": 16057
     }
   ],
-  "file_count": 698,
+  "file_count": 850,
   "persistent_path_catalog": {
     "digest": "e7f1b2b5cd9b527c3f84313912ff08578b92f649019fa7cb208a7d1fe6c44ed3",
     "schema_version": 1
   },
-  "release_version": "0.6.0.3",
+  "release_version": "0.6.0.4",
   "required_entries": [
     "assets/sample_persona/Olivie/knowledge/07a_lite_cloud_setup.md",
     "cloud/lite-relay/README.md",
@@ -4273,5 +5185,5 @@
     "cpu": "x86_64",
     "platform": "windows"
   },
-  "total_bytes": 57103440
+  "total_bytes": 57475415
 }

@@ -21,10 +21,10 @@ from agent.temporary_location_manager import (
     TemporaryLocationManager,
 )
 
+from api.lite_location_limits import MAX_SCENERY_TEXT_LENGTH, MAX_SOURCE_DESCRIPTION_LENGTH
+
 
 MAX_LOCATION_NAME_LENGTH = 120
-MAX_SCENERY_TEXT_LENGTH = 4_000
-MAX_SOURCE_DESCRIPTION_LENGTH = 500
 MAX_IMAGE_PATH_LENGTH = 2_000
 
 

@@ -22,6 +22,18 @@ from langchain_core.tools import tool
 import google_calendar_service as gcal
 import utils
 
+from tools._calendar_helpers import (
+    _day_bounds,
+    _fmt_time,
+    _event_start_matches,
+    _parse_datetime,
+    _format_match_line,
+    _date_from_base,
+    _format_timed_event,
+    _best_duplicate,
+    _time_range,
+    _event_range,
+)
 
 CALENDAR_EVENT_DUPLICATE_SIMILARITY_THRESHOLD = 0.90
 
@@ -34,23 +46,7 @@ def _local_now() -> datetime.datetime:
 def _resolve_date(date: str, base: Optional[datetime.datetime] = None) -> Optional[datetime.date]:
     """'today'/'tomorrow'/'YYYY-MM-DD' を date に解決する。失敗時 None。"""
     base = base or _local_now()
-    token = (date or "today").strip().lower()
-    if token in ("today", "本日", "今日", ""):
-        return base.date()
-    if token in ("tomorrow", "明日"):
-        return (base + datetime.timedelta(days=1)).date()
-    if token in ("yesterday", "昨日"):
-        return (base - datetime.timedelta(days=1)).date()
-    try:
-        return datetime.date.fromisoformat(token)
-    except ValueError:
-        return None
-
-
-def _day_bounds(day: datetime.date, tz: datetime.tzinfo) -> Tuple[datetime.datetime, datetime.datetime]:
-    """指定日の [00:00, 翌00:00) を tz 付きで返す。"""
-    start = datetime.datetime.combine(day, datetime.time.min, tzinfo=tz)
-    return start, start + datetime.timedelta(days=1)
+    return _date_from_base(date, base)
 
 
 def _settings_guard() -> Optional[str]:
@@ -78,10 +74,6 @@ def _visible_events(room_name: str, start: datetime.datetime, end: datetime.date
     return filtered
 
 
-def _fmt_time(dt: Optional[datetime.datetime]) -> str:
-    return dt.strftime("%H:%M") if dt else "--:--"
-
-
 def _format_event_line(event: Dict[str, Any]) -> str:
     summary = event.get("summary", "(無題)")
     if event.get("is_all_day"):
@@ -92,24 +84,7 @@ def _format_event_line(event: Dict[str, Any]) -> str:
         start = start.astimezone()
     if end:
         end = end.astimezone()
-    if start and end:
-        return f"- {_fmt_time(start)}-{_fmt_time(end)} {summary}"
-    if start:
-        return f"- {_fmt_time(start)}- {summary}"
-    return f"- {summary}"
-
-
-def _event_start_matches(event: Dict[str, Any], start_dt: datetime.datetime, *, all_day: bool) -> bool:
-    event_start = str(event.get("start") or "")
-    if all_day:
-        return event_start == start_dt.date().isoformat()
-    try:
-        parsed = datetime.datetime.fromisoformat(event_start.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=start_dt.tzinfo)
-    return parsed.astimezone(start_dt.tzinfo) == start_dt
+    return _format_timed_event(summary, start, end, _fmt_time)
 
 
 def _find_duplicate_calendar_event(
@@ -122,16 +97,10 @@ def _find_duplicate_calendar_event(
 ) -> Optional[Dict[str, Any]]:
     window_end = start_dt + (datetime.timedelta(days=1) if all_day else datetime.timedelta(seconds=1))
     events = svc.find_events(calendar_id, start_dt, window_end)
-    best_match: Optional[Dict[str, Any]] = None
-    best_similarity = 0.0
-    for event in events:
-        if not _event_start_matches(event, start_dt, all_day=all_day):
-            continue
-        similarity = utils.normalized_text_similarity(summary, str(event.get("summary") or ""))
-        if similarity >= CALENDAR_EVENT_DUPLICATE_SIMILARITY_THRESHOLD and similarity > best_similarity:
-            best_match = event
-            best_similarity = similarity
-    return best_match
+    return _best_duplicate(
+        events, summary, start_dt, all_day, _event_start_matches,
+        utils.normalized_text_similarity, CALENDAR_EVENT_DUPLICATE_SIMILARITY_THRESHOLD,
+    )
 
 
 @tool
@@ -208,13 +177,7 @@ def check_free_time(date: str = "today", start_time: str = "00:00", end_time: st
 
     tz = base.tzinfo
     try:
-        sh, sm = [int(x) for x in start_time.strip().split(":")]
-        eh, em = [int(x) for x in end_time.strip().split(":")]
-        range_start = datetime.datetime.combine(day, datetime.time(sh, sm), tzinfo=tz)
-        if (eh, em) == (23, 59):
-            range_end = datetime.datetime.combine(day, datetime.time.min, tzinfo=tz) + datetime.timedelta(days=1)
-        else:
-            range_end = datetime.datetime.combine(day, datetime.time(eh, em), tzinfo=tz)
+        range_start, range_end = _time_range(day, tz, start_time, end_time)
     except (ValueError, TypeError):
         return "時刻は 'HH:MM' 形式で指定してください（例: 14:00）。"
 
@@ -229,26 +192,6 @@ def check_free_time(date: str = "today", start_time: str = "00:00", end_time: st
 
     slots = [f"- {_fmt_time(s)}〜{_fmt_time(e)}" for s, e in free]
     return f"{day.isoformat()} の空き時間（{start_time}〜{end_time}）:\n" + "\n".join(slots)
-
-
-def _parse_datetime(value: str, base: datetime.datetime) -> Optional[datetime.datetime]:
-    """
-    'YYYY-MM-DD HH:MM' / 'YYYY-MM-DDTHH:MM' / ISO8601 をローカルtz付き datetime に解決する。
-    タイムゾーン情報が無ければベース（ローカル）の tzinfo を付与する。
-    """
-    if not value:
-        return None
-    text = value.strip().replace("/", "-")
-    candidates = [text, text.replace(" ", "T")]
-    for cand in candidates:
-        try:
-            dt = datetime.datetime.fromisoformat(cand)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=base.tzinfo)
-            return dt
-        except ValueError:
-            continue
-    return None
 
 
 def _resolve_write_calendar(room_name: str):
@@ -271,12 +214,6 @@ def _audit_calendar_write(room_name: str, action: str, intent: str, status: str,
             category="calendar_write", action=action, intent=intent, status=status, details=details)
     except Exception:
         pass
-
-
-def _format_match_line(ev: dict) -> str:
-    when = ev.get("start") or "?"
-    kind = "終日" if ev.get("is_all_day") else "時刻付き"
-    return f"- 「{ev.get('summary','(無題)')}」({when} / {kind}) [id: {ev.get('id')}]"
 
 
 def _find_persona_events(calendar_id: str, summary: str, date: str, base):
@@ -520,27 +457,10 @@ def add_calendar_event(summary: str, start: str, end: str = "",
 
     base = _local_now()
 
-    if all_day:
-        start_day = _resolve_date(start, base)
-        if start_day is None:
-            return f"開始日『{start}』を解釈できませんでした。'YYYY-MM-DD'・'today'・'tomorrow' を使ってください。"
-        end_day = _resolve_date(end, base) if end else start_day
-        if end_day is None:
-            end_day = start_day
-        if end_day < start_day:
-            return "終了日は開始日以降にしてください。"
-        # Google の終日 end.date は排他的なので、最終日の翌日を渡す
-        start_dt = datetime.datetime.combine(start_day, datetime.time.min, tzinfo=base.tzinfo)
-        end_dt = datetime.datetime.combine(end_day + datetime.timedelta(days=1), datetime.time.min, tzinfo=base.tzinfo)
-    else:
-        start_dt = _parse_datetime(start, base)
-        if start_dt is None:
-            return f"開始日時『{start}』を解釈できませんでした。'YYYY-MM-DD HH:MM' 形式で指定してください。"
-        end_dt = _parse_datetime(end, base) if end else None
-        if end_dt is None:
-            end_dt = start_dt + datetime.timedelta(hours=1)
-        if end_dt <= start_dt:
-            return "終了日時は開始日時より後にしてください。"
+    event_range = _event_range(start, end, all_day, base, _resolve_date, _parse_datetime)
+    if isinstance(event_range, str):
+        return event_range
+    start_dt, end_dt = event_range
 
     # 監査ログ用のマネージャ
     try:
